@@ -332,7 +332,9 @@ compare_performance(df, other_df)
 ```
 
 For a reliable measurement, run each query several times with `exec_query_runs` (one after another,
-profiled, 1 to 100 runs after 2 discarded warm-up runs, `warmup=`). `compare_performance` takes the median of each list and shows the spread, and colours a change
+profiled, 1 to 100 runs after 2 discarded warm-up runs, `warmup=`). A partial run raises
+`PartialResultError`, since it would skew the timings and Log Analytics blocks a query for several
+minutes after it fails too often (`raise_on_partial=False` keeps partial runs). `compare_performance` takes the median of each list and shows the spread, and colours a change
 only when the run range does not overlap the best query's; `labels=` names the columns:
 
 ```python
@@ -751,7 +753,7 @@ The exception classes are not part of the public API; read the message. Messages
   with its traceback to `notebooks.log` in the project root, and the original exception is
   chained. Please report it.
 - `Sentinel query returned partial results: ...`: a warning, not an error, unless you pass
-  `raise_on_partial=True`, which raises `PartialResultError` (`partial_error` is the service
+  `raise_on_partial=True` (the default for `exec_query_runs`), which raises `PartialResultError` (`partial_error` is the service
   error, `partial_data` the DataFrames received, `visualization` the raw render spec). `exec_batch_query` instead warns once,
   `Batch query returned partial results for N of M windows ...`, and raises (naming the window)
   with `raise_on_partial=True`.

@@ -853,7 +853,7 @@ def exec_query_runs(
     target: Target = "sentinel",
     timeout: int = DEFAULT_TIMEOUT,
     warmup: int = 2,
-    raise_on_partial: bool = False,
+    raise_on_partial: bool = True,
     debug: bool = False,
 ) -> list[pd.DataFrame]:
     """Run the same query several times, profiled, and return one DataFrame per run.
@@ -877,7 +877,9 @@ def exec_query_runs(
         target: ``"sentinel"`` (default) or ``"adx"``.
         timeout: Server-side timeout in seconds per run (default 300).
         warmup: How many unmeasured runs to do first, an ``int`` from 0 to 100. Default 2.
-        raise_on_partial: As for ``exec_query``. Default false.
+        raise_on_partial: As for ``exec_query``. Default true: a partial run would skew the
+            timings, and Log Analytics counts it as a failure, so repeating it can get the query
+            blocked for several minutes (``QueryCostError``).
         debug: If true, also print this call's log records, at DEBUG and above, to the
             notebook cell's output while it runs. Default false. The lines are printed unredacted
             (debug output is not written to the file; be careful when sharing a notebook saved

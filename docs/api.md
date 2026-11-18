@@ -396,7 +396,7 @@ exec_query_runs(
     target: Literal["sentinel", "adx"] = "sentinel",
     timeout: int = 300,
     warmup: int = 2,
-    raise_on_partial: bool = False,
+    raise_on_partial: bool = True,
     debug: bool = False,
 ) -> list[pandas.DataFrame]
 ```
@@ -418,8 +418,9 @@ same as for `exec_query`.
 | `kql` | The KQL query, as for `exec_query`. |
 | `runs` | How many times to run it: an `int` from 1 to 100 (a cap against a typo hammering the service). |
 | `warmup` | Keyword-only. How many unmeasured, discarded runs to do first: an `int` from 0 to 100. Default 2. |
+| `raise_on_partial` | Keyword-only. As for `exec_query`, but default `True`: a partial run would skew the timings, and Log Analytics counts it as a failure, so repeating it can get the query blocked for several minutes (`QueryCostError`). |
 
-`timespan`, `target`, `timeout`, `raise_on_partial` and `debug` are as for [`exec_query`](#exec_query),
+`timespan`, `target`, `timeout` and `debug` are as for [`exec_query`](#exec_query),
 and `target` onward are keyword-only.
 
 ### Returns

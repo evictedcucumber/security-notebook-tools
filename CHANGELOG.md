@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Breaking
+
+- `exec_query_runs` now defaults to `raise_on_partial=True`: the first partial run raises
+  `PartialResultError`. Partial runs skewed the timings, and Log Analytics counts them as
+  failures, so repeating one got the query blocked for several minutes. Pass
+  `raise_on_partial=False` for the old behaviour.
+
 ### Fixed
 
 - A Sentinel query blocked by Log Analytics for failing too many times (`QueryCostError`) now

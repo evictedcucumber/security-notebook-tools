@@ -2782,6 +2782,19 @@ def test_exec_query_runs_rejects_bad_warmup(sentinel, warmup):
     assert sentinel[0].return_value.query_tables.call_count == 0
 
 
+def test_exec_query_runs_raises_on_first_partial_by_default(monkeypatch):
+    from security_notebook_tools._exceptions import PartialResultError
+
+    stack, sdk = _partial_sentinel(monkeypatch)
+    with stack:
+        with pytest.raises(PartialResultError):
+            snt.exec_query_runs("T", 3)
+        assert sdk.return_value.query_workspace.call_count == 1
+        with pytest.warns(UserWarning, match="partial"):
+            frames = snt.exec_query_runs("T", 2, warmup=0, raise_on_partial=False)
+        assert [f.attrs["partial"] for f in frames] == [True, True]
+
+
 def test_exec_query_runs_error_in_warmup_propagates(sentinel):
     backend = sentinel[0].return_value.query_tables
     backend.side_effect = [[pd.DataFrame({"a": [1]})], RuntimeError("boom"), AssertionError]
