@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A Sentinel query blocked by Log Analytics for failing too many times (`QueryCostError`) now
+  says so and to wait, instead of hinting at a KQL syntax error.
+
 ## 11.1.0 - 2026-11-17
 
 ### Added

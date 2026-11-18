@@ -176,6 +176,13 @@ def test_describe_codes_matches_case_insensitively_and_dedupes():
     assert "workspace not found" in describe_codes(["WorkspaceNotFoundError"])
 
 
+def test_hints_for_query_cost_error_replaces_the_bad_argument_hints():
+    text = hints_for(400, ["BadArgumentError", "QueryCostError"])
+    assert "blocked this query for several minutes" in text
+    assert "check the KQL" not in text
+    assert "service error code: BadArgumentError, QueryCostError" in text
+
+
 def test_azure_error_codes_reads_nested_codes():
     error = ODataV4Format(
         {

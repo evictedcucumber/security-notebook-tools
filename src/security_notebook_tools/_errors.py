@@ -277,10 +277,24 @@ def is_timeout(status: int | None, codes: Iterable[str]) -> bool:
     return any(needle in code.lower() for code in codes for needle in ("timeout", "timedout"))
 
 
+_QUERY_COST_HINT = (
+    "Log Analytics blocked this query for several minutes because it failed too many times "
+    "(partial results count as failures): wait, then fix why it fails before running it again, "
+    "for example narrow the time range or simplify the query"
+)
+
+
 def hints_for(status: int | None, codes: Iterable[str]) -> str:
-    """Join the status and code hints, as `` (hint; hint)``, or an empty string."""
+    """Join the status and code hints, as `` (hint; hint)``, or an empty string.
+
+    A ``QueryCostError`` comes wrapped in a ``BadArgumentError`` (HTTP 400), whose hints would
+    point at the KQL, so its own hint replaces them.
+    """
     codes = list(codes)
-    parts = [h for h in (describe_codes(codes), describe_status(status)) if h]
+    if any("querycost" in code.lower() for code in codes):
+        parts = [_QUERY_COST_HINT]
+    else:
+        parts = [h for h in (describe_codes(codes), describe_status(status)) if h]
     text = "; ".join(parts)
     if codes:
         text = f"{text}; " if text else ""
