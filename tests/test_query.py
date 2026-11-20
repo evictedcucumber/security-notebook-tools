@@ -10,6 +10,7 @@ import pytest
 
 import security_notebook_tools as snt
 from security_notebook_tools import _query
+from security_notebook_tools._error_display import error_html
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._tablepolicy import TablePolicy
 
@@ -1209,6 +1210,7 @@ def test_batch_unexpected_error_is_wrapped_logged_and_not_retried(sentinel, back
     with pytest.raises(QueryError, match=r"window 1/2 .*unexpected RuntimeError: boom") as ei:
         snt.exec_batch_query(FILTER, D0, _days(2))
     assert ei.value.__cause__ is boom
+    assert "Unknown error" in error_html(ei.value)
     assert cls.return_value.query_tables.call_count == 1
     assert backoff[0] == []
     records = [r for r in caplog.records if r.exc_info]

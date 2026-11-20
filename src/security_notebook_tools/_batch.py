@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 
+from ._error_display import mark_unhandled
 from ._errors import describe_network_error, log_unexpected, public_call
 from ._exceptions import (
     ConfigurationError,
@@ -477,11 +478,10 @@ def _attempt_window(
         except Exception as exc:
             log_unexpected(logger, name, exc)
             failure = QueryError(
-                f"{name} failed with an unexpected {type(exc).__name__}: {exc}. This case is "
-                "not handled yet and is not retried; the original exception and its traceback "
-                "are chained below. Please report it."
+                f"{name} failed with an unexpected {type(exc).__name__}: {exc}. It is not retried."
             )
             mark_failure_logged(failure)
+            mark_unhandled(failure)
             raise failure from exc
     df = tables[0] if tables else pd.DataFrame()
     if profile:

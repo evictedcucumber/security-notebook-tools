@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- An exception that escapes a public function is shown in the notebook cell as an HTML card
+  (title, message, notes, collapsed traceback). Errors the package does not handle yet are titled
+  "Unknown error" and ask to be reported. The exception is still raised unchanged.
+
+### Changed
+
+- The message of an unexpected error no longer ends with "This case is not handled yet ...
+  Please report it."; the cell card says that instead.
+
 ## 12.0.0 - 2026-11-18
 
 ### Breaking

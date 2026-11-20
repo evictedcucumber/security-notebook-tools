@@ -224,8 +224,7 @@ def test_unexpected_logs_with_traceback_and_returns_query_error(caplog):
     with caplog.at_level(logging.ERROR, logger="security_notebook_tools"):
         error = unexpected(log, "a test", exc)
     assert isinstance(error, QueryError)
-    assert "Unexpected RuntimeError during a test: boom" in str(error)
-    assert "report" in str(error)
+    assert str(error) == "Unexpected RuntimeError during a test: boom"
     (record,) = caplog.records
     assert record.exc_info[1] is exc
     assert "please report it with the traceback" in record.getMessage()

@@ -1,0 +1,142 @@
+import logging
+import sys
+import types
+
+import pytest
+
+import security_notebook_tools as snt
+from security_notebook_tools import _error_display as display_mod
+from security_notebook_tools._error_display import attach_cell_display, error_html
+from security_notebook_tools._errors import unexpected
+from security_notebook_tools._exceptions import QueryError, QueryTimeoutError
+
+LOGGER = logging.getLogger("security_notebook_tools.test")
+
+
+def _raised(exc):
+    try:
+        raise exc
+    except Exception as caught:
+        return caught
+
+
+def _fake_ipython(monkeypatch, shown):
+    ipython = types.ModuleType("IPython")
+    ipython.get_ipython = lambda: object()
+    ipython_display = types.ModuleType("IPython.display")
+    ipython_display.display = shown.append
+    monkeypatch.setitem(sys.modules, "IPython", ipython)
+    monkeypatch.setitem(sys.modules, "IPython.display", ipython_display)
+
+
+def test_known_error_card():
+    html = error_html(_raised(QueryError("bad thing")))
+    assert "Query failed" in html
+    assert "bad thing" in html
+    assert "QueryError" in html
+    assert "Unknown error" not in html
+
+
+def test_timeout_title():
+    assert "Query timed out" in error_html(_raised(QueryTimeoutError("slow")))
+
+
+def test_unexpected_error_is_unknown():
+    original = ValueError("boom")
+    error = unexpected(LOGGER, "op", original)
+    html = error_html(_raised(error))
+    assert "Unknown error" in html
+    assert "Please report it with the traceback below" in html
+
+
+def test_plain_exception_is_unknown():
+    html = error_html(_raised(RuntimeError("oops")))
+    assert "Unknown error" in html
+    assert "not handled yet" in html
+
+
+def test_notes_rendered_in_pre():
+    exc = QueryError("m")
+    exc.add_note("1 | T | bad\n      ^")
+    assert "<pre" in error_html(_raised(exc))
+    assert "1 | T | bad\n      ^" in error_html(_raised(exc))
+
+
+def test_traceback_collapsed_with_cause():
+    try:
+        try:
+            raise KeyError("inner cause")
+        except KeyError as inner:
+            raise QueryError("outer") from inner
+    except QueryError as exc:
+        html = error_html(exc)
+    assert "<details>" in html
+    assert "<details open" not in html
+    assert "inner cause" in html
+    assert html.index("<details>") < html.index("inner cause")
+
+
+def test_html_is_escaped():
+    html = error_html(_raised(QueryError('<script>alert("x")</script>')))
+    assert "<script>" not in html
+    assert "&lt;script&gt;" in html
+    assert "&quot;x&quot;" in html
+
+
+def test_control_and_bidi_chars_are_escaped():
+    html = error_html(_raised(QueryError("a\x1bb‮c")))
+    assert "\x1b" not in html
+    assert "‮" not in html
+    assert "\\x1b" in html
+    assert "\\u202e" in html
+
+
+def test_public_function_attaches_display_and_reraises_same_instance():
+    with pytest.raises(snt.exec_query.__globals__["ConfigurationError"]) as info:
+        snt.exec_query("   ")
+    exc = info.value
+    assert callable(exc._render_traceback_)
+    assert type(exc).__name__ == "ConfigurationError"
+
+
+def test_ipython_path_displays_once_and_returns_one_line(monkeypatch):
+    shown = []
+    _fake_ipython(monkeypatch, shown)
+    exc = _raised(QueryError("first line\nsecond line"))
+    attach_cell_display(exc)
+    assert exc._render_traceback_() == ["QueryError: first line"]
+    assert len(shown) == 1
+    assert "Query failed" in shown[0]._repr_html_()
+
+
+def test_non_ipython_path_returns_traceback_lines(monkeypatch):
+    monkeypatch.setattr(display_mod, "_in_ipython", lambda: False)
+    exc = _raised(QueryError("plain"))
+    attach_cell_display(exc)
+    lines = exc._render_traceback_()
+    assert isinstance(lines, list)
+    assert len(lines) > 1
+    assert lines[-1] == "security_notebook_tools._exceptions.QueryError: plain"
+
+
+def test_card_failure_falls_back_to_traceback(monkeypatch):
+    shown = []
+    _fake_ipython(monkeypatch, shown)
+
+    def broken(_):
+        raise RuntimeError("card failed")
+
+    monkeypatch.setattr(display_mod, "error_html", broken)
+    exc = _raised(QueryError("plain"))
+    attach_cell_display(exc)
+    lines = exc._render_traceback_()
+    assert len(lines) > 1
+    assert not shown
+
+
+def test_attach_is_idempotent():
+    exc = _raised(QueryError("x"))
+    attach_cell_display(exc)
+    first = exc._render_traceback_
+    attach_cell_display(exc)
+    assert exc._render_traceback_ is first

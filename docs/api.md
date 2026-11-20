@@ -296,6 +296,14 @@ logger, and raised as a `QueryError` that names the operation and chains the ori
 `notebooks.log` (see [Logging](#logging)). Configuration and cost guard errors (`ConfigurationError`), `KeyboardInterrupt`
 and `SystemExit` are never wrapped.
 
+#### Errors in the notebook
+
+In a notebook, an exception that escapes a public function is shown as a card: a title, the
+message, any notes (such as the KQL excerpt) and the full traceback collapsed under
+"Traceback". Errors the package does not handle yet are titled "Unknown error" and ask you to
+report them with the traceback. The exception is raised unchanged, so the cell still fails and
+`Run All` stops. Outside a notebook the standard traceback is printed.
+
 ### Raises
 
 - `ConfigurationError` (also a `ValueError`): `kql` is not a string or is blank, `timeout` is not a positive

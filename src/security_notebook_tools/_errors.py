@@ -6,7 +6,9 @@ Known failures are explained (:func:`describe_network_error`, :func:`describe_st
 
 :func:`public_call` is the one place where a failed public call is logged (WARNING when the
 call was rejected, ERROR when it failed); it stays silent for an error :func:`unexpected` already
-logged or a nested public call already reported.
+logged or a nested public call already reported. An exception that escapes the outermost
+public call is also shown in the notebook cell as an HTML card (:mod:`._error_display`); it is
+still raised unchanged.
 
 The Azure and Kusto SDKs wrap low-level errors (``ConnectionResetError`` inside urllib3 inside
 requests inside the SDK's own exception), so the cause is only visible by walking the exception
@@ -25,6 +27,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, NamedTuple
 
+from ._error_display import attach_cell_display, mark_unhandled
 from ._exceptions import ConfigurationError, QueryError, SecurityNotebookToolsError
 from ._kql import _PREFIX_RE
 from ._log import (
@@ -482,7 +485,8 @@ def unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> Qu
     record carries ``exc_info`` and the message tells the reader to report it; the returned
     error names the operation and the original type and message, and the original is chained,
     so the traceback is also in the cell and in ``notebooks.log``. The returned error is marked
-    as logged, so the public boundary does not log it again.
+    as logged, so the public boundary does not log it again, and as unhandled, so the cell card
+    titles it "Unknown error" and asks the reader to report it.
 
     Args:
         logger: The module's logger.
@@ -494,11 +498,9 @@ def unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> Qu
     """
     log_unexpected(logger, operation, exc)
     name = type(exc).__name__
-    error = QueryError(
-        f"Unexpected {name} during {operation}: {exc}. This case is not handled yet; the "
-        "original exception and its full traceback are chained below. Please report it."
-    )
+    error = QueryError(f"Unexpected {name} during {operation}: {exc}")
     mark_failure_logged(error)
+    mark_unhandled(error)
     return error
 
 
@@ -540,7 +542,8 @@ def public_call(
     package error, ERROR with a traceback for an exception nobody anticipated. It is not logged
     if it, or an exception it was raised from, was already logged (by :func:`unexpected` or by a
     nested public call). ``KeyboardInterrupt`` is logged at WARNING. Only redacted
-    text is logged (see :func:`._log.describe_exception`).
+    text is logged (see :func:`._log.describe_exception`). An exception leaving the outermost
+    call is shown in the notebook cell as an HTML card (see :mod:`._error_display`).
 
     Args:
         logger: The public function's module logger.
@@ -597,6 +600,7 @@ def _logged_call(
                 log_unexpected(logger, name, exc)
         if depth == 0:
             clear_failure_mark(exc)
+            attach_cell_display(exc)
         raise
     else:
         logger.info(
