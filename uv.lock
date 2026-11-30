@@ -1154,6 +1154,7 @@ name = "security-notebook-tools"
 version = "12.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "azure-core" },
     { name = "azure-identity" },
     { name = "azure-kusto-data" },
     { name = "azure-monitor-query" },
@@ -1172,31 +1173,30 @@ notebook = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "nbformat" },
-    { name = "plotly" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "security-notebook-tools", extra = ["charts"] },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "azure-identity", specifier = ">=1.26.0" },
-    { name = "azure-kusto-data", specifier = ">=6.0.4" },
-    { name = "azure-monitor-query", specifier = ">=2.0.0" },
+    { name = "azure-core", specifier = ">=1.41.0,<2" },
+    { name = "azure-identity", specifier = ">=1.26.0,<2" },
+    { name = "azure-kusto-data", specifier = ">=6.0.4,<7" },
+    { name = "azure-monitor-query", specifier = ">=2.0.0,<3" },
     { name = "ipykernel", marker = "extra == 'notebook'" },
-    { name = "jinja2", specifier = ">=3.1" },
+    { name = "jinja2", specifier = ">=3.1,<4" },
     { name = "nbformat", marker = "extra == 'charts'", specifier = ">=4.2.0" },
-    { name = "pandas", specifier = ">=3.0" },
+    { name = "pandas", specifier = ">=3.0,<4" },
     { name = "plotly", marker = "extra == 'charts'", specifier = ">=7.1.0" },
 ]
 provides-extras = ["notebook", "charts"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "nbformat", specifier = ">=4.2.0" },
-    { name = "plotly", specifier = ">=7.1.0" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "security-notebook-tools", extras = ["charts"] },
 ]
 
 [[package]]
