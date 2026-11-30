@@ -18,7 +18,7 @@ from security_notebook_tools import (
 )
 import security_notebook_tools
 
-security_notebook_tools.__version__  # "12.1.0"
+security_notebook_tools.__version__  # "13.0.0"
 ```
 
 Submodules are private and may change. The exception classes are not exported.
@@ -1163,4 +1163,4 @@ To run a query several times, see [`exec_query_runs`](#exec_query_runs); to comp
 
 ## `__version__`
 
-The installed version string, e.g. `"12.1.0"`.
+The installed version string, e.g. `"13.0.0"`.

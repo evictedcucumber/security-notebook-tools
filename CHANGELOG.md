@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 13.0.0 - 2026-11-30
 
 ### Breaking
 
