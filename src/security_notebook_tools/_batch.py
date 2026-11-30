@@ -939,7 +939,10 @@ def exec_batch_query(
       each of the two comparisons must appear (outside comments and strings), and any other
       comparison of ``BatchStart`` or ``BatchEnd`` (``>``, ``<=``, ``==``, ``!=``, ``between``,
       or the wrong variable) is rejected, so that a row on a boundary is counted in one window
-      only. Other uses, such as ``extend WindowStart = BatchStart``, are fine.
+      only. Other uses, such as ``extend WindowStart = BatchStart``, are fine. The check needs
+      the two comparisons only once, so when the query reads several tables (in ``let``
+      statements, a ``join`` or a ``union``), filter each of them; on ADX nothing else bounds
+      the tables you don't.
     * Sentinel also sends each window as the API time range. The 1-day default and the "set in
       query" rules of ``exec_query`` do not apply; the window is the time range.
     * ADX has no API time range; the filter above is what windows the query.
