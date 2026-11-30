@@ -386,3 +386,87 @@ def test_resolve_adx_database_on_a_workspace_url(monkeypatch):
     monkeypatch.setenv("ADX_DATABASE", "other-ws")
     with pytest.raises(ConfigurationError, match="not the workspace"):
         config.resolve_adx_database(_ws(WS_PATH))
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://user:s3cret@x.kusto.windows.net",
+        "https://user:s3/cret@x.kusto.windows.net",
+        "https://x.kusto.windows.net/?sig=s3cret",
+        "https://x.kusto.windows.net#s3cret",
+        "https://x.kusto.windows.net:99/?a=b&sig=s3cret",
+        "http://user:s3cret@x.kusto.windows.net",
+        "https://u:s3cret@x.kusto.windows.net/db?x=1",
+    ],
+)
+def test_cluster_uri_error_hides_secrets(uri):
+    with pytest.raises(ConfigurationError, match="ADX_CLUSTER_URI") as error:
+        config.validate_cluster_uri(uri)
+    assert "s3cret" not in str(error.value)
+    assert "user:" not in str(error.value)
+    assert ("x.kusto.windows.net" in str(error.value)) == ("@" not in uri)
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        (
+            "https://user:s3cret@x.kusto.windows.net:443/db?sig=s3cret#frag",
+            "'https://\N{HORIZONTAL ELLIPSIS}'",
+        ),
+        ("https://u:s3/cret@X.Kusto.Windows.net/db", "'https://\N{HORIZONTAL ELLIPSIS}'"),
+        ("https://user:pa#ss@host", "'https://\N{HORIZONTAL ELLIPSIS}'"),
+        ("https://user:pa?ss@host", "'https://\N{HORIZONTAL ELLIPSIS}'"),
+        ("https://host/db@token", "'https://\N{HORIZONTAL ELLIPSIS}'"),
+        ("https://x.kusto.windows.net:443/db?sig=1", "'https://x.kusto.windows.net'"),
+        ("0123456789abcdef0123456789abcdef", "a 32-character value starting '0123'"),
+        ("12345678-1234-1234-1234-123456789abc", "'12345678-1234-1234-1234-123456789abc'"),
+        ("rg-security-prod", "'rg-security-prod'"),
+        ("a" * 12, "'" + "a" * 12 + "'"),
+        ("a" * 13, "a 13-character value starting 'aaa'"),
+        ("https://[::1]:8080/p?q=1", "'https://[::1]'"),
+        ("not-a-guid", "'not-a-guid'"),
+        ("1111-2222", "'1111-2222'"),
+        ("sentinel_ws (prod)", "'sentinel_ws (prod)'"),
+        ("user:s3cret@tenant", "a 18-character value starting 'user'"),
+        ("a=b", "a 3-character value"),
+        ("x@y?z", "a 5-character value starting 'x'"),
+        ("abc#def", "a 7-character value starting 'a'"),
+        ("sig=AbCdEfGhIjKlMnOpQrStUvWxYz", "a 30-character value starting 'sig='"),
+        ("8Q~" + "a1B2c3D4e5" * 4, "a 43-character value starting '8Q~a'"),
+        ("x" * 500, "a 500-character value starting 'xxxx'"),
+        ("ab-" * 12, "'" + "ab-" * 12 + "'"),
+        ("ab-" * 12 + "c", "a 37-character value starting 'ab-a'"),
+        ("line\nbreak", "a 10-character value starting 'li'"),
+        ("", "''"),
+    ],
+)
+def test_shown_never_echoes_a_possible_secret(value, shown):
+    assert config._shown(value) == shown
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "user:s3cret@tenant",
+        "tenant?key=s3cret",
+        "tenant#s3cret",
+        "key=s3cret-value",
+        "s" * 60 + "==",
+    ],
+)
+def test_error_for_a_value_that_is_not_a_url_does_not_echo_it(secret):
+    with pytest.raises(ConfigurationError) as error:
+        config.validate_tenant_id(secret)
+    assert "s3cret" not in str(error.value)
+    assert secret not in str(error.value)
+    with pytest.raises(ConfigurationError) as error:
+        config.validate_guid(secret, "V")
+    assert secret not in str(error.value)
+    assert len(str(error.value)) < 200
+
+
+def test_invalid_values_are_still_quoted_for_diagnosis():
+    with pytest.raises(ConfigurationError, match="got 'not-a-guid'"):
+        config.validate_guid("not-a-guid", "V")

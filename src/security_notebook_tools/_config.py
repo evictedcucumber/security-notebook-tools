@@ -7,8 +7,10 @@ Every resolved value is validated before use (see the ``resolve_*`` functions), 
 setting fails early with a :class:`ConfigurationError` instead of reaching the Azure SDKs.
 
 Logging (``security_notebook_tools.config``) is DEBUG only and names the variable and where the
-value came from, never the value. A rejected value is reported once, at the public function
-that was called, with the value masked.
+value came from, never the value. A :class:`ConfigurationError` quotes a rejected value (see
+:func:`_shown`: a URL as scheme and host only, a value that is not plain and short as its
+length and first characters), and the log records it once, redacted, at the public function
+that was called.
 """
 
 from __future__ import annotations
@@ -87,6 +89,35 @@ _WORKSPACE_URL_FORM = (
 )
 
 
+_MAX_PLAIN = 36  # a GUID is the longest value echoed in full
+_MAX_RUN = 12  # a longer run of letters and digits could be a key or token, not a name
+_PLAIN_RE = re.compile(r"[A-Za-z0-9 _.()/:-]*", re.ASCII)
+_RUN_RE = re.compile(rf"[A-Za-z0-9]{{{_MAX_RUN + 1}}}", re.ASCII)
+_URL_RE = re.compile(r"([a-z][a-z0-9+.-]*)://([^/?#]*)", re.IGNORECASE | re.DOTALL)
+_HOST_RE = re.compile(r"\[[^\]]*\]|[^:]+")
+
+
+def _shown(value: str) -> str:
+    """Describe ``value`` for an error message without echoing a possible secret.
+
+    A URL shows its scheme and host only (no user info, port, path, query or fragment), and
+    only its scheme if the value holds an ``@`` anywhere, since a password can contain ``/``,
+    ``?`` and ``#``. A short value of plain characters (letters, digits and ``space _ . ( ) / :
+    -``) with no run of more than 12 letters or digits is quoted. Anything else shows its length
+    and first few characters.
+    """
+    url = _URL_RE.match(value)
+    if url:
+        if "@" in value:
+            return repr(f"{url[1]}://\N{HORIZONTAL ELLIPSIS}")
+        if host := _HOST_RE.match(url[2]):
+            return repr(f"{url[1]}://{host[0]}")
+    if len(value) <= _MAX_PLAIN and _PLAIN_RE.fullmatch(value) and not _RUN_RE.search(value):
+        return repr(value)
+    start = value[: min(4, len(value) // 4)]
+    return f"a {len(value)}-character value" + (f" starting {start!r}" if start else "")
+
+
 def from_env(value: str | None, var: str) -> str | None:
     """Return ``value`` if given, else the (non-empty) environment variable ``var``, else None."""
     if value:
@@ -120,7 +151,7 @@ def validate_guid(value: str, var: str) -> str:
     """
     value = value.strip()
     if not _GUID_RE.fullmatch(value):
-        raise ConfigurationError(f"Invalid ${var}: expected a GUID, got {value!r}.")
+        raise ConfigurationError(f"Invalid ${var}: expected a GUID, got {_shown(value)}.")
     return value
 
 
@@ -144,7 +175,7 @@ def validate_resource_group(value: str, var: str = RESOURCE_GROUP_VAR) -> str:
     if not _RESOURCE_GROUP_RE.fullmatch(value):
         raise ConfigurationError(
             f"Invalid ${var}: expected 1-90 letters, digits and '_', '-', '.', '(', ')' "
-            f"(not ending in '.'), got {value!r}."
+            f"(not ending in '.'), got {_shown(value)}."
         )
     return value
 
@@ -168,7 +199,7 @@ def validate_workspace_name(value: str, var: str = WORKSPACE_NAME_VAR) -> str:
     value = value.strip()
     if not _WORKSPACE_NAME_RE.fullmatch(value):
         raise ConfigurationError(
-            f"Invalid ${var}: expected 4-63 letters, digits and '-', got {value!r}."
+            f"Invalid ${var}: expected 4-63 letters, digits and '-', got {_shown(value)}."
         )
     return value
 
@@ -196,7 +227,7 @@ def validate_workspace_resource_id(value: str, var: str | None = None) -> str:
         subject = f"${var}" if var else "workspace resource ID"
         raise ConfigurationError(
             f"Invalid {subject}: expected /subscriptions/<GUID>/resourceGroups/<group>/providers/"
-            f"Microsoft.OperationalInsights/workspaces/<name>, got {value!r}."
+            f"Microsoft.OperationalInsights/workspaces/<name>, got {_shown(value)}."
         )
     return value
 
@@ -221,7 +252,7 @@ def validate_tenant_id(value: str, var: str = TENANT_ID_VAR) -> str:
     if not _DOMAIN_RE.fullmatch(value):
         raise ConfigurationError(
             f"Invalid ${var}: expected a GUID or domain name (letters, digits, '-', '.'), "
-            f"got {value!r}."
+            f"got {_shown(value)}."
         )
     return value
 
@@ -255,7 +286,7 @@ def validate_cluster_uri(value: str, var: str = CLUSTER_URI_VAR) -> str:
     value = value.strip()
 
     def invalid(reason: str) -> ConfigurationError:
-        return ConfigurationError(f"Invalid ${var}: {reason}, got {value!r}.")
+        return ConfigurationError(f"Invalid ${var}: {reason}, got {_shown(value)}.")
 
     if not value.startswith("https://"):
         raise invalid("the scheme must be https")
@@ -394,7 +425,7 @@ def resolve_adx_database(cluster_uri: str, value: str | None = None) -> str:
     given = resolve_database(value)
     if given is not None and given.lower() != workspace.lower():
         raise ConfigurationError(
-            f"Invalid ${DATABASE_VAR}: {given!r} is not the workspace in ${CLUSTER_URI_VAR} "
+            f"Invalid ${DATABASE_VAR}: {_shown(given)} is not the workspace in ${CLUSTER_URI_VAR} "
             f"({workspace!r}), the only one whose table plans the cost guard checks. Unset it or "
             "set it to that name."
         )
