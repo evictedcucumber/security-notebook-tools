@@ -146,6 +146,113 @@ def test_identifier_glued_to_a_number_is_refused(text):
         kql.tokenize(text)
 
 
+GUID = "74be27de-1e4e-49d9-b579-fe0b331d3642"
+
+
+@pytest.mark.parametrize(
+    ("literal", "body"),
+    [
+        ("datetime(2026-01-01T00:00:00Z)", "2026-01-01T00:00:00Z"),
+        ("datetime(2026-01-01)", "2026-01-01"),
+        ("datetime(2026-01-01T12:30Z)", "2026-01-01T12:30Z"),
+        ("datetime(2026-01-01T12:30:00.123Z)", "2026-01-01T12:30:00.123Z"),
+        ("datetime(2026-01-01 12:30:00)", "2026-01-01 12:30:00"),
+        ("datetime(2026-01-01 12:30:00Z)", "2026-01-01 12:30:00Z"),
+        ("datetime(2026-01-01T00:00:00+01:00)", "2026-01-01T00:00:00+01:00"),
+        ("datetime(2026-01-01T00:00:00-05:30)", "2026-01-01T00:00:00-05:30"),
+        (f"guid({GUID})", GUID),
+        ("guid(00000000-0000-0000-0000-000000000000)", "00000000-0000-0000-0000-000000000000"),
+        ("guid(1E4E1E4E-1E4E-1E4E-1E4E-1E4E1E4E1E4E)", "1E4E1E4E-1E4E-1E4E-1E4E-1E4E1E4E1E4E"),
+    ],
+)
+def test_unquoted_datetime_and_guid_literals(literal, body):
+    name = literal.split("(")[0]
+    expected = [("id", name), ("p", "("), ("str", body), ("p", ")")]
+    assert _texts(literal) == expected
+    assert _texts(f'{name}("{body}")') == expected  # the same tokens as the quoted form
+    assert kql.tokenize(literal)[2].raw == f'"{body}"'
+
+
+def test_unquoted_literal_in_a_query():
+    tokens = _texts(
+        "T | where A > datetime(2026-01-01T00:00:00Z)"
+        " and B between (datetime(2026-01-01) .. datetime(2026-01-02T12:30:00.123Z))"
+        f" and C == guid({GUID}) | take 1"
+    )
+    assert [text for kind, text in tokens if kind == "id"] == [
+        *("T", "where", "A", "datetime", "and", "B", "between", "datetime", "datetime"),
+        *("and", "C", "guid", "take"),
+    ]
+    assert [text for kind, text in tokens if kind == "str"] == [
+        "2026-01-01T00:00:00Z",
+        "2026-01-01",
+        "2026-01-02T12:30:00.123Z",
+        GUID,
+    ]
+    assert [text for kind, text in tokens if kind == "num"] == ["1"]
+
+
+def test_unquoted_literal_keeps_the_rest_of_the_query_visible():
+    tokens = kql.tokenize("datetime(2026-01-01T00:00:00Z) | union BasicTable")
+    assert [t.text for t in tokens][-3:] == ["|", "union", "BasicTable"]
+    assert tokens[-1].kind == "id" and not tokens[-1].quoted
+
+
+def test_unquoted_literal_may_have_blanks_before_the_parenthesis_only():
+    tokens = kql.tokenize("x datetime \t(2026-01-01T00:00:00Z)")
+    assert [(t.text, t.spaced) for t in tokens] == [
+        ("x", False),
+        ("datetime", True),
+        ("(", True),
+        ("2026-01-01T00:00:00Z", False),
+        (")", False),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "datetime(2026-01-01Tfoo)",  # trailing junk
+        "datetime(2026-01-01T00:00:00Zx)",
+        "datetime(2026-01-01T00:00:00Z Aux_CL)",  # a table name in the body
+        "datetime(2026-01-01TAux_CL)",
+        "datetime(2026-01-01T00:00:00Z",  # unclosed
+        "datetime(2026-01-01T00:00:00Z]",
+        "datetime((2026-01-01T00:00:00Z))",  # nested parentheses
+        "datetime( 2026-01-01T00:00:00Z)",  # blanks inside
+        "datetime(2026-01-01T00:00:00Z )",
+        "datetime(\n2026-01-01T00:00:00Z)",
+        "datetime(/*c*/2026-01-01T00:00:00Z)",
+        "datetime(2026-01-01Z)",  # a zone needs a time
+        "datetime(2026-01-01T00:00:00+0100)",
+        "datetime(2026-01-01T00:00:00Z, 1)",
+        "DateTime(2026-01-01T00:00:00Z)",
+        "xdatetime(2026-01-01T00:00:00Z)",  # one identifier, not the name datetime
+        "5datetime(2026-01-01T00:00:00Z)",  # glued to a number
+        "1.5guid(" + GUID + ")",
+        "guid(74be27de-xyz)",
+        f"guid({GUID}0)",
+        f"guid({GUID[:-1]})",
+        f"guid({GUID.replace('-', '')})",
+        f"guid({GUID.upper().replace('E', 'G')})",
+        f"guid(({GUID}))",
+        f"guid({GUID}, 1)",
+        f"Guid({GUID})",
+        f"toguid({GUID})",
+        f"guid\n({GUID})",
+        "time(2026-01-01T00:00:00Z)",
+        "timespan(2026-01-01T00:00:00Z)",
+        "dynamic(2026-01-01T00:00:00Z)",
+        "print 2026-01-01T00:00:00Z",
+        "print 74be27de-1e4e-49d9-b579-fe0b331d3642",
+        "1d2x",
+    ],
+)
+def test_unquoted_literal_that_does_not_match_in_full_is_refused(text):
+    with pytest.raises(ConfigurationError, match="ambiguous number literal"):
+        kql.tokenize(text)
+
+
 def test_keywords_are_case_sensitive_for_allowing():
     tokens = kql.tokenize("print Print")
     assert tokens[0].is_kw("print")

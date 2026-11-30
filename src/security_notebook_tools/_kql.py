@@ -5,7 +5,9 @@ punctuation, with comments removed, so the guards can reason about code without 
 text inside strings or comments. It is deliberately strict: anything it cannot tokenize with
 certainty (an unterminated string, a non-ASCII character outside a string, a newline inside a
 quoted string) raises :class:`ConfigurationError` rather than guessing, because a string literal
-the guard misreads could hide a table name from it.
+the guard misreads could hide a table name from it. The one exception is a ``datetime(...)`` or
+``guid(...)`` call whose unquoted body is a strict, fully matched literal (see ``_LITERAL_CALL``):
+it is tokenized exactly like the same call with a quoted string.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from ._exceptions import ConfigurationError
 # literals vary, so the cost guard's verdict on one window holds for every window (see
 # _tablepolicy.batch_check).
 _STAMP = r'datetime\("\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z"\)'
-_PREFIX_RE = re.compile(rf"let BatchStart = {_STAMP}; let BatchEnd = {_STAMP};\n", re.ASCII)
+BATCH_PREFIX_RE = re.compile(rf"let BatchStart = {_STAMP}; let BatchEnd = {_STAMP};\n", re.ASCII)
 
 # Order matters: comments and strings are consumed before identifiers and punctuation so that
 # their contents are never scanned as code. Verbatim strings (@"..." / @'...') double the quote
@@ -30,12 +32,23 @@ _PREFIX_RE = re.compile(rf"let BatchStart = {_STAMP}; let BatchEnd = {_STAMP};\n
 # whose escape rules are unclear). The ``h`` prefix of ``h"..."`` is read as an identifier
 # followed by an ordinary string, which is equivalent for scanning. A number takes only a valid
 # literal suffix (``1d``, ``10min``, ``0x1F``, ``1e3``); ``tokenize`` refuses an identifier
-# glued to a number (``10AuxT``), because the service might read it differently.
+# glued to a number (``10AuxT``), because the service might read it differently. The one
+# exception is ``lit``, a ``datetime(...)`` or ``guid(...)`` call with a strict unquoted body
+# (``_LITERAL_CALL``); it is tried before ``ident``.
 # Control characters and unusual line breaks are refused before scanning (see ``tokenize``).
 _UNITS = (
     r"(?:microseconds?|micros?|milliseconds?|millis?|ticks?|ms|seconds?|secs?|minutes?|min"
     r"|hours?|hrs?|days?|d|h|m|s)"
 )
+_DATETIME_BODY = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?"
+)
+_GUID_BODY = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+# Lower-case name (case-sensitive, like the service), optional blanks before "(", a body that
+# must match in full and ")". No blanks, comments or nesting inside; anything else falls back to
+# the ordinary scan.
+_LITERAL_CALL = rf"(?:datetime[ \t]*\({_DATETIME_BODY}\)|guid[ \t]*\({_GUID_BODY}\))"
 _TOKEN = re.compile(
     r"(?P<ws>[ \t\r\n]+)"
     r"|(?P<comment>//[^\r\n]*)"
@@ -43,6 +56,7 @@ _TOKEN = re.compile(
     r"|(?P<str>@\"(?:[^\"\r\n]|\"\")*\"|@'(?:[^'\r\n]|'')*'"
     r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
     r"|(?P<bad>@?[\"']|@[hH][\"']|```|~~~)"
+    rf"|(?P<lit>{_LITERAL_CALL})"
     r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
     rf"|(?P<num>0[xX][0-9A-Fa-f]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?{_UNITS}?)"
     r"|(?P<punct>[\x21-\x7e])"
@@ -249,8 +263,9 @@ class Token(NamedTuple):
 def _scan(kql: str, *, strict: bool) -> Iterator[tuple[str, str]]:
     """Yield ``(kind, text)`` pieces covering ``kql``.
 
-    Kinds are ``ws``, ``comment``, ``ml``, ``str``, ``ident``, ``num``, ``punct`` and, only when
-    not ``strict``, ``bad``. In strict mode anything unrecognised raises ConfigurationError.
+    Kinds are ``ws``, ``comment``, ``ml``, ``str``, ``lit``, ``ident``, ``num``, ``punct`` and,
+    only when not ``strict``, ``bad``. In strict mode anything unrecognised raises
+    ConfigurationError.
     """
     pos = 0
     while pos < len(kql):
@@ -288,7 +303,10 @@ def tokenize(kql: str) -> list[Token]:
 
     String literals become ``"str"`` tokens holding their inner text. A string literal that is
     the only thing between ``[`` and ``]`` is an escaped identifier (``['My Table']``) and is
-    returned as a quoted ``"id"`` token instead.
+    returned as a quoted ``"id"`` token instead. ``datetime(2026-01-01T00:00:00Z)`` and
+    ``guid(74be27de-1e4e-49d9-b579-fe0b331d3642)`` (a strictly matching unquoted body, see
+    ``_LITERAL_CALL``) give the tokens of ``datetime("2026-01-01T00:00:00Z")``: the name, ``(``,
+    a ``"str"`` token and ``)``.
 
     Raises:
         ConfigurationError: The text cannot be tokenized with certainty (see module docstring).
@@ -304,7 +322,7 @@ def tokenize(kql: str) -> list[Token]:
     previous = ""
     gap = False
     for kind, text in _scan(kql, strict=True):
-        if kind == "ident" and previous == "num":
+        if kind in ("ident", "lit") and previous == "num":
             raise ConfigurationError(
                 f"The KQL contains an ambiguous number literal ({raw[-1].text}{text}), so it "
                 "cannot be analysed safely. The query was not sent."
@@ -313,7 +331,16 @@ def tokenize(kql: str) -> list[Token]:
         if kind in ("ws", "comment"):
             gap = True
             continue
-        if kind == "ml":
+        if kind == "lit":
+            head, _, body = text[:-1].partition("(")
+            name = head.rstrip(" \t")
+            raw += [
+                Token("id", name, spaced=gap),
+                Token("p", "(", spaced=len(name) != len(head)),
+                Token("str", body, raw=f'"{body}"'),
+                Token("p", ")"),
+            ]
+        elif kind == "ml":
             raw.append(Token("str", text[3:-3], raw=text, spaced=gap))
         elif kind == "str":
             literal = text[2:-1] if text[0] == "@" else text[1:-1]
