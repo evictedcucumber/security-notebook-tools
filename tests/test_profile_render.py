@@ -10,7 +10,7 @@ from security_notebook_tools import _profile_render as render
 from security_notebook_tools import _render
 from security_notebook_tools._profile import profile_dict
 from security_notebook_tools._profile_render import (
-    _Stats,
+    Stats,
     fmt_bytes,
     fmt_count,
     fmt_seconds,
@@ -81,8 +81,8 @@ def test_formatters():
 
 
 def test_key_lookup_matches_sentinel_and_adx_spellings():
-    sentinel = _Stats(profile_dict(SENTINEL, 1))
-    adx = _Stats(profile_dict(ADX, 1))
+    sentinel = Stats(profile_dict(SENTINEL, 1))
+    adx = Stats(profile_dict(ADX, 1))
     assert sentinel.number("resourceusage.memory.peakpernode") == 5 * 1024**2
     assert adx.number("resourceusage.memory.peakpernode") == 2048
     assert sentinel.seconds("resourceusage.cpu.totalcpu") == 2.5
@@ -91,7 +91,7 @@ def test_key_lookup_matches_sentinel_and_adx_spellings():
 
 
 def test_sentinel_summary_sections_and_shares():
-    rows = summary_rows(_Stats(profile_dict(SENTINEL, 2), (4, 2)))
+    rows = summary_rows(Stats(profile_dict(SENTINEL, 2), (4, 2)))
     assert list(dict.fromkeys(r.section for r in rows)) == [
         "Time",
         "CPU",
@@ -103,10 +103,7 @@ def test_sentinel_summary_sections_and_shares():
         "Tables",
     ]
     by = _by_metric(rows)
-    assert (
-        by["Time", "Wall time (client)"].value == "2 s"
-        or "2" in by["Time", "Wall time (client)"].value
-    )
+    assert by["Time", "Wall time (client)"].value == "2 s"
     assert by["CPU", "Total"].value == "2.5 s"
     assert by["Memory", "Peak per node"].value == "5.0 MiB"
     rows_scanned = by["Data scanned", "Rows scanned"]
@@ -123,7 +120,7 @@ def test_sentinel_summary_sections_and_shares():
 
 
 def test_adx_summary_leaves_out_sections_without_data():
-    rows = summary_rows(_Stats(profile_dict(ADX, 1)))
+    rows = summary_rows(Stats(profile_dict(ADX, 1)))
     assert list(dict.fromkeys(r.section for r in rows)) == [
         "Time",
         "CPU",
@@ -134,7 +131,7 @@ def test_adx_summary_leaves_out_sections_without_data():
 
 
 def test_non_finite_values_are_skipped():
-    stats = _Stats(
+    stats = Stats(
         {
             "query.inputDatasetStatistics.rows.scanned": 5,
             "query.inputDatasetStatistics.rows.total": float("nan"),
@@ -145,14 +142,14 @@ def test_non_finite_values_are_skipped():
 
 
 def test_summary_without_statistics_has_a_note():
-    rows = summary_rows(_Stats(profile_dict(None, 1), (1, 1)))
+    rows = summary_rows(Stats(profile_dict(None, 1), (1, 1)))
     assert [r.section for r in rows] == ["Time", "Result", "Result", "Note"]
     assert "no statistics" in rows[-1].value
 
 
 def test_unused_keys_are_listed_in_all_statistics():
     profile = profile_dict(SENTINEL, 1)
-    stats = _Stats(profile)
+    stats = Stats(profile)
     summary_rows(stats)
     html = render._unused_html(profile, stats)
     assert "All statistics (4)" in html
@@ -163,7 +160,7 @@ def test_unused_keys_are_listed_in_all_statistics():
 
 def test_all_statistics_omitted_when_everything_is_used():
     profile = {"client_elapsed_seconds": 1}
-    stats = _Stats(profile)
+    stats = Stats(profile)
     summary_rows(stats)
     assert render._unused_html(profile, stats) is None
 
@@ -294,3 +291,10 @@ def test_batch_text_has_no_chart(plain, capsys):
         [_window(1, 2.0), _window(2, 5.0)], {"windows": 2, "client_elapsed_seconds": 3}, (2, 1)
     )
     assert "CPU time per window" not in capsys.readouterr().err
+
+
+def test_summary_values_are_html_escaped():
+    rows = [render.Row("Data scanned", "Scanned time range", "<b>x</b> → <i>y</i>")]
+    html = render._summary_styler(rows, "Query profile").to_html()
+    assert "<b>x</b>" not in html
+    assert "&lt;b&gt;x&lt;/b&gt;" in html

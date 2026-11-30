@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import math
 import statistics
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
@@ -17,14 +18,14 @@ from ._format import _TABLE_STYLES
 from ._log import dependency_call
 from ._profile import PROFILE_ATTR, total_profile
 from ._profile_render import (
-    _INPUT,
-    _SHARDS,
-    _USAGE,
-    _ratio,
-    _Stats,
+    INPUT,
+    SHARDS,
+    USAGE,
+    Stats,
     fmt_bytes,
     fmt_count,
     fmt_seconds,
+    ratio,
 )
 from ._query import _check_bool
 
@@ -50,99 +51,97 @@ class _Metric(NamedTuple):
     name: str
     unit: str
     direction: int
-    get: Callable[[_Stats], float | None]
+    get: Callable[[Stats], float | None] | None  # None: not read from a profile
 
 
-def _number(key: str) -> Callable[[_Stats], float | None]:
+def _number(key: str) -> Callable[[Stats], float | None]:
     return lambda s: s.number(key)
 
 
-def _seconds(key: str) -> Callable[[_Stats], float | None]:
+def _seconds(key: str) -> Callable[[Stats], float | None]:
     return lambda s: s.seconds(key)
 
 
-def _share(hit: str, total: str) -> Callable[[_Stats], float | None]:
-    def get(stats: _Stats) -> float | None:
+def _share(hit: str, total: str) -> Callable[[Stats], float | None]:
+    def get(stats: Stats) -> float | None:
         a, b = stats.number(hit), stats.number(total)
         return None if a is None or not b else a / b * 100
 
     return get
 
 
-def _hit_ratio(prefix: str) -> Callable[[_Stats], float | None]:
-    return lambda s: _ratio(s.number(prefix + "hitbytes"), s.number(prefix + "missbytes"))
+def _hit_ratio(prefix: str) -> Callable[[Stats], float | None]:
+    return lambda s: ratio(s.number(prefix + "hitbytes"), s.number(prefix + "missbytes"))
 
 
-def _shape(index: int) -> Callable[[_Stats], float | None]:
+def _shape(index: int) -> Callable[[Stats], float | None]:
     return lambda s: None if s.shape is None else float(s.shape[index])
 
 
 _METRICS = [
     _Metric("Time", "Wall time (client)", "seconds", _LOWER, _number("clientelapsedseconds")),
     _Metric("Time", "Execution time (service)", "seconds", _LOWER, _seconds("executiontime")),
-    _Metric("CPU", "Total", "seconds", _LOWER, _seconds(_USAGE + "cpu.totalcpu")),
-    _Metric("CPU", "User", "seconds", _LOWER, _seconds(_USAGE + "cpu.user")),
-    _Metric("CPU", "Kernel", "seconds", _LOWER, _seconds(_USAGE + "cpu.kernel")),
-    _Metric("Memory", "Peak per node", "bytes", _LOWER, _number(_USAGE + "memory.peakpernode")),
-    _Metric("Data scanned", "Rows scanned", "count", _LOWER, _number(_INPUT + "rows.scanned")),
+    _Metric("CPU", "Total", "seconds", _LOWER, _seconds(USAGE + "cpu.totalcpu")),
+    _Metric("CPU", "User", "seconds", _LOWER, _seconds(USAGE + "cpu.user")),
+    _Metric("CPU", "Kernel", "seconds", _LOWER, _seconds(USAGE + "cpu.kernel")),
+    _Metric("Memory", "Peak per node", "bytes", _LOWER, _number(USAGE + "memory.peakpernode")),
+    _Metric("Data scanned", "Rows scanned", "count", _LOWER, _number(INPUT + "rows.scanned")),
+    _Metric("Data scanned", "Extents scanned", "count", _LOWER, _number(INPUT + "extents.scanned")),
     _Metric(
-        "Data scanned", "Extents scanned", "count", _LOWER, _number(_INPUT + "extents.scanned")
-    ),
-    _Metric(
-        "Data scanned", "Rowstore rows", "count", _LOWER, _number(_INPUT + "rowstores.scannedrows")
+        "Data scanned", "Rowstore rows", "count", _LOWER, _number(INPUT + "rowstores.scannedrows")
     ),
     _Metric(
         "Data scanned",
         "Rowstore size",
         "bytes",
         _LOWER,
-        _number(_INPUT + "rowstores.scannedvaluessize"),
+        _number(INPUT + "rowstores.scannedvaluessize"),
     ),
     _Metric(
         "Cache",
         "Memory cache hit",
         "percent",
         _HIGHER,
-        _share(_USAGE + "cache.memory.hits", _USAGE + "cache.memory.total"),
+        _share(USAGE + "cache.memory.hits", USAGE + "cache.memory.total"),
     ),
     _Metric(
         "Cache",
         "Disk cache hit",
         "percent",
         _HIGHER,
-        _share(_USAGE + "cache.disk.hits", _USAGE + "cache.disk.total"),
+        _share(USAGE + "cache.disk.hits", USAGE + "cache.disk.total"),
     ),
-    _Metric("Cache", "Hot shard hit", "percent", _HIGHER, _hit_ratio(_SHARDS + "hot.")),
-    _Metric("Cache", "Cold shard hit", "percent", _HIGHER, _hit_ratio(_SHARDS + "cold.")),
-    _Metric("Cache", "Bypass", "bytes", _LOWER, _number(_SHARDS + "bypassbytes")),
+    _Metric("Cache", "Hot shard hit", "percent", _HIGHER, _hit_ratio(SHARDS + "hot.")),
+    _Metric("Cache", "Cold shard hit", "percent", _HIGHER, _hit_ratio(SHARDS + "cold.")),
+    _Metric("Cache", "Bypass", "bytes", _LOWER, _number(SHARDS + "bypassbytes")),
     _Metric(
         "Network",
         "Inter-cluster",
         "bytes",
         _LOWER,
-        _number(_USAGE + "network.interclustertotalbytes"),
+        _number(USAGE + "network.interclustertotalbytes"),
     ),
     _Metric(
         "Network",
         "Cross-cluster",
         "bytes",
         _LOWER,
-        _number(_USAGE + "network.crossclustertotalbytes"),
+        _number(USAGE + "network.crossclustertotalbytes"),
     ),
     _Metric("Result", "Rows returned", "count", _NEUTRAL, _shape(0)),
     _Metric("Result", "Columns returned", "count", _NEUTRAL, _shape(1)),
 ]
-_RUNS = _Metric("Result", "Runs", "count", _NEUTRAL, lambda s: None)
+_RUNS = _Metric("Result", "Runs", "count", _NEUTRAL, None)
 
 
-def _stats(frame: pd.DataFrame) -> _Stats:
+def _stats(frame: pd.DataFrame) -> Stats:
     """The statistics of one frame; a batch is totalled and has no wall time."""
     profile = frame.attrs[PROFILE_ATTR]
     if isinstance(profile, list):
         profile = {
             k: v for k, v in total_profile(profile, 0).items() if k != "client_elapsed_seconds"
         }
-    return _Stats(profile, (frame.shape[0], frame.shape[1]))
+    return Stats(profile, (frame.shape[0], frame.shape[1]))
 
 
 def _best(metric: _Metric, medians: list[float]) -> float:
@@ -160,7 +159,7 @@ def _change(metric: _Metric, base: float, value: float) -> float:
     if metric.unit == "percent":
         return value - base
     if base == 0:
-        return 0.0 if value == 0 else float("nan")
+        return 0.0 if value == 0 else math.copysign(math.inf, value)
     return (value - base) / base * 100
 
 
@@ -173,7 +172,7 @@ def _spread(metric: _Metric, values: list[float]) -> float:
         return width
     median = statistics.median(values)
     if median == 0:
-        return 0.0 if width == 0 else float("nan")
+        return 0.0 if width == 0 else math.inf
     return width / abs(median) * 100
 
 
@@ -186,15 +185,14 @@ def _build(
     """The numeric frame, the metrics of its rows and each row's per-query (min, max) runs."""
     stats = [[_stats(f) for f in runs] for runs in queries]
     metrics, rows, ranges = [], [], []
-    for metric in [*_METRICS, _RUNS]:
-        if metric is _RUNS:
-            if all(len(runs) == 1 for runs in queries):
-                continue
-            found = [[float(len(runs))] for runs in queries]
-        else:
-            found = [[v for s in runs if (v := metric.get(s)) is not None] for runs in stats]
-            if not any(found):
-                continue
+    candidates = [
+        (m, [[v for s in runs if (v := m.get(s)) is not None] for runs in stats]) for m in _METRICS
+    ]
+    if any(len(runs) > 1 for runs in queries):
+        candidates.append((_RUNS, [[float(len(runs))] for runs in queries]))
+    for metric, found in candidates:
+        if not any(found):
+            continue
         ranges.append([(min(v), max(v)) if len(v) > 1 else None for v in found])
         medians = [statistics.median(v) if v else float("nan") for v in found]
         row: dict[tuple[str, str], float] = {}
@@ -214,12 +212,18 @@ def _build(
 
 def _format_change(unit: str) -> Callable[[float], str]:
     suffix = " pp" if unit == "percent" else "%"
-    return lambda x: f"0.0{suffix}" if x == 0 else f"{x:+.1f}{suffix}"
+
+    def format_change(x: float) -> str:
+        if x == 0:
+            return f"0.0{suffix}"
+        return f"{'+' if x > 0 else '-'}\u221e{suffix}" if math.isinf(x) else f"{x:+.1f}{suffix}"
+
+    return format_change
 
 
 def _format_spread(unit: str) -> Callable[[float], str]:
     suffix = " pp" if unit == "percent" else "%"
-    return lambda x: f"{x:.1f}{suffix}"
+    return lambda x: f"\u221e{suffix}" if math.isinf(x) else f"{x:.1f}{suffix}"
 
 
 def _overlap(a: tuple[float, float] | None, b: tuple[float, float] | None) -> bool:
@@ -340,8 +344,9 @@ def _category(
     if not any(wins):
         return None, "no clear winner (within run-to-run noise)"
     scores = [w - lost for w, lost in zip(wins, losses, strict=True)]
-    leaders = [q for q in range(count) if scores[q] == max(scores)]
-    if len(leaders) > 1 or not wins[leaders[0]]:
+    top = max(s for s, w in zip(scores, wins, strict=True) if w)
+    leaders = [q for q in range(count) if wins[q] and scores[q] == top]
+    if len(leaders) > 1:
         return None, f"tie between {_join([labels[q] for q in leaders])}"
     winner = leaders[0]
     return winner, labels[winner] + _winner_detail(rows, metrics, ranges, medians, winner)
@@ -464,9 +469,17 @@ def _runs_of(number: int, query: object) -> list[pd.DataFrame]:
             raise ConfigurationError(
                 f"{name} must be a pandas DataFrame, got {type(frame).__name__}."
             )
-        if not frame.attrs.get(PROFILE_ATTR):
+        profile = frame.attrs.get(PROFILE_ATTR)
+        if not profile:
             raise ConfigurationError(
                 f"{name} has no query profile; run its query with profile=True."
+            )
+        if not isinstance(profile, dict | list) or (
+            isinstance(profile, list) and not all(isinstance(w, dict) for w in profile)
+        ):
+            raise ConfigurationError(
+                f"{name} has an unusable query profile in attrs['profile']; "
+                "run its query again with profile=True."
             )
     return frames
 
@@ -492,7 +505,7 @@ def _labels_for(labels: Sequence[str] | None, count: int) -> list[str]:
 
 
 def compare_performance(
-    *queries: pd.DataFrame | Sequence[pd.DataFrame],
+    *queries: pd.DataFrame | list[pd.DataFrame] | tuple[pd.DataFrame, ...],
     labels: Sequence[str] | None = None,
     debug: bool = False,
 ) -> Styler:

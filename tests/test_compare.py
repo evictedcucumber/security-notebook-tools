@@ -126,7 +126,7 @@ def test_zero_baseline():
     a = _frame(**_profile(scanned=0, peak=0))
     b = _frame(**_profile(scanned=5, peak=0))
     data = compare_performance(a, b).data
-    assert math.isnan(data.loc[ROWS, ("Query 2", "vs best")])
+    assert data.loc[ROWS, ("Query 2", "vs best")] == math.inf
     assert data.loc[ROWS, ("Query 1", "vs best")] == 0.0
     assert data.loc[MEMORY, ("Query 2", "vs best")] == 0.0
 
@@ -265,7 +265,7 @@ def test_spread_with_zero_median():
     differing = [_frame(**_profile(peak=p)) for p in (0, 0, 5)]
     data = compare_performance(same, differing).data
     assert data.loc[MEMORY, ("Query 1", "Spread")] == 0.0
-    assert math.isnan(data.loc[MEMORY, ("Query 2", "Spread")])
+    assert data.loc[MEMORY, ("Query 2", "Spread")] == math.inf
 
 
 def test_spread_nan_when_fewer_than_two_values():
@@ -612,3 +612,27 @@ def test_double_weight_category_outweighs_single_weight_one():
     b = _frame(**_profile(execution="00:00:02", peak=1000))
     overall = _summary(a, b, labels=["A", "B"]).overall
     assert overall == "A, 2 of 6 points (Time \u00d72). B is best in Memory."
+
+
+def test_change_from_a_zero_baseline_is_shown_and_coloured():
+    a = _frame(**_profile(scanned=0))
+    b = _frame(**_profile(scanned=5))
+    styler = compare_performance(a, b)
+    assert "+\u221e%" in styler.to_html()
+    assert WORSE_COLOR in styler.to_html()
+
+
+def test_summary_tie_names_only_queries_with_wins():
+    a = _frame(**_profile(execution="00:00:02", wall=1.0))
+    b = _frame(**_profile(execution="00:00:01", wall=2.0))
+    c = _frame(**{"resource_usage.memory.peak_per_node": 1})
+    categories = dict(_summary(a, b, c, labels=["A", "B", "C"]).categories)
+    assert categories["Time"] == "tie between A and B"
+
+
+@pytest.mark.parametrize("profile", ["text", 5, ("a",), [1, 2]])
+def test_unusable_profile_attr_is_a_configuration_error(profile):
+    bad = _frame()
+    bad.attrs["profile"] = profile
+    with pytest.raises(ConfigurationError, match="unusable query profile"):
+        compare_performance(bad, _frame(**_profile()))
