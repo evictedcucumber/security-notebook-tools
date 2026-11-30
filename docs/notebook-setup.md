@@ -6,13 +6,13 @@ developing this repository itself, see the README and `.vscode/` in the repo.
 ## 1. Create a project and install the package
 
 ```sh
-uv init my-sec-notebooks
+uv init --python 3.14 my-sec-notebooks
 cd my-sec-notebooks
 uv add git+https://github.com/evictedcucumber/security-notebook-tools@<full-commit-sha>
 uv add --dev ipykernel
 ```
 
-Pinning to a full commit SHA is the recommended form, and install with `uv sync --locked`. A tag
+Pinning to a full commit SHA is the recommended form. Your own `uv.lock` records the resolved dependencies of your project (the package's dependencies are capped below their next major); `uv sync --locked` installs exactly that. A tag
 is less strict, because tags can be moved, and an install without a ref is the least strict (it
 takes whatever `main` is):
 
@@ -159,8 +159,9 @@ tracebacks (which may include raw service messages such as UPNs, resource IDs an
 fragments). Strip outputs (for example with `nbstripout` or "Clear All Outputs") before committing
 or sharing a notebook, and avoid `%xmode Verbose` with these calls.
 
-The result cache is keyed on tenant, workspace and query, not on the signed-in `az` account. After
-`az login` as a different account, or a permission change, call `clear_cache()`.
+The result cache is kept per signed-in `az` account, so `az login` or `az account set` needs no
+`clear_cache()`; a permission change under the same account does. See
+[Caching](api.md#caching).
 
 ## Workspace settings (`.vscode/settings.json`)
 

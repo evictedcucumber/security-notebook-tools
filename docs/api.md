@@ -40,7 +40,7 @@ exec_query(
 ```
 
 Run KQL against Microsoft Sentinel (default) or Azure Data Explorer (ADX). Authentication uses
-the Azure CLI, so run `az login` first. Sentinel queries pass the [cost guard](#cost-guard-sentinel-only).
+the Azure CLI, so run `az login` first. Sentinel queries pass the [cost guard](cost-guard.md#cost-guard).
 
 `Timespan` is `timedelta | tuple[datetime, datetime] | tuple[datetime, timedelta]`.
 
@@ -48,13 +48,13 @@ the Azure CLI, so run `az login` first. Sentinel queries pass the [cost guard](#
 
 | Name | Description |
 | --- | --- |
-| `kql` | The KQL query, a non-blank string. With `target="adx"`, text starting with `.` (after leading whitespace) is run as a management command, but only `.show` commands (such as `.show tables`, case-insensitive) are allowed; any other command raises `ConfigurationError` without contacting the service. Every ADX request is sent read-only (`request_readonly`), and ADX text using `cluster()`, `external_table()`, `externaldata` or a data-reading `evaluate` plugin (`sql_request`, `http_request`, `python`, `r` ...) is rejected, as is text with an unterminated string, control characters or non-ASCII characters outside strings and comments. With `target="sentinel"` or a workspace URL it must pass the cost guard, and on a workspace URL a `.show` command may only be plain words (no pipe). |
+| `kql` | The KQL query, a non-blank string. With `target="adx"`, text starting with `.` (after leading whitespace) is run as a management command, but only a single `.show` command (such as `.show tables`, case-insensitive) is allowed; any other command, a second statement (`;` or another command), or a command after a leading comment raises `ConfigurationError` without contacting the service. Every ADX request is sent read-only (`request_readonly`), and ADX text using `cluster()`, `external_table()`, `externaldata` or a data-reading `evaluate` plugin (`sql_request`, `http_request`, `python`, `r` ...) is rejected, as is text with an unterminated string, control characters or non-ASCII characters outside strings and comments. With `target="sentinel"` or a workspace URL it must pass the cost guard, and on a workspace URL a `.show` command may only be plain words (no pipe). |
 | `timespan` | Sentinel only. A `timedelta` (the period ending now), a `(start, end)` tuple of datetimes, or a `(start, timedelta)` tuple (positive length; a naive datetime is taken to be UTC). Passing it with `target="adx"` raises `ConfigurationError`; filter on time in the KQL instead. |
 | `target` | `"sentinel"` (default) or `"adx"`. |
-| `timeout` | Server-side timeout in seconds (default 300); must be a positive `int`. Applies to both targets. |
+| `timeout` | Server-side timeout in seconds (default 300); must be a positive `int` no larger than `MAX_TIMEOUT` (about 292 years; about 49 days on Windows), or it raises `ConfigurationError`. Applies to both targets. |
 | `cache` | If true (default), reuse a cached result for the same query and send nothing; if false, always run it and neither read nor write the cache. See [Caching](#caching). |
 | `raise_on_partial` | Sentinel only; no effect with `target="adx"`. If true, a partial result (the service returned some data and an error) raises `PartialResultError` instead of being returned with a warning. Default false. |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs, including the calls it makes (clients, credentials, table policy, the query itself). Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs, including the calls it makes (clients, credentials, table policy, the query itself). Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 | `profile` | If true, return the DataFrame as usual and show a "Query profile" summary in the cell output (written to stderr outside IPython). Default false. See [Query profile](#query-profile). |
 
 `target`, `timeout`, `cache`, `raise_on_partial`, `debug` and `profile` are keyword-only.
@@ -118,104 +118,8 @@ workspace/cluster and tenant.
 
 ### Cost guard (Sentinel only)
 
-The same guard also checks every `target="adx"` query sent to a workspace URL.
-
-Basic, Auxiliary and Sentinel data lake tables bill per GB scanned, and the Log Analytics query
-API cannot refuse them, so a Sentinel query may only read tables on the **Analytics** plan
-(Defender XDR tables streamed into the workspace count when they are on that plan). The check
-runs client-side before the query is sent, in `exec_query` and in the Sentinel client:
-
-1. The workspace, its tables (with their plan) and its saved functions are read from Azure
-   Resource Manager for the workspace named by `SENTINEL_SUBSCRIPTION_ID`,
-   `SENTINEL_RESOURCE_GROUP` and `SENTINEL_WORKSPACE_NAME`, using the Azure CLI credential
-   (needs `Microsoft.OperationalInsights/workspaces/tables/read` and `.../savedSearches/read`,
-   for example Log Analytics Reader). The workspace's `customerId` must equal
-   `SENTINEL_WORKSPACE_ID`. The result is cached for 5 minutes per workspace and tenant.
-   `exec_batch_query` does this, and the analysis below, once per batch rather than per window,
-   until the table plans it used are 5 minutes old; the next window then checks again.
-2. If that fails for any reason the query is not sent (`QueryError`: the tiers could not be
-   verified). There is no fallback to "allow".
-3. The KQL is tokenized (comments and string literals are ignored) and rejected if it contains:
-   - `search`, `find`, `table()`, `workspace()`, `app()`, `resource()`, `adx()`, `arg()`,
-     `cluster()`, `database()`, `external_table()`, `externaldata`, a call through an escaped
-     name (`['table']('x')`), or the `evaluate` plugins `sql_request`, `cosmosdb_sql_request`,
-     `http_request`, `http_request_post`, `mysql_request`, `postgresql_request`,
-     `azure_digital_twins_query_request`, `infer_storage_schema`, `ai_embeddings`,
-     `ai_chat_completion`, `ai_chat_completion_prompt`, `python`, `r`, or any plugin not known
-     to read only its input;
-   - `union` with a wildcard operand (`union *`, `union Sec*`);
-   - any identifier, anywhere, equal to a table that is not on the Analytics plan (a missing
-     plan counts as not Analytics) or to a saved function alias;
-   - **an operator after a pipe that is not on the allowlist** of tabular operators:
-     `where`/`filter`, `project`, `project-away`, `project-keep`, `project-rename`,
-     `project-reorder`, `extend`, `summarize`, `count`, `take`/`limit`, `top`, `top-nested`,
-     `top-hitters`, `sort`/`order`, `distinct`, `join`, `lookup`, `union`, `mv-expand`,
-     `mv-apply`, `parse`, `parse-where`, `parse-kv`, `evaluate`, `render`, `sample`,
-     `sample-distinct`, `serialize`, `as`, `getschema`, `invoke`, `make-series`, `make-graph`,
-     `graph-match`, `graph-to-table`, `graph-shortest-paths`, `graph-mark-components`,
-     `partition`, `fork`, `facet`, `scan`, `reduce`, `consume`. Hyphenated names are one
-     operator. Others (`graph-merge`, `macro-expand`, ...) are rejected. The tabular operands of
-     `join`, `lookup`, `union`, `invoke`, `evaluate`, `make-graph` (every `with` table), `fork`,
-     `facet`, `partition` and `mv-apply` are checked as sources;
-   - **a call `name(...)` where `name` is not a built-in KQL scalar, aggregate or window
-     function and not a function defined with `let f = (...) { ... }` that is in scope.** This
-     rejects saved functions and the built-in Sentinel parsers (`_Im_*`, `_ASim_*`, which are
-     not saved searches) and `_GetWatchlist()`. The target of `invoke` must be a `let`
-     function; a lone name passed to one must be `let`-bound or an Analytics table. A call to a
-     name bound by `let`, a parameter or `as` is rejected unless that name is a `let` function,
-     even if it is also a built-in name (`let min = 1; print min(2, 3)`);
-   - a function defined with `let` (a `(...) { ... }` lambda, a `view`, or an alias of one)
-     whose name is a KQL keyword or operator, or any part of a hyphenated operator (`take`,
-     `project`, `keep`, `kv`, `away` ...). Scalar and tabular `let`s may use such names
-     (`let limit = 10`);
-   - a tabular source that is not a `let`-bound name or an Analytics table. Sources are the
-     start of every statement (other than `let`, `set`, `declare`, `alias`, `pattern`,
-     `restrict`), the value of `let x =`, `union`/`join`/`lookup` operands, the first name
-     inside `(` or `{` when followed by `|`, `)` or `}` (subqueries, `materialize()`,
-     `toscalar()`, `view()`, `x in (T)`), every element that starts with a name in an `in`,
-     `!in`, `in~`, `!in~`, `has_any` or `has_all` list (so a column reference there, as in
-     `x in (colA, "b")`, is rejected unless `let`-bound), sub-queries of `partition`, `fork`,
-     `facet` and `mv-apply`, the `with` tables of `make-graph`, and a lone name at the start of
-     an argument to a `let` function (`f(t=Name)`). A `let` name is visible after its statement
-     and only inside the brackets it was defined in, parameters only inside their body, and only
-     the `| as name` operator binds a name, visible within its statement. A hyphenated operator
-     must be written without spaces (`project-keep`): `project - keep(...)` is `project`
-     followed by a call. Keywords and function
-     names are case-sensitive (`Print` is a name). Table names must match the workspace's
-     spelling exactly (`signinlogs` is rejected with a hint to use `SigninLogs`);
-   - text it cannot analyse with certainty (unterminated strings, control characters or line
-     separators anywhere, non-ASCII characters outside strings and comments, a name glued to a
-     number such as `10AuxT`, unbalanced brackets, no query body).
-
-   `print`, `datatable`, `range`, `materialize`, `toscalar` and ordinary `evaluate` plugins
-   such as `bag_unpack` are allowed.
-
-**Azure Resource Graph.** `arg("").<table>` is allowed as a table source everywhere a source is
-checked (statement start, `let` values, `union`/`join`/`lookup` operands, sub-queries, `let`
-function arguments, `make-graph` tables ...), because Azure Resource Graph is free and
-cross-service queries are read-only. Only an empty plain string (`""` or `''`) is accepted,
-followed by `.` and one of: Resources, ResourceContainers, SecurityResources, AdvisorResources,
-AlertsManagementResources, AuthorizationResources, ComputeResources, HealthResources,
-PolicyResources, ResourceChanges, ResourceContainerChanges, ServiceHealthResources,
-TagResources, AppServiceResources, NetworkResources, KubernetesConfigurationResources,
-ExtendedLocationResources, GuestConfigurationResources, MaintenanceResources,
-PatchAssessmentResources, PatchInstallationResources, DesktopVirtualizationResources,
-IoTSecurityResources, InsightsResources, RecoveryServicesResources (matched case-insensitively).
-Any other `arg(...)` form, or another table after `arg("").`, is rejected with this list.
-Whitespace and comments between the tokens are ignored. It is an Azure Monitor Preview feature:
-results are capped at 1,000 rows, and a `join` with a Log Analytics table needs
-`hint.remote=left|right` (`union` needs no hint). `target="adx"` is unchanged.
-
-Limits: this is a guard, not a guarantee. It is a tokenizer-based text check, not a KQL parser.
-It can reject harmless KQL (a column named like a non-Analytics table or a saved function; a
-column named `search`, `find`, `join`, `lookup` or `union`; `x in (SomeColumn)`; a scalar
-function missing from the built-in list; a tabular operator not on the allowlist; a table name in the wrong case; ASIM parsers and `_GetWatchlist()`), and could miss a
-construct it does not know of: a table created or moved to another plan during the 5-minute
-cache, a name used only as an argument of an ordinary built-in call, graph-match patterns (not modelled as sources), or a difference between its
-tokenizer and the service's lexer in rare literal forms. For a server-enforced guarantee use an
-identity with table-level RBAC limited to the Analytics tables and no Sentinel data lake roles,
-and set Azure budget alerts on the Basic, Auxiliary and data lake meters. For ADX, whose stored
-functions the client cannot see, add a callout policy denying the data lake and proxy hosts.
+Sentinel queries, and ADX queries on a workspace URL, may only read Analytics-plan tables. The
+rules are in [cost-guard.md](cost-guard.md#cost-guard).
 
 ### Time range (Sentinel only)
 
@@ -243,7 +147,7 @@ The first result table as a `pandas.DataFrame`, or an empty DataFrame if the que
 tables. Sentinel datetime columns are UTC-aware. `df.attrs["kql_types"]` maps each column name
 to its lowercase KQL type (`"long"`, `"dynamic"` ...), which `format_dataframe` uses.
 `df.attrs["partial"]` is always a bool: True if Sentinel returned only a partial result (a warning
-is issued and the data received is returned, so the frame may be incomplete), False otherwise,
+is issued on every partial query, attributed to the caller's line, and the data received is returned, so the frame may be incomplete), False otherwise,
 including on ADX. A partial result is never cached. Nested `dynamic` values (dicts and lists) are
 copies: changing them does not alter the cached result.
 
@@ -293,21 +197,75 @@ Known failures are raised as `QueryError` (or a subclass) with a message that ex
 An error nobody anticipated is logged at ERROR with its traceback to the `security_notebook_tools`
 logger, and raised as a `QueryError` that names the operation and chains the original exception
 (its traceback shows in the notebook). It is not retried. The log record is appended to
-`notebooks.log` (see [Logging](#logging)). Configuration and cost guard errors (`ConfigurationError`), `KeyboardInterrupt`
+`notebooks.log` (see [Logging](logging.md#logging)). Configuration and cost guard errors (`ConfigurationError`), `KeyboardInterrupt`
 and `SystemExit` are never wrapped.
 
-#### Errors in the notebook
+### Messages
+
+The exception classes are not exported; read the message. Messages you may see:
+
+- `No workspace_id configured: set the $SENTINEL_WORKSPACE_ID environment variable.` (similarly for
+  `cluster_uri` / `$ADX_CLUSTER_URI` and `database` / `$ADX_DATABASE`): set the env var.
+- `No ... configured: set the $SENTINEL_RESOURCE_GROUP environment variable.` (similarly
+  `$SENTINEL_SUBSCRIPTION_ID` and `$SENTINEL_WORKSPACE_NAME`): the cost guard needs all three to
+  locate the workspace.
+- `Invalid $SENTINEL_WORKSPACE_ID: ...` (similarly `$SENTINEL_SUBSCRIPTION_ID`,
+  `$SENTINEL_RESOURCE_GROUP`, `$SENTINEL_WORKSPACE_NAME`, `$AZURE_TENANT_ID`, `$ADX_CLUSTER_URI`,
+  `$ADX_DATABASE`): the value failed validation; see [cost-guard.md](cost-guard.md#security). An `$ADX_CLUSTER_URI` that is
+  not a Kusto cluster domain (the Sentinel data lake and any Log Analytics proxy URL that is not
+  a single-workspace URL included) says so and shows the workspace form. An `$ADX_DATABASE` that
+  does not name the workspace in a workspace URL is reported the same way.
+- `$SENTINEL_WORKSPACE_ID (...) does not match the workspace behind $SENTINEL_SUBSCRIPTION_ID /
+  $SENTINEL_RESOURCE_GROUP / $SENTINEL_WORKSPACE_NAME (customerId ...)`: the ID and the three
+  name variables point at different workspaces.
+- `Could not verify Sentinel table tiers (...), so the query was not sent.`: the cost guard
+  could not read table plans from Azure Resource Manager; check `az login` and the
+  `tables/read` and `savedSearches/read` permissions. Nothing was sent.
+- `Cost guard: table 'X' is on the Basic plan; only Analytics-plan tables can be queried ...`,
+  `Cost guard: X() is not a built-in KQL function or a function defined with `let` ...`,
+  `Cost guard: 'X' is a saved function or parser ...`, `Cost guard: 'X' is not a let-bound name
+  or a known Analytics-plan table ...`, `Cost guard: `search` is not allowed ...`, and similar:
+  the query was rejected and not sent; see [cost-guard.md](cost-guard.md#cost-guard).
+- `` `cluster()` is not allowed with target='adx' ... ``: an ADX query or command used a
+  construct that could reach the data lake or a workspace.
+- `Only '.show' management commands are allowed; ADX access is read-only.`
+- `timespan only applies to Sentinel; filter on time in the KQL for ADX.`
+- `timeout must be a positive integer number of seconds, got ...` (or `timeout must be at most ... seconds.` above `MAX_TIMEOUT`)
+- `Unknown target ...; use 'sentinel' or 'adx'.`
+- `Sentinel query failed: ...` / `ADX query failed: ...` / `ADX command failed: ...`: the
+  service rejected the query (bad KQL, no access, timeout); the service's message follows,
+  with a hint for the HTTP status and the service error code. A Sentinel request is also
+  abandoned when it has not been answered within `timeout` plus 30 seconds in total (the message
+  says so). `... could not reach the service:
+  [Errno 104] connection reset by peer ...` (or refused, timed out, DNS) is a dropped
+  connection; `exec_batch_query` retries it.
+- `... no Azure credential available ...`: install the Azure CLI and run `az login`.
+- `Unexpected X during ...`: an error the package does not handle yet. It is logged at ERROR
+  with its traceback to `notebooks.log`, and the original exception is
+  chained. Please report it.
+- `Sentinel query returned partial results: ...`: a warning, not an error, unless you pass
+  `raise_on_partial=True` (the default for `exec_query_runs`), which raises `PartialResultError` (`partial_error` is the service
+  error, `partial_data` the DataFrames received, `visualization` the raw render spec). `exec_batch_query` instead warns once,
+  `Batch query returned partial results for N of M windows ...`, and raises (naming the window)
+  with `raise_on_partial=True`.
+- `<Table> keeps N days in Analytics ...`: a warning, not an error. The time range reaches back
+  past the table's Analytics retention, so the older part returns no rows.
+
+The configuration errors above are also `ValueError`s.
+
+### Errors in the notebook
 
 In a notebook, an exception that escapes a public function is shown as a card: a title, the
 message, any notes (such as the KQL excerpt) and the full traceback collapsed under
 "Traceback". Errors the package does not handle yet are titled "Unknown error" and ask you to
 report them with the traceback. The exception is raised unchanged, so the cell still fails and
-`Run All` stops. Outside a notebook the standard traceback is printed.
+`Run All` stops. The card is shown only in notebook (ZMQ) front ends; elsewhere the standard traceback is printed
+as text.
 
 ### Raises
 
 - `ConfigurationError` (also a `ValueError`): `kql` is not a string or is blank, `timeout` is not a positive
-  integer, `cache`, `raise_on_partial`, `debug` or `profile` is not a bool, `target` is unknown, `timespan` is not a positive
+  integer or exceeds `MAX_TIMEOUT`, `cache`, `raise_on_partial`, `debug` or `profile` is not a bool, `target` is unknown, `timespan` is not a positive
   `timedelta` or a `(start, end)` / `(start, timedelta)` tuple of datetimes with a positive length,
   `timespan` is combined with `target="adx"`, a required environment variable is unset or invalid,
   `SENTINEL_WORKSPACE_ID` and the workspace named by `SENTINEL_SUBSCRIPTION_ID`,
@@ -361,7 +319,7 @@ exec_query_file(
 
 Run the KQL in a `.kql` file with `exec_query`. The file is read as UTF-8 on every call (a leading
 byte order mark is dropped and line endings become LF), and its text is passed to `exec_query` with
-the other arguments, so validation, the [cost guard](#cost-guard-sentinel-only), time range rules
+the other arguments, so validation, the [cost guard](cost-guard.md#cost-guard), time range rules
 and caching are the same. The cache is keyed by the KQL text, so an edited file runs as a new query.
 
 ### Parameters
@@ -383,6 +341,8 @@ The DataFrame `exec_query` returns for the file's text.
   in `.kql`, cannot be read (missing, a directory, no permission) or is not valid UTF-8, or
   `exec_query` raises it for the file's text or the other arguments.
 - `QueryError` and `PartialResultError`: as for [`exec_query`](#exec_query).
+
+A `path` containing a NUL byte, or one that exists but is not a regular file (a directory, a pipe), also raises `ConfigurationError`.
 
 ### Examples
 
@@ -416,7 +376,7 @@ the Log Analytics response cache (`Cache-Control: no-cache`), so every run execu
 The service's own data caches still warm up, so `warmup` unmeasured runs go first and are
 discarded: they fill those caches so cold-cache runs do not skew the measurements. Warm-up runs count
 against the service (and, for Sentinel, its query limits) like any run. No profile table is shown per
-run. Validation, the [cost guard](#cost-guard-sentinel-only) and time range rules are the
+run. Validation, the [cost guard](cost-guard.md#cost-guard) and time range rules are the
 same as for `exec_query`.
 
 ### Parameters
@@ -426,7 +386,7 @@ same as for `exec_query`.
 | `kql` | The KQL query, as for `exec_query`. |
 | `runs` | How many times to run it: an `int` from 1 to 100 (a cap against a typo hammering the service). |
 | `warmup` | Keyword-only. How many unmeasured, discarded runs to do first: an `int` from 0 to 100. Default 2. |
-| `raise_on_partial` | Keyword-only. As for `exec_query`, but default `True`: a partial run would skew the timings, and Log Analytics counts it as a failure, so repeating it can get the query blocked for several minutes (`QueryCostError`). |
+| `raise_on_partial` | Keyword-only. As for `exec_query`, but default `True`: a partial run would skew the timings, and Log Analytics counts it as a failure, so repeating it can get the query blocked for several minutes (a `QueryCost` service error). |
 
 `timespan`, `target`, `timeout` and `debug` are as for [`exec_query`](#exec_query),
 and `target` onward are keyword-only.
@@ -486,14 +446,19 @@ may be one window more; this lets a re-run reuse the cached windows in between. 
 above 1 the first window still runs alone (a bad query or configuration fails once, and the
 client, credential and table-plan caches are warm), then the rest run in parallel on up to
 `max_workers` threads; results are always in window order. The first failure stops the batch:
-windows not yet started are skipped, running ones are waited for, and the error of the
-lowest-numbered failed window is raised.
+windows not yet started are skipped and the first failure seen is raised, without waiting for
+the running ones (their queries finish in the background; what they finish later can still be
+cached, unless `clear_cache()` runs first).
 
 A window that fails with a transient error is retried up to 4 times: the service throttles it
 (HTTP 429, "too many requests"), the connection drops before a response arrives (reset by peer,
-timed out, DNS), or the service answers 502/503. The wait is a random time between 0 and 2, 4, 8
-and 16 seconds (exponential backoff with full jitter, capped at 30 s), and a warning names the
-reason each time; after that the window fails with an error that says it was retried. Other
+timed out, DNS), or the service answers 502/503. If the response has a `Retry-After` header
+(seconds or an HTTP date), the wait is that long, at most 300 seconds, plus up to 5 seconds of
+jitter; otherwise it is a random time between 0 and 2, 4, 8 and 16 seconds (exponential backoff
+with full jitter, capped at 30 s). A warning names the reason each time; after the last retry
+the window fails with an error that says it was retried. A throttled window (HTTP 429) also
+halves how many windows may start at once, down to 1, for the rest of the batch (logged at
+INFO); windows already running finish. Other
 errors (bad KQL, 401/403, a server-side timeout) are not retried. A connection that was reset or
 timed out after the attempt had already run for at least half of `timeout` was cut off for being
 too slow, not dropped by the network, so it counts as a timeout and is not retried either: the
@@ -506,14 +471,16 @@ ran for half of `timeout`) is not failed but
 split into two halves that run one after another, oldest first, each as a window of its own with
 its own `BatchStart`, `BatchEnd` and API time range. A half that times out is split again, until
 a half would be shorter than `min_interval`; then the batch fails with a `QueryTimeoutError` that
-names the smallest window tried. Each split is logged at WARNING (window bounds, how long it
+names the smallest window tried. One top-level window and all its halves may run for at most 4 ×
+`timeout` of wall-clock time, retries and waits included: a half that times out after that is not
+split again and fails the batch the same way. Each split is logged at WARNING (window bounds, how long it
 ran, the new size), never the KQL. The halves' rows are concatenated in time order, so the result
 has the same shape as an unsplit run and goes through `merge_on`/`agg_column` unchanged. Use it
 for a few heavy windows (old data is slower to scan) without shrinking `interval` for all of them.
 With `cache=True` a window that timed out is remembered (keyed like the result cache, so
-by query text, bounds and `timeout`) until `clear_cache()`, and a re-run splits it at once
-instead of waiting for another timeout; the halves come from the result cache. `cache=False`
-tries every window whole again. Without `min_interval` a window that times out fails the batch.
+by query text, bounds and `timeout`; also a window of the last 30 minutes, whose result is not
+cached) until `clear_cache()`, and a re-run splits it at once instead of waiting for another
+timeout; the halves come from the result cache. `cache=False` tries every window whole again. Without `min_interval` a window that times out fails the batch.
 
 Each window's bounds are defined for the query by `let BatchStart = datetime("..."); let
 BatchEnd = datetime("...");` added in front of your KQL. The window is half-open, so the KQL must
@@ -550,14 +517,14 @@ after the first window, so a typo fails before the other windows run.
 | `interval` | Window length, a `timedelta` (default 1 day); must be positive and give at most 10,000 windows. |
 | `min_interval` | `None` (default): a window that times out fails the batch. A `timedelta`: split a window that times out into two halves, recursively, until a half would be shorter than this; then fail, naming the smallest window tried. Must be positive and not longer than `interval`. |
 | `target` | `"sentinel"` (default) or `"adx"`. |
-| `timeout` | Server-side timeout in seconds for each window (default 300); must be a positive `int`. |
+| `timeout` | Server-side timeout in seconds for each window (default 300); must be a positive `int`, bounded as for `exec_query`. |
 | `max_workers` | Windows to run at once (default 1: one after another); an integer from 1 to 5. The cap is the Log Analytics limit of 5 concurrent queries per user; more only queue on the server, and the wait counts against `timeout`. ADX's concurrency limit is shared by everyone using the cluster, so a high value can throttle other users. |
 | `merge_on` | Column name or names to group the merged rows by. Give it together with `agg_column`; non-empty, no overlap with `agg_column`. |
 | `agg_column` | Column name or names to aggregate. Give it together with `merge_on`. |
 | `agg_func` | How to aggregate every `agg_column` (default `"sum"`): a pandas `GroupBy.agg` function name (`"sum"`, `"min"`, `"max"`, `"mean"`, `"count"`, `"first"`, `"last"` ...) or a callable. An error without `agg_column`. |
 | `cache` | If true (default), reuse a cached result for the same query and send nothing; if false, always run it and neither read nor write the cache. See [Caching](#caching). |
 | `raise_on_partial` | Sentinel only; no effect with `target="adx"`. If true, a window whose result is partial (the service returned some data and an error) fails the batch with `PartialResultError` naming the window; it is not retried or split. Default false: the partial data is kept, the frame is marked (see Returns) and one notice summarises the partial windows. |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs, including the calls it makes (every window, also those run on worker threads). Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs, including the calls it makes (every window, also those run on worker threads). Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 | `profile` | If true, every window runs fresh (like `cache=False`) and a "Query profile (N windows)" summary of the batch and a table of its windows are shown; `df.attrs["profile"]` lists each window's statistics. Default false. See [Query profile](#query-profile). |
 
 ### Returns
@@ -607,7 +574,7 @@ result (sub-windows from `min_interval` splits included), sorted by window start
   within `timeout` plus 30 seconds on Sentinel, or a connection reset after the window ran for
   half of `timeout`) fails with the
   subclass `QueryTimeoutError`, without retries (unless `min_interval` splits it; the final error
-  then names the smallest window tried).
+  then names the smallest window tried, or says the 4 × `timeout` split limit ran out).
 * `PartialResultError` (a `QueryError`): only with `raise_on_partial=True`, on Sentinel, when a
   window's result was partial. The message names the window; `partial_error`, `partial_data` and
   `visualization` are those of the window's error. The window is not retried.
@@ -634,11 +601,22 @@ df = exec_batch_query(
 )  # one row per user
 ```
 
+Details:
+
+- A window that ends less than 30 minutes before now is not cached (the data of its last minutes
+  may still be arriving), nor is a partial window.
+- The window check on `BatchStart`/`BatchEnd` is a text heuristic: a `union` or `join` side that
+  is not itself filtered on the window passes the check and returns all its rows once per
+  window, so filter every side. Only the first result table is kept.
+- If the `merge_on`/`agg_column` aggregation fails, the error carries the merged rows in
+  `partial_data`, so the data of a long batch is not lost.
+
 ## Row count
 
 Once the package is imported in a notebook, `display(df)` (or `df` as the last expression of a
 cell) shows the row count, such as `1,234 rows`, above the table. This applies to every
-`pandas.DataFrame` in the kernel, not only query results; outside IPython nothing changes.
+`pandas.DataFrame` in the kernel, not only query results; outside IPython nothing changes. The package does this by replacing the HTML formatter that IPython
+has registered for `pandas.DataFrame`.
 `format_dataframe` and each table of `format_dataframe_by` show the count as a caption above the
 table, or `Showing the first N of M rows.` when `max_rows` cuts it.
 
@@ -686,7 +664,7 @@ grouped, and a `real` shown in exponent form (`1e+20`) is left as it is.
 | --- | --- |
 | `df` | The DataFrame to format, usually the result of `exec_query`. |
 | `max_rows` | Show at most this many rows (default 1000), with a caption giving the total. `None` shows every row. Rendering very large tables can make a notebook slow. |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 
 `max_rows` and `debug` are keyword-only. `ValueError` is raised if `df` is not a DataFrame, `debug` is not a bool, or `max_rows` is not a
 positive integer or `None`.
@@ -698,6 +676,9 @@ df = exec_query("SigninLogs | take 100")
 format_dataframe(df)  # at most 1000 rows, with a caption
 format_dataframe(df, max_rows=None)  # every row
 ```
+
+Every cell is rendered: pandas' Styler element cap (`styler.render.max_elements`) is lifted for
+the returned table.
 
 ## format_dataframe_by
 
@@ -815,7 +796,7 @@ whichever template is used; `fig.update_layout(legend=...)` moves it.
 | `df` | A result with `attrs["visualization"]`, usually from `exec_query`. |
 | `title` | The chart's title. Default none, which keeps the render's `title`, if any. |
 | `hidden` | A legend entry, or a list of them, to start switched off. Default none. |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted. See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted. See [Debug output](logging.md#debug-output-in-the-cell). |
 
 `title`, `hidden` and `debug` are keyword-only. `ValueError` is raised if `df` is not a DataFrame,
 `title` is not a string, `hidden` is not a string or an iterable of strings, or `debug` is not a
@@ -833,6 +814,9 @@ render_dataframe(df)
 render_dataframe(df, title="Sign-ins per hour")
 render_dataframe(df, hidden="n")  # starts switched off; click "n" in the legend to draw it
 ```
+
+A frame with no columns raises `ConfigurationError` ("The result has no columns to draw."). A `timedelta` y column is
+plotted in seconds and the y-axis title gets "(seconds)".
 
 ## pivot_dataframe
 
@@ -881,7 +865,7 @@ copied to the result, so a pivot of a partial result stays marked.
 | `fill_value` | Cell value for combinations with no rows. Not allowed without `values`. |
 | `totals` | Add a `Total` column and a `Total` row (named in the first `index` column), aggregated with the same function over the underlying rows. With several `values` the total columns are `<value>_Total`. |
 | `max_columns` | Raise instead of building more than this many value columns (totals not counted). Default 100; `None` disables. |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 
 `agg_func`, `fill_value`, `totals`, `max_columns` and `debug` are keyword-only. It raises `ValueError`
 (`ConfigurationError`) if a name is empty, repeated, used in more than one of `index`, `columns` and
@@ -899,6 +883,9 @@ format_dataframe(
     pivot_dataframe(df, "UserPrincipalName", "ResultType", "AppDisplayName", agg_func="nunique")
 )  # distinct apps per user and result
 ```
+
+With `totals=True`, columns keep their dtypes. When adding the totals creates missing cells in an
+`int` or `bool` column, it becomes the nullable `Int64` or `boolean` dtype.
 
 ## merge_dataframe
 
@@ -942,7 +929,7 @@ input had it.
 | `merge_on` | Column name or names to group the rows by. Must be non-empty and share no column with `agg_column`. |
 | `agg_column` | Column name or names to aggregate. |
 | `agg_func` | How to aggregate every `agg_column` (default `"sum"`): any pandas `GroupBy.agg` function name (`"sum"`, `"min"`, `"max"`, `"mean"`, `"count"`, `"first"`, `"last"` ...) or a callable. |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 
 `debug` is keyword-only. It raises `ValueError` (`ConfigurationError`) if `df` is not a DataFrame or
 a non-empty sequence of DataFrames; if `merge_on` or `agg_column` is empty, not column names,
@@ -960,6 +947,8 @@ both = merge_dataframe([jan, mar], "UserPrincipalName", "n")  # one row per user
 raw = exec_query("SigninLogs | project UserPrincipalName, AppDisplayName")
 apps = merge_dataframe(raw, "UserPrincipalName", "AppDisplayName", "nunique")  # apps per user
 ```
+
+Query profiles in `attrs["profile"]` are kept, and the input frames are never modified.
 
 ## compare_performance
 
@@ -985,7 +974,7 @@ medianed with the other runs. The frames are not modified.
 | --- | --- |
 | `*queries` | Two or more queries: each a DataFrame or a list or tuple of DataFrames from `exec_query`, `exec_query_file`, `exec_query_runs` or `exec_batch_query` called with `profile=True`. |
 | `labels` | Optional column names: one non-empty, distinct string per query, in argument order. Default "Query 1" ... "Query N". |
-| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted. See [Debug output](#debug-output-in-the-cell). |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted. See [Debug output](logging.md#debug-output-in-the-cell). |
 
 `labels` and `debug` are keyword-only.
 
@@ -1036,6 +1025,10 @@ b = exec_query_runs("SigninLogs | where ResultType == 0 | take 100", 5)
 compare_performance(a, b, labels=["all", "success"])
 ```
 
+A zero baseline gives an infinite change, shown as `+∞%`. When several queries tie for the
+lead in a category, every one of them is credited with the win. A profile that cannot be used
+(`attrs["profile"]` malformed) raises `ConfigurationError`, as does a missing one.
+
 ## clear_cache
 
 ```python
@@ -1043,7 +1036,9 @@ clear_cache() -> None
 ```
 
 Forget every cached query result, and also the cached clients, credentials and table plans, so
-the next query starts fresh (new sign-in check, new cost guard lookup). See [Caching](#caching).
+the next query starts fresh (new sign-in check, new cost guard lookup). ADX clients are closed.
+Switching account with `az login` or `az account set` does not need it, as caches are kept per
+account; call it after a permission change. See [Caching](#caching).
 
 ```python
 from security_notebook_tools import clear_cache
@@ -1064,6 +1059,9 @@ below).
 - **Relative time ranges are not re-evaluated.** A `timedelta` (including the default last 1 day)
   is resolved when the query first runs; a hit returns the data from then, not from now. Pass
   absolute datetimes, or `cache=False`, when you need current data.
+- **Size limits.** Each store (the `exec_query` results, and the batch windows) holds at most
+  512 MiB. A result over 128 MiB (measured in memory) is returned but not cached, and the call is
+  logged at INFO. The oldest entries go first when a store is over its limit.
 - **Not cached:** failures and partial Sentinel results. ADX `.show` commands are cached.
 - **ADX service cache.** With `cache=True` an ADX query is also sent with
   `query_results_cache_max_age`, so the service may answer from its own
@@ -1081,9 +1079,16 @@ below).
   `timeout` (up to the service maximum of 600 seconds). The ADX SDK does the same.
 - **Copies:** each call gets its own copy, including nested `dynamic` dicts and lists, so changing
   the returned DataFrame does not affect the cache.
-- **Not keyed on the account.** The key has no signed-in `az` account in it. After `az login` as a
-  different account, or a change to your permissions, call `clear_cache()`, or a hit returns data
-  fetched under the earlier access.
+- **Keyed by account.** Cached results, batch windows, remembered timeouts, table plans and the
+  Sentinel and ADX clients are kept per signed-in Azure CLI account: the user and tenant of the
+  default subscription in `azureProfile.json` (in `$AZURE_CONFIG_DIR`, default `~/.azure`). After
+  `az login` or `az account set` the next call uses the new account's entries, with no
+  `clear_cache()` needed, and switching back reuses the earlier ones. If the account cannot be
+  determined (no readable profile, or no default subscription), nothing is cached and no client
+  is reused; this is logged once at INFO. The profile must be the one the `az` on your `PATH`
+  uses: with a different config directory (for example Windows `az.exe` called from WSL) switches
+  are not seen, so call `clear_cache()` after one. A change to your permissions under the same
+  account still needs `clear_cache()`, or a hit returns data fetched under the earlier access.
 - **A hit sends no query**, so nothing is billed and the cost guard check is not needed. An
   INFO log line says the result came from the cache. On Sentinel the retention warning is still
   checked, which re-reads the table plans (an ARM read, not billed) once they are 5 minutes old.
@@ -1098,6 +1103,8 @@ below).
   the windows of that run are kept for it (not those of other ranges it was run over before), so
   the memory used is about that of its 4 most recent merged results.
 
+A result that was being fetched when `clear_cache()` ran is not stored afterwards.
+
 Use `cache=False` for one fresh call, or `clear_cache()` to drop everything. Large results stay
 in memory until evicted or cleared, so use `cache=False` or call `clear_cache()` for very large
 pulls.
@@ -1108,98 +1115,7 @@ df = exec_query("SigninLogs | take 100")  # served from the cache, no query
 df = exec_query("SigninLogs | take 100", cache=False)  # runs again
 ```
 
-## Logging
-
-Every log record at INFO and above is appended to `notebooks.log` in your project root. Nothing
-is printed to the notebook cell unless you ask for it with `debug=True` (see
-[Debug output](#debug-output-in-the-cell)); errors that cannot be recovered from still reach the cell as
-exceptions. The project root is the first directory, walking up from the current working
-directory, that contains `.git` or `pyproject.toml`. The walk stops at your home directory (it
-never looks above it), and the working directory itself is used if no marker is found by then.
-The path follows `os.chdir`, and the file is created, with permissions 0600, when the first record
-is written. It is opened without following symbolic links, and records are dropped silently
-unless it is a regular file you own with a single link. An existing file with group or other
-permission bits is set to 0600 when opened. Add `notebooks.log` to your `.gitignore`.
-
-Each line is an RFC 3339 UTC timestamp with milliseconds, the level, the logger name, the
-notebook in brackets and the message; tracebacks follow on the next lines:
-
-```
-2026-10-23T14:03:12.345Z INFO security_notebook_tools.sentinel [hunt.ipynb]: Running Sentinel query ...
-```
-
-The notebook is the file name (without its directory) of the notebook the kernel runs, so lines
-from several notebooks writing to the same `notebooks.log` can be told apart. It is looked up on
-every record: VS Code's `__vsc_ipynb_file__` variable, then ipykernel's `__session__` variable,
-then the `JPY_SESSION_NAME` environment variable set by Jupyter Server 2.0 and later. Characters
-other than letters, digits, space and `_.+()-` become `?`, and the name is cut to 64 characters.
-When none of these is set (a plain script or IPython console) the ` [<notebook>]` part is left
-out and the line looks as before. The `debug=True` cell output shows it too.
-
-If the file cannot be opened or written, the record is dropped silently; logging never breaks a
-query. The records come from these loggers:
-
-| Logger | Emits |
-| --- | --- |
-| `security_notebook_tools` | Parent of all the below; does not propagate to the root logger (see below) |
-| `security_notebook_tools.query` | `exec_query` entry and result summary, result cache hit, miss and bypass, `clear_cache` |
-| `security_notebook_tools.batch` | `exec_batch_query` entry and summary, each window, retries, fail-fast, pandas merge and aggregation |
-| `security_notebook_tools.sentinel` | Client creation, the Log Analytics call and the pandas conversion (with durations), partial results |
-| `security_notebook_tools.adx` | Kusto client creation, the Kusto call and the pandas conversion (with durations) |
-| `security_notebook_tools.auth` | Credential creation (tenant masked) |
-| `security_notebook_tools.config` | Where each setting came from (DEBUG only; never the value) |
-| `security_notebook_tools.timerange` | Time range decisions ("set in query", default, both applied) |
-| `security_notebook_tools.tablepolicy` | Cost guard: Azure Resource Manager requests (method, host, path), table plan fetch with page count, tables read by an accepted query |
-| `security_notebook_tools.format` | `format_dataframe` and `format_dataframe_by` entry and summary, the pandas Styler |
-| `security_notebook_tools.pivot` | `pivot_dataframe` entry and summary, the pandas steps |
-| `security_notebook_tools.merge` | `merge_dataframe` entry and summary, the pandas steps |
-| `azure` (and `azure.core`, `azure.identity` ...) | WARNING and above from the Azure SDKs, written by the same handler; their levels are not changed |
-
-Levels:
-
-| Level | Meaning |
-| --- | --- |
-| DEBUG | Internal detail: cached client, credential or table policy reused, the start of each dependency call. Never written to the file. |
-| INFO | An operation starting or completing: a public function's entry and result summary (rows, columns, duration), result cache hit, miss or bypass, client or credential created, each dependency call completing with its duration, cost guard passed, table policy fetched, `clear_cache`. |
-| WARNING | Recoverable or refused: a dependency call that failed (exception type and redacted message, no traceback), each batch retry, partial results (in a batch, each partial window), a call rejected by validation or the cost guard (`ConfigurationError`). |
-| ERROR | The operation failed and an exception reaches you. Logged once per failed public call, at the public function. An unanticipated error is logged once, with a traceback. |
-
-The `security_notebook_tools` logger does not propagate to the root logger: its DEBUG records
-carry raw KQL, identifiers and tracebacks, so a `logging.basicConfig` call or a root handler
-(such as a log shipper) does not receive the package's records, not even without `debug=True`. To
-capture them, attach a handler to the `security_notebook_tools` logger; it then sees every record,
-DEBUG included, unredacted, and where that goes is up to you. Setting
-`logging.getLogger("security_notebook_tools").propagate = True` restores the routing to the root
-logger, with the same caveat. `notebooks.log` is unaffected.
-
-Warnings and errors from the Azure SDK loggers (`azure.*`) now go only to `notebooks.log`; the
-notebook cell's stderr no longer shows them.
-
-What is never logged: KQL text (only `kql=hmac:<12 hex> len=<n>`, an HMAC under a random key that
-exists only for the running process, so fingerprints compare within a session but cannot be
-guessed from), result values and DataFrame contents, environment variable values, HTTP headers,
-bodies and query strings, tokens, credentials, request properties, the notebook namespace, and a
-`timespan` value (only a duration or dates are logged, otherwise
-`<TypeName>`). Workspace, cluster host and database names are masked (`co…(len 12)`), and fields
-are written only as plain numbers, dates and short identifier-like strings. SDK error messages
-are best effort: shortened to 200 characters, with quoted text (`'…'`, `"…"`, backticks, `b'…'`),
-known secret shapes and identifiers removed; unquoted fragments of a message may remain.
-The file formatter redacts every line as a backstop: JWTs and bearer tokens, `Authorization`
-values, URL query strings, `sig=`, `code=`, `token=`, `access_token=`, `client_secret=`,
-`password=`, `key=` and `AccountKey=` values, email addresses, IPv4 and IPv6 addresses, GUIDs
-(only the first four hex digits are kept), the subscription, resource group and workspace
-segments of Azure resource paths, cookies and API key headers, and user names in home
-directories. Line breaks in a message are escaped, so one record is one line, and control characters (ESC and
-other C0/C1 controls, DEL) and bidirectional override characters (U+202A to U+202E, U+2066 to
-U+2069, U+2028, U+2029) are written as visible escapes such as `\x1b` and `\u202e` (tab is kept),
-so a value from telemetry cannot hide text or drive a terminal when you read the file. Tracebacks list files and lines but no source text, and their messages get the same
-treatment as above.
-
-## `__version__`
-
-The installed version string, e.g. `"12.1.0"`.
-
-### Query profile
+## Query profile
 
 With `profile=True`, `exec_query` and `exec_query_file` return the DataFrame as usual and show a
 "Query profile" summary in the cell output (written to stderr outside IPython). The summary has
@@ -1245,37 +1161,6 @@ df = exec_query("SigninLogs | take 100", profile=True)
 
 To run a query several times, see [`exec_query_runs`](#exec_query_runs); to compare the profiles of several results, see [`compare_performance`](#compare_performance).
 
-### Debug output in the cell
+## `__version__`
 
-`exec_query`, `exec_query_file`, `exec_query_runs`, `exec_batch_query`, `format_dataframe`,
-`format_dataframe_by`, `pivot_dataframe`, `merge_dataframe` and `compare_performance` take a keyword-only `debug=False`. With it, the package's
-log records at DEBUG and above are also printed to that notebook cell's output for as long as the
-call runs, in the same format as the file but unredacted: KQL text, workspace IDs and cluster URIs are shown in full. Debug
-output is not written to the file; be careful when sharing a notebook saved with debug output:
-
-```python
-df = exec_query("SigninLogs | take 100", debug=True)
-```
-
-```
-2026-10-23T14:02:11.402Z INFO security_notebook_tools.query: exec_query: started target=sentinel timeout=300 cache=True kql=hmac:1a2b3c4d5e6f len=24
-2026-10-23T14:02:11.403Z DEBUG security_notebook_tools.config: SENTINEL_WORKSPACE_ID: read from the environment
-2026-10-23T14:02:11.404Z INFO security_notebook_tools.query: Result cache miss; running the query on Sentinel
-...
-2026-10-23T14:02:12.247Z INFO security_notebook_tools.query: exec_query: finished in 0.85s tables=1 rows=10 columns=4
-```
-
-- **Scope.** The call and everything it calls are covered: nested public calls
-  (`exec_batch_query` covers every window, including those run on worker threads with
-  `max_workers`). A nested call with `debug=False` does not
-  switch it off, and a nested `debug=True` inside a call without it covers just that inner call.
-- **Only that call.** Other calls, including ones running at the same time in other threads, print
-  nothing, and nothing is printed once the call has returned or raised.
-- **Where it goes.** To the output stream the cell had when the call started (`sys.stdout`).
-  Only the package's own records are printed, not the `azure` loggers'.
-- **Never in the file.** DEBUG records are not written to `notebooks.log`; what the file gets at
-  INFO and above is the same with or without `debug`. They are not passed to the root logger
-  either (see [Logging](#logging)); a handler you attach to `security_notebook_tools` does get
-  them.
-- **Cost.** Off by default; the package logger itself is at DEBUG so the records can be created,
-  but nothing is formatted or printed unless a call asked for it.
+The installed version string, e.g. `"12.1.0"`.
