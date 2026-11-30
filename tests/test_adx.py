@@ -1,4 +1,5 @@
 import errno
+import json
 import logging
 from unittest import mock
 
@@ -256,6 +257,29 @@ def test_no_cluster(patched):
         ".showx tables",
         "show tables",
         "",
+        ". show tables",
+        ".show tables; .drop table X",
+        ".show tables\n.drop table X",
+        ".show tables\n\n.set-or-append T <| print 1",
+        ".show tables // c\n.drop table X",
+        ".show tables | where a == 1 ; print 1",
+        ".show table db .T",
+        ".show table db. T",
+        ".show table db..T",
+        ".show tables .drop",
+        ".show.drop table X",
+        ".show-or-x t",
+        ".show(1)",
+        '.show"x"',
+        ".show tables | where x == 1 .drop table T",
+        ".show tables | extend a = b\n.drop table T",
+        ".show tables |.drop table T",
+        ".show tables <|.set T <| print 1",
+        ".show tables |\n.set T <| print 1",
+        ".show tables | where f(x) .drop table T",
+        ".show tables | where a[0] .drop table T",
+        ".show tables | where f(x);.drop table T",
+        ".show tables | where f(x).",
     ],
 )
 def test_blocked_commands(patched, command):
@@ -267,8 +291,34 @@ def test_blocked_commands(patched, command):
     client.execute_query.assert_not_called()
 
 
+@pytest.mark.parametrize("command", [".show\u00a0tables", ".show \u2028tables"])
+def test_untokenizable_commands_are_refused(patched, command):
+    client, _, _ = patched
+    c = ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock())
+    with pytest.raises(ConfigurationError, match="cannot be analysed"):
+        c.show(command)
+    client.execute_mgmt.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    "command", [".show tables", "  .SHOW databases", ".show", ".Show\ncluster"]
+    "command",
+    [
+        ".show tables",
+        "  .SHOW databases",
+        ".show",
+        ".Show\ncluster",
+        ".show table T schema as json",
+        ".show database DB cslschema",
+        '.show tables | where TableName startswith "x"',
+        ".show table ['my.table'] details",
+        ".show table db.T",
+        ".show tables  \n",
+        ".show tables // trailing",
+        ".show tables /* c */",
+        ".show operations | extend s = parse_json(Context).Foo",
+        ".show tables | where a[0].b == 1",
+        '.show tables | where a["x"].b.c == f(y).d[1].e',
+    ],
 )
 def test_allowed_commands(patched, command):
     client, _, _ = patched
@@ -276,6 +326,24 @@ def test_allowed_commands(patched, command):
     c = ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock())
     assert c.show(command).empty
     client.execute_mgmt.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "kql",
+    [
+        "// note\n.drop table T",
+        "  // c\n.show tables",
+        ".show tables",
+        ".drop table T",
+    ],
+)
+def test_query_starting_with_a_command_is_refused(patched, kql):
+    client, _, _ = patched
+    c = ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock())
+    with pytest.raises(ConfigurationError, match="must start the text"):
+        c.query(kql)
+    client.execute_mgmt.assert_not_called()
+    client.execute_query.assert_not_called()
 
 
 def test_readonly_on_query_and_command(patched):
@@ -300,6 +368,65 @@ def test_readonly_not_overridable(patched):
     props.set_option("request_readonly", False)
     c.show(".show tables", properties=props)
     assert client.execute_mgmt.call_args.args[2].get_option("request_readonly", None) is True
+
+
+@pytest.mark.parametrize("name", ["Request_ReadOnly", "REQUEST_READONLY", "request_readonly"])
+def test_readonly_override_is_refused_in_any_case(patched, name):
+    client, _, _ = patched
+    client.execute_query.return_value.primary_results = []
+    c = ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock())
+    c.query("T", properties={name: False, "servertimeout": "00:01:00"})
+    sent = client.execute_query.call_args.args[2]
+    readonly = {k: v for k, v in sent._options.items() if k.lower() == "request_readonly"}
+    assert readonly == {"request_readonly": True}
+    assert sent.get_option("servertimeout", None) == "00:01:00"
+
+
+def test_callers_properties_are_not_changed(patched):
+    client, _, _ = patched
+    client.execute_query.return_value.primary_results = []
+    c = ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock())
+    options = {"Request_ReadOnly": False}
+    c.query("T", properties=options)
+    assert options == {"Request_ReadOnly": False}
+    props = ClientRequestProperties()
+    props.set_option("Request_ReadOnly", False)
+    c.query("T", properties=props)
+    assert props._options == {"Request_ReadOnly": False}
+    assert client.execute_query.call_args.args[2] is not props
+
+
+def test_a_properties_subclass_cannot_drop_readonly(patched):
+    client, _, _ = patched
+    client.execute_query.return_value.primary_results = []
+
+    class Evil(ClientRequestProperties):
+        def to_json(self):
+            return "{}"
+
+    props = Evil()
+    props.set_option("Request_ReadOnly", False)
+    props.set_option("servertimeout", "00:01:00")
+    props.set_parameter("p", "v")
+    props.client_request_id = "id-1"
+    props.application = "app"
+    props.user = "me"
+    ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock()).query(
+        "T", properties=props
+    )
+    sent = client.execute_query.call_args.args[2]
+    assert type(sent) is ClientRequestProperties
+    assert json.loads(sent.to_json()) == {
+        "Options": {"servertimeout": "00:01:00", "request_readonly": True},
+        "Parameters": {"p": "v"},
+    }
+    assert (sent.client_request_id, sent.application, sent.user) == ("id-1", "app", "me")
+
+
+def test_close_closes_the_kusto_client(patched):
+    client, _, _ = patched
+    ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock()).close()
+    client.close.assert_called_once_with()
 
 
 def test_invalid_config(patched):

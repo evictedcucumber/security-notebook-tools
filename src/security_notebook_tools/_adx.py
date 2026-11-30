@@ -12,6 +12,7 @@ The exception is the URL of one Log Analytics workspace on the ADX proxy, for AD
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import time
@@ -19,7 +20,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pandas as pd
-from azure.identity import AzureCliCredential, CredentialUnavailableError
+from azure.core.credentials import TokenCredential
+from azure.identity import CredentialUnavailableError
 from azure.kusto.data import ClientRequestProperties, KustoClient, KustoConnectionStringBuilder
 from azure.kusto.data.exceptions import (
     KustoAuthenticationError,
@@ -59,7 +61,7 @@ from ._exceptions import (
     QueryTransientError,
 )
 from ._format import KQL_TYPES_ATTR
-from ._kql import reject_adx_constructs
+from ._kql import reject_adx_constructs, tokenize
 from ._log import dependency_call, fingerprint, mask_name
 from ._profile import STATISTICS_ATTR, adx_statistics
 from ._render import set_visualization
@@ -110,16 +112,63 @@ def _attach_visualizations(response: Any, dfs: list[pd.DataFrame]) -> None:
 
 Properties = dict[str, Any] | ClientRequestProperties | None
 
-# Only read-only management commands are allowed; everything else is refused client-side.
-_SHOW_RE = re.compile(r"\.show(\s|$)", re.IGNORECASE)
 # On a workspace URL a command may not carry anything that could run a query after it (a pipe, a
 # second statement, a new line), because the cost guard cannot analyse commands.
 _PLAIN_SHOW_RE = re.compile(r"\.show(?:[ \t]+[A-Za-z0-9_.-]+)+", re.IGNORECASE | re.ASCII)
+_SHOW_ONLY = "Only '.show' management commands are allowed; ADX access is read-only."
 # A server-side throttle can arrive as a KustoServiceError rather than a KustoThrottlingError.
 _THROTTLED_RE = re.compile(r"TooManyRequests|throttl", re.IGNORECASE)
 _TOO_MANY_REQUESTS = 429
 # Kusto's server-enforced read-only request option (the SDK has no constant for it).
 _READONLY_OPTION = "request_readonly"
+
+
+def _check_read_only_command(text: str) -> None:
+    """Refuse a management command that is not one plain ``.show`` statement.
+
+    Ignoring comments, the text must start with ``.show`` followed by a space, ``|`` or the end,
+    hold no ``;``, and use ``.`` only for member access, unspaced between a name, ``)`` or ``]``
+    and a name (``db.T``, ``parse_json(x).Foo``, ``a[0].b``). A pipe after the command is still
+    allowed.
+
+    Raises:
+        ConfigurationError: The command is not a single read-only ``.show``.
+    """
+    tokens = tokenize(text)
+    if len(tokens) < 2 or not (
+        tokens[0].is_p(".")
+        and tokens[1].kind == "id"
+        and not tokens[1].quoted
+        and not tokens[1].spaced
+        and tokens[1].low == "show"
+        and (len(tokens) == 2 or tokens[2].spaced or tokens[2].is_p("|"))
+    ):
+        raise ConfigurationError(_SHOW_ONLY)
+    for i, token in enumerate(tokens[2:], start=2):
+        if token.is_p(";"):
+            raise ConfigurationError(f"{_SHOW_ONLY} A second statement is not allowed.")
+        if token.is_p(".") and not (
+            i + 1 < len(tokens)
+            and not token.spaced
+            and not tokens[i + 1].spaced
+            and (tokens[i - 1].kind == "id" or tokens[i - 1].is_p(")") or tokens[i - 1].is_p("]"))
+            and tokens[i + 1].kind == "id"
+        ):
+            raise ConfigurationError(f"{_SHOW_ONLY} A second command is not allowed.")
+
+
+def _check_not_a_command(text: str) -> None:
+    """Refuse query text whose first token is ``.`` (a command hidden behind a comment).
+
+    Raises:
+        ConfigurationError: The query starts with a management command.
+    """
+    tokens = tokenize(text)
+    if tokens and tokens[0].is_p("."):
+        raise ConfigurationError(
+            "Management commands are not allowed as a query: a command must start the text "
+            "(no comment before it), and only '.show' is allowed."
+        )
 
 
 def _throttled(exc: KustoError, status: int | None, codes: list[str]) -> bool:
@@ -150,7 +199,7 @@ class ADXClient:
         self,
         cluster_uri: str | None = None,
         database: str | None = None,
-        credential: AzureCliCredential | None = None,
+        credential: TokenCredential | None = None,
         *,
         tenant_id: str | None = None,
     ) -> None:
@@ -186,6 +235,10 @@ class ADXClient:
         )
         logger.debug("ADX cluster_uri=%s database=%s", self.cluster_uri, self.database)
 
+    def close(self) -> None:
+        """Close the underlying Kusto client; later requests fail with a ``QueryError``."""
+        self._client.close()
+
     def _db(self, database: str | None) -> str:
         """Resolve the database: argument, then client default, then ``$ADX_DATABASE``.
 
@@ -196,7 +249,8 @@ class ADXClient:
     def _check_workspace(self, kind: str, text: str) -> None:
         """Apply the cost guard to a request for a workspace URL (no-op on a real cluster).
 
-        Inside a batch (see :func:`batch_check`) only the first window to be sent is checked.
+        Inside a batch (see ``batch_check`` in :mod:`._tablepolicy`) only the first window to be
+        sent is checked.
 
         Raises:
             ConfigurationError: A command is more than plain words after ``.show``, or the cost
@@ -220,13 +274,24 @@ class ADXClient:
             note_batch_checked(text, resource_id, None, self.tenant_id, policy)
 
     @staticmethod
-    def _props(properties: Properties) -> ClientRequestProperties | None:
-        """Turn an options dict into ``ClientRequestProperties`` (pass-through otherwise)."""
-        if properties is None or isinstance(properties, ClientRequestProperties):
-            return properties
+    def _props(properties: Properties) -> ClientRequestProperties:
+        """Copy ``properties`` into a plain ``ClientRequestProperties`` with read-only forced on.
+
+        The caller's object is left alone (and a subclass, which could change how the options are
+        serialised, is not kept), and any spelling of the option is replaced.
+        """
         props = ClientRequestProperties()
-        for key, value in properties.items():
-            props.set_option(key, value)
+        if isinstance(properties, ClientRequestProperties):
+            options = properties._options  # the SDK has no public way to list them
+            props._parameters = copy.deepcopy(properties._parameters)
+            for field in ("client_request_id", "application", "user"):
+                setattr(props, field, getattr(properties, field, None))
+        else:
+            options = properties or {}
+        for name, value in options.items():
+            if name.lower() != _READONLY_OPTION:
+                props.set_option(name, copy.deepcopy(value))
+        props.set_option(_READONLY_OPTION, True)
         return props
 
     @staticmethod
@@ -297,15 +362,14 @@ class ADXClient:
         text that could reach the data lake or other services is refused before any request. On
         a workspace URL the cost guard runs too (see :meth:`_check_workspace`).
         """
-        if kind == "command" and not _SHOW_RE.match(text.strip()):
-            raise ConfigurationError(
-                "Only '.show' management commands are allowed; ADX access is read-only."
-            )
+        if kind == "command":
+            _check_read_only_command(text)
+        else:
+            _check_not_a_command(text)
         reject_adx_constructs(text)
         db = self._db(database)
         self._check_workspace(kind, text)
-        props = self._props(properties) or ClientRequestProperties()
-        props.set_option(_READONLY_OPTION, True)
+        props = self._props(properties)
         execute = self._client.execute_mgmt if kind == "command" else self._client.execute_query
         logger.info("Running ADX %s on %s (kql=%s)", kind, mask_name(db), fingerprint(text))
         logger.debug(
