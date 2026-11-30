@@ -128,6 +128,29 @@ def test_a_string_in_brackets_is_a_value_after_a_value_or_in_a_dynamic_literal(t
     assert [t for t in tokens if t.kind == "str"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "['B' '']",
+        "['B''']",
+        "print toscalar(['B' ''] | count)",
+        "T | where a in (['B' ''] | project a)",
+        "['_Im_NetworkSession' '']()",
+        'let x = toscalar(["U" @""] | count); print x',
+    ],
+)
+def test_an_escaped_name_of_adjacent_strings_is_refused(text):
+    with pytest.raises(ConfigurationError, match="adjacent strings"):
+        kql.tokenize(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["x['A' 'B']", "dynamic(['A' 'B'])", "T | extend a = Props['A' 'B']"]
+)
+def test_adjacent_strings_in_a_value_position_stay_values(text):
+    assert not [t for t in kql.tokenize(text) if t.quoted]
+
+
 def test_a_string_in_brackets_still_needs_a_safe_name():
     for text in ["T | where ['a\\b'] == 1", "T | where [''] == 1", "union T, ['']"]:
         with pytest.raises(ConfigurationError, match="escaped name"):

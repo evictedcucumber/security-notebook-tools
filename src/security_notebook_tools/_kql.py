@@ -407,13 +407,18 @@ def tokenize(kql: str) -> list[Token]:
     i = 0
     while i < len(raw):
         tok = raw[i]
+        strings = _string_run(raw, i + 1) if tok.is_p("[") else 0
         if (
-            tok.is_p("[")
-            and i + 2 < len(raw)
-            and raw[i + 1].kind == "str"
-            and raw[i + 2].is_p("]")
+            strings
+            and i + 1 + strings < len(raw)
+            and raw[i + 1 + strings].is_p("]")
             and not _indexes(tokens, bool(in_dynamic and in_dynamic[-1]))
         ):
+            if strings > 1:  # KQL joins adjacent strings: ['B' ''] is ['B']
+                raise ConfigurationError(
+                    "An escaped name written as several adjacent strings cannot be analysed "
+                    "safely, so the query was not sent. Write it as one string."
+                )
             name = raw[i + 1].text
             if not name or any(c in name for c in "\\\"'`~\n"):
                 raise ConfigurationError(
@@ -433,6 +438,14 @@ def tokenize(kql: str) -> list[Token]:
             tokens.append(tok)
             i += 1
     return tokens
+
+
+def _string_run(tokens: list[Token], start: int) -> int:
+    """The number of string tokens in a row from ``start``."""
+    end = start
+    while end < len(tokens) and tokens[end].kind == "str":
+        end += 1
+    return end - start
 
 
 def _is_dynamic_literal(tokens: list[Token]) -> bool:
@@ -555,14 +568,15 @@ def forbidden_construct(tokens: list[Token], *, adx: bool) -> str | None:
     """
     calls = ADX_CALLS if adx else SENTINEL_CALLS
     for i, tok in enumerate(tokens):
-        if (
-            tok.is_p("[")
-            and i + 3 < len(tokens)
-            and tokens[i + 1].kind == "str"
-            and tokens[i + 2].is_p("]")
-            and tokens[i + 3].is_p("(")
-        ):  # an escaped name that `tokenize` kept as a string, called
-            return f"a call through the escaped name ['{tokens[i + 1].text}']"
+        if tok.is_p("["):  # an escaped name that `tokenize` kept as a string, called
+            end = i + 1 + _string_run(tokens, i + 1)
+            if (
+                end > i + 1
+                and end + 1 < len(tokens)
+                and tokens[end].is_p("]")
+                and tokens[end + 1].is_p("(")
+            ):
+                return f"a call through the escaped name ['{tokens[i + 1].text}']"
         if tok.kind != "id":
             continue
         followed_by_paren = i + 1 < len(tokens) and tokens[i + 1].is_p("(")
