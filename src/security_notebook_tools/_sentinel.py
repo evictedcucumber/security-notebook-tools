@@ -84,7 +84,7 @@ from ._tablepolicy import (
 from ._timerange import Timespan, timespan_start
 
 logger = logging.getLogger("security_notebook_tools.sentinel")
-_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 _TOO_MANY_REQUESTS = 429
 
@@ -157,6 +157,8 @@ def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str)
     many minutes). This does: the caller waits at most ``deadline`` seconds, then gets a
     ``QueryTimeoutError(message)`` and the result, if it ever arrives, is dropped.
 
+    A timed-out call is not cancelled: its thread and socket stay busy until the SDK call ends.
+
     The helper is a daemon thread (it never keeps the interpreter alive), runs in a copy of the
     caller's context (so a ``debug=True`` scope keeps printing) and is never shared, so at most
     one is left over per timed-out request. It ends when the SDK call returns or fails; the
@@ -222,6 +224,12 @@ def _table_to_df(table: LogsTable) -> pd.DataFrame:
     return df
 
 
+# Start of the ValueError azure-core's RequestsTransport.open() raises after close()
+# (azure/core/pipeline/transport/_requests_basic.py).
+_TRANSPORT_CLOSED = "HTTP transport has already been closed."
+_CLOSED_MESSAGE = "Sentinel query failed: the client was closed; create a new one"
+
+
 class SentinelClient:
     """Run KQL against a Log Analytics workspace (Microsoft Sentinel)."""
 
@@ -252,6 +260,7 @@ class SentinelClient:
         self.workspace_id = resolve_workspace_id(workspace_id)
         self.resource_id = resolve_workspace_resource_id(resource_id)
         self.tenant_id = resolve_tenant_id(tenant_id)
+        self._closed = False
         with unexpected_errors(logger, "Sentinel client setup"):
             self.credential = credential or get_credential(self.tenant_id)
             with dependency_call(logger, "LogsQueryClient creation"):
@@ -260,6 +269,18 @@ class SentinelClient:
         logger.debug(
             "Sentinel client workspace_id=%s resource_id=%s", self.workspace_id, self.resource_id
         )
+
+    def close(self) -> None:
+        """Close the underlying Log Analytics client; later requests fail with a ``QueryError``.
+
+        Only the client object is closed: idle pooled connections are dropped, but a request
+        already on the wire (including one abandoned after its deadline, see
+        :func:`_call_with_deadline`) finishes on its own connection and its result is used or
+        dropped as before. A request that has not started yet, or that the SDK retries after
+        the close, fails and is reported as ``QueryError``.
+        """
+        self._closed = True
+        self._client.close()
 
     def _send(
         self, kql: str, timespan: Timespan | None, server_timeout: int | None, profile: bool = False
@@ -273,6 +294,8 @@ class SentinelClient:
         transport: dict[str, Any] = {}
         if profile:
             transport["headers"] = {"Cache-Control": "no-cache"}
+        if self._closed:
+            raise QueryError(_CLOSED_MESSAGE)
         deadline = _deadline_for(server_timeout)
         if server_timeout:
             transport["read_timeout"] = server_timeout + _CLIENT_SERVER_DELTA
@@ -378,6 +401,10 @@ class SentinelClient:
         except AzureError as exc:
             message = f"Sentinel query failed: {type(exc).__name__}: {exc}"
             raise QueryError(message) from exc
+        except ValueError as exc:
+            if not (self._closed and str(exc).startswith(_TRANSPORT_CLOSED)):
+                raise
+            raise QueryError(_CLOSED_MESSAGE) from exc
 
     def warn_retention(self, kql: str, timespan: Timespan | None) -> None:
         """Warn if ``timespan`` reaches back past what the tables ``kql`` reads keep in Analytics.
@@ -508,7 +535,7 @@ class SentinelClient:
                 )
                 error.statistics = result.statistics if profile else None
                 raise error
-            warnings.warn(msg, stacklevel=2)
+            warnings.warn(msg, skip_file_prefixes=(_PACKAGE_DIR,))
             tables = result.partial_data
         else:  # pragma: no cover - the SDK raises for failures, kept as a safeguard
             raise QueryError(f"Sentinel query failed: {getattr(result, 'error', result)}")

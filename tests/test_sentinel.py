@@ -3,6 +3,7 @@ import logging
 import socket
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest import mock
 
@@ -26,6 +27,7 @@ from azure.monitor.query import (
 )
 
 from security_notebook_tools import _sentinel
+from security_notebook_tools._auth import account_key
 from security_notebook_tools._exceptions import (
     ConfigurationError,
     PartialResultError,
@@ -73,6 +75,109 @@ def test_client_keeps_idle_connections_alive():
         assert (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30) in options
 
 
+def test_close_closes_the_sdk_client():
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+    sdk.return_value.close.assert_not_called()
+    client.close()
+    sdk.return_value.close.assert_called_once_with()
+
+
+def test_query_on_a_closed_client_is_a_query_error_without_a_request():
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+        client.close()
+        with (
+            mock.patch.object(_sentinel, "get_policy", return_value=POLICY),
+            pytest.raises(QueryError, match="client was closed"),
+        ):
+            client.query_tables("T", server_timeout=5)
+    sdk.return_value.query_workspace.assert_not_called()
+
+
+def test_close_lets_a_request_already_running_finish():
+    started, release = threading.Event(), threading.Event()
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+
+        def slow(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return LogsQueryResult(tables=[_table()])
+
+        sdk.return_value.query_workspace.side_effect = slow
+        outcome = {}
+
+        def run():
+            with mock.patch.object(_sentinel, "get_policy", return_value=POLICY):
+                outcome["tables"] = client.query_tables("T", server_timeout=30)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert started.wait(5)
+        client.close()
+        release.set()
+        thread.join(5)
+    assert len(outcome["tables"]) == 1
+
+
+def _azure_core_closed_message():
+    """The ValueError text azure-core raises when a closed transport is opened again."""
+    transport = _sentinel._keepalive_transport()
+    transport.open()
+    transport.close()
+    with pytest.raises(ValueError) as error:
+        transport.open()
+    return str(error.value)
+
+
+def test_sdk_failure_on_a_closed_transport_is_reported_as_a_closed_client():
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+        message = _azure_core_closed_message()
+
+        def closed_while_sending(*args, **kwargs):
+            client.close()  # as clear_cache() does, between the SDK's retries
+            raise ValueError(message)
+
+        sdk.return_value.query_workspace.side_effect = closed_while_sending
+        with pytest.raises(QueryError, match="client was closed"):
+            client._run("T", None, None)
+
+
+def test_value_error_on_an_open_client_is_not_reported_as_closed():
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+        sdk.return_value.query_workspace.side_effect = ValueError("other")
+        with pytest.raises(ValueError, match="other"):
+            client._run("T", None, None)
+
+
+def test_value_error_of_a_closed_client_that_is_not_the_closed_transport_propagates():
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+
+        def closed_while_sending(*args, **kwargs):
+            client.close()
+            raise ValueError("bad timespan")
+
+        sdk.return_value.query_workspace.side_effect = closed_while_sending
+        with pytest.raises(ValueError, match="bad timespan"):
+            client._run("T", None, None)
+
+
+def test_closed_transport_message_is_the_one_azure_core_raises():
+    assert _azure_core_closed_message().startswith(_sentinel._TRANSPORT_CLOSED)
+
+
+def test_closed_transport_value_error_of_an_open_client_propagates():
+    with mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as sdk:
+        client = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
+        sdk.return_value.query_workspace.side_effect = ValueError(_azure_core_closed_message())
+        with pytest.raises(ValueError, match="already been closed"):
+            client._run("T", None, None)
+
+
 def test_keepalive_is_set_on_a_real_connection():
     server = socket.create_server(("127.0.0.1", 0))
     try:
@@ -92,7 +197,10 @@ def test_keepalive_is_set_on_a_real_connection():
 def client():
     with (
         mock.patch("security_notebook_tools._sentinel.LogsQueryClient") as m,
-        mock.patch("security_notebook_tools._sentinel.get_policy", return_value=POLICY) as gp,
+        mock.patch(
+            "security_notebook_tools._sentinel.get_policy",
+            return_value=replace(POLICY, account=account_key()),
+        ) as gp,
     ):
         c = SentinelClient(WS, credential=mock.Mock(), resource_id=RID)
         c._mock = m.return_value
@@ -148,9 +256,10 @@ def test_partial_warns(client):
     client._mock.query_workspace.return_value = LogsQueryPartialResult(
         partial_data=[_table()], partial_error="boom"
     )
-    with pytest.warns(UserWarning, match="partial"):
+    with pytest.warns(UserWarning, match="partial") as record:
         df = client.query("T")
     assert len(df) == 2
+    assert record[0].filename == __file__  # the caller, not a package frame
 
 
 def test_partial_raises(client):
@@ -667,14 +776,14 @@ def _window(kql, day):
 
 
 def test_batch_windows_after_the_first_are_not_checked_again(client):
-    from security_notebook_tools._batch import _PREFIX_RE
+    from security_notebook_tools._kql import BATCH_PREFIX_RE
     from security_notebook_tools._tablepolicy import batch_check
 
     kql = "T | where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd"
     client._mock.query_workspace.return_value = LogsQueryResult(tables=[_table()])
     with (
         mock.patch("security_notebook_tools._sentinel.check_sentinel_query") as check,
-        batch_check(kql, _PREFIX_RE),
+        batch_check(kql, BATCH_PREFIX_RE),
     ):
         for day in (1, 2, 3):
             client.query(_window(kql, day))
@@ -685,11 +794,11 @@ def test_batch_windows_after_the_first_are_not_checked_again(client):
 
 
 def test_batch_rejected_window_is_rejected_every_time(client):
-    from security_notebook_tools._batch import _PREFIX_RE
+    from security_notebook_tools._kql import BATCH_PREFIX_RE
     from security_notebook_tools._tablepolicy import batch_check
 
     kql = "Aux_CL | where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd"
-    with batch_check(kql, _PREFIX_RE):
+    with batch_check(kql, BATCH_PREFIX_RE):
         for day in (1, 2):
             with pytest.raises(ConfigurationError, match="Aux_CL"):
                 client.query(_window(kql, day))
@@ -698,13 +807,16 @@ def test_batch_rejected_window_is_rejected_every_time(client):
 
 
 def test_batch_policy_failure_is_not_remembered(client):
-    from security_notebook_tools._batch import _PREFIX_RE
+    from security_notebook_tools._kql import BATCH_PREFIX_RE
     from security_notebook_tools._tablepolicy import batch_check
 
     kql = "T | where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd"
     client._mock.query_workspace.return_value = LogsQueryResult(tables=[_table()])
-    client._get_policy.side_effect = [QueryError("Could not verify Sentinel table tiers"), POLICY]
-    with batch_check(kql, _PREFIX_RE):
+    client._get_policy.side_effect = [
+        QueryError("Could not verify Sentinel table tiers"),
+        client._get_policy.return_value,
+    ]
+    with batch_check(kql, BATCH_PREFIX_RE):
         with pytest.raises(QueryError):
             client.query(_window(kql, 1))
         client.query(_window(kql, 2))
@@ -854,3 +966,10 @@ def test_other_bad_requests_keep_the_hints_and_the_chain(client):
     with pytest.raises(QueryError, match="Inner error") as ei:
         client.query(KQL)
     assert ei.value.__cause__ is exc
+
+
+def test_largest_allowed_timeout_does_not_overflow_the_deadline_wait(client):
+    from security_notebook_tools import _query
+
+    client._mock.query_workspace.return_value = LogsQueryResult(tables=[_table()])
+    assert len(client.query("T", server_timeout=_query.MAX_TIMEOUT)) == 2
