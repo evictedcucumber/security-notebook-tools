@@ -11,6 +11,11 @@
   raises `ConfigurationError`; these used to be accepted.
 - The Sentinel cost guard refuses a `let` or function parameter named `dynamic`, `datetime` or
   `guid` (lower case), which could otherwise make a literal read as a call.
+- The KQL tokenizer, for both targets, refuses an escaped name written as several adjacent
+  strings (`['My' ' Table']`), which KQL joins into one name. It raises `ConfigurationError`;
+  write the name as one string.
+- The Sentinel cost guard refuses a parenthesised group whose first token is `[` or a dotted or
+  indexed name when the group is a sub-query rather than a scalar (`toscalar(X.T | count)`).
 
 ### Fixed
 
@@ -35,6 +40,12 @@
 
 - The Sentinel cost guard now checks the first statement of a `let` function body that ends in
   `;` (`let f = () { Unknown; }; f()`), which it used to skip.
+- The Sentinel cost guard no longer misses a table read through adjacent strings in an escaped
+  name (`['B' '']`), a dotted first name in a sub-query (`toscalar(X.U | count)`), a comma list
+  in a nested operand (`join ((T), U)`, `join hint.remote=hash((T), (U))`, `lookup`, the lookup
+  plugins of `evaluate`, `partition`) or a statement after `;` in `facet ... with (take 1; U)`.
+  Only `declare(` and `scan ... with (` hold statement lists; `facet with (...)` is checked as a
+  sub-query.
 
 ### Docs
 

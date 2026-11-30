@@ -151,7 +151,11 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      statement or `let` start, an operand, after `toscalar`/`materialize`/`view`, or wherever
      the guard cannot be sure, it is checked as a table. A single string in square brackets
      in a name position (`union T, ['My Table']`, `join kind=inner ['T']`, a statement start)
-     is an escaped name and is checked as one. A `let` name is visible after its statement
+     is an escaped name and is checked as one; several adjacent strings (`['My' ' Table']`)
+     are refused. A comma list inside an operand's parentheses (`join ((T), U)`) is refused at
+     every nesting level, as is a dotted or indexed name, or `[`, first in a sub-query
+     (`toscalar(X.T | count)`). Only `scan ... with (` and `declare(` hold statement lists;
+     `facet ... with (...)` is checked as a sub-query. A `let` name is visible after its statement
      and only inside the brackets it was defined in, parameters only inside their body, and only
      the `| as name` operator binds a name, visible within its statement. A hyphenated operator
      must be written without spaces (`project-keep`): `project - keep(...)` is `project`

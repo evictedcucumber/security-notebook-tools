@@ -692,6 +692,20 @@ ALLOWED = [
     " { t | join kind=leftouter ips on $left.IPAddress == $right.IP };"
     " fails | join kind=inner succ on UserPrincipalName | invoke enrich()"
     " | extend Share = todouble(Failures)/total | union (AuditLogs | take 5)",
+    # a lone name in a scalar position, and a comma after the first pipe
+    "print strlen((1))",
+    "print hash((1))",
+    "SigninLogs | where (a) > 1",
+    "SigninLogs | project x = iff((a), 1, 2)",
+    "SigninLogs | join ((SigninLogs | project a, b)) on a",
+    "SigninLogs | join (SigninLogs | project a, b) on a",
+    "SigninLogs | join hint.remote=hash((SigninLogs | take 1)) on a",
+    "print dynamic([dynamic(['Aux_CL'])])",
+    "print toscalar(dynamic(['Aux_CL']))",
+    "SigninLogs | where a in (dynamic(['Aux_CL']))",
+    "SigninLogs | extend d = dynamic({'k': ['Aux_CL']})",
+    "SigninLogs | extend v = Props['k'], w = Props[h'k']",
+    "SigninLogs | facet by a with (take 1)",
 ]
 
 
@@ -1062,7 +1076,7 @@ REJECTED = [
     ("let strlen = 5; print x = strlen(1)", "strlen()"),
     ("let f = (strlen:int) { print x = strlen(1) }; f(1)", "strlen()"),
     # a parameter value that is called is a call, not a word
-    ("SigninLogs | join kind=keep(SigninLogs, _Im_NetworkSession) on a", "keep()"),
+    ("SigninLogs | join kind=keep(SigninLogs, _Im_NetworkSession) on a", "ambiguous"),
     ("SigninLogs | join hint.strategy=_Im_NetworkSession() (SigninLogs) on a", "data source"),
     ("SigninLogs | join kind=inner hint.shufflekey=_Im_NetworkSession(1) (T) on a", "data source"),
     # `as` binds a name only as the `| as name` operator
@@ -1280,6 +1294,28 @@ REJECTED = [
     ("let f = view (x:int) SigninLogs; f(1)", "f()"),
     ("let f = view (x:int) { let g = view (y:int) { Aux_CL | take y }; g(x) }; f(1)", "Aux_CL"),
     ("let f = view (x:int) { SigninLogs }; SigninLogs | invoke g(1)", "invoke"),
+    # adjacent strings in an escaped name are one name for KQL
+    ("print toscalar(['Aux_CL' ''] | count)", "adjacent strings"),
+    ("print toscalar(['Aux_CL'''] | count)", "adjacent strings"),
+    ("(['Unknown' ''] | count)", "adjacent strings"),
+    ("SigninLogs | where a in (['Aux_CL' ''] | project a)", "adjacent strings"),
+    ("let f = () { ['_Im_NetworkSession' ''] }; f()", "adjacent strings"),
+    ("print toscalar(['_Im_NetworkSession' '']() | count)", "adjacent strings"),
+    ('let x = toscalar(["Unknown" @""] | count); print x', "adjacent strings"),
+    # a dotted or indexed first name in a sub-query is not a table
+    ("print toscalar(X.Unknown | count)", "X"),
+    ("print toscalar(Unknown[0] | count)", "Unknown"),
+    ("print toscalar(X.SigninLogs | count)", "X"),
+    # a comma list in an operand, at any nesting level
+    ("SigninLogs | join ((SigninLogs), Unknown) on a", "several expressions"),
+    ("SigninLogs | join hint.remote=hash((SigninLogs), (Unknown)) on a", "several expressions"),
+    ("SigninLogs | lookup hint.remote=hash((SigninLogs), (Unknown)) on a", "several expressions"),
+    ("SigninLogs | evaluate ipv4_lookup(((SigninLogs), Unknown), a, b)", "several expressions"),
+    ("SigninLogs | partition by a (((SigninLogs), Unknown))", "several expressions"),
+    ("union withsource=x (SigninLogs), hash((Unknown))", "Unknown"),
+    # `with (` of facet holds a statement list; only scan steps and declare are exempt
+    ("SigninLogs | facet by a with (take 1; Unknown)", "Unknown"),
+    ("SigninLogs | facet by a with (take 1; Aux_CL | count)", "Aux_CL"),
 ]
 
 

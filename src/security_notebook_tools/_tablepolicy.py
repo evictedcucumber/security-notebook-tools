@@ -908,15 +908,31 @@ class _Analyzer:
             )
 
     def check_operand(self, j: int) -> None:
-        """Rule (c) for an operand: the first name inside any leading "(" is the source.
+        """Rule (c) for the operand at ``j``: the first name inside any leading "(" is the source.
 
         ``union withsource=hash((U))`` looks like a call of ``hash`` but is a parameter and the
         operand ``(U)``, so the bracket rule, which exempts a lone name in a scalar position,
         is not relied on here.
         """
         while self.p(j, "("):
+            self.reject_list(j)
             j += 1
         self.check_source(j)
+
+    def reject_list(self, i: int) -> None:
+        """Reject a "(" at ``i`` that holds a comma list of operands, as in ``((T), U)``.
+
+        Commas after the first pipe belong to an operator (``(T | project a, b)``), and a
+        source keyword such as ``print`` starts an expression that may hold commas.
+        """
+        first = self.tok(i + 1)
+        if first is not None and first.is_kw(*_SOURCE_KEYWORDS):
+            return
+        for m in self.depth0(i + 1, self.match(i)):
+            if self.t[m].is_p("|"):
+                return
+            if self.t[m].is_p(","):
+                raise _reject("an operand with several expressions is ambiguous.")
 
     def check_call(self, i: int, t: Token) -> None:
         """Every ``name(`` must be a built-in KQL function, a keyword or a `let` function.
@@ -1115,8 +1131,8 @@ class _Analyzer:
         prev = self.tok(i - 1)
         kind = "group"
         if t.text == "(" and prev is not None and prev.kind == "id" and (i - 1) not in self.noncall:
-            if prev.is_kw("with", "declare"):
-                kind = "nostmt"
+            if prev.is_kw("declare") or (prev.is_kw("with") and self.clause_operator(i) == "scan"):
+                kind = "nostmt"  # `scan ... with (step a: ...; step b: ...)`
             elif self.is_bound(prev.text) or not prev.is_kw(*_TABULAR_ARG_CALLS, *_PAREN_KEYWORDS):
                 kind = "call"
                 self.call_opens.add(i)
@@ -1133,13 +1149,22 @@ class _Analyzer:
         first, second = self.tok(i + 1), self.tok(i + 2)
         if i in self.pattern:
             return
+        if first is not None and first.is_p("[") and kind == "group":
+            raise _reject(
+                "cannot tell what data source '[' is; the query cannot be analysed safely."
+            )
         if first is None or first.kind != "id" or first.is_kw(*_LITERALS, *_OPERATOR_WORDS):
             return
         if second is None:
             return
-        follows = ("|",) if kind == "call" else ("|", ")", "}", ";")
+        follows = ("|",) if kind == "call" else ("|", ")", "}", ";", ".", "[")
         if second.is_p(*follows):
-            if kind == "group" and second.is_p(")") and self.scalar_group(i):
+            if (
+                kind == "group"
+                and second.is_p(")", ".", "[")
+                and not self.piped(i + 1, self.match(i))
+                and self.scalar_group(i)
+            ):
                 return  # `(Bytes) / 2`: a column; a restricted name was rejected by its own rule
             self.check_source(i + 1)
 
@@ -1413,7 +1438,7 @@ class _Analyzer:
         if t is None:
             raise _reject(f"`{self.t[i].text}` has no operand.")
         if t.is_p("("):
-            self.check_operand(j + 1)
+            self.check_operand(j)
         elif t.kind == "id":
             self.check_source(j)
         else:
@@ -1502,6 +1527,7 @@ class _Analyzer:
     def check_branch_start(self, j: int) -> None:
         """The first token of a sub-query without its own source: an operator or a table."""
         while self.p(j, "("):  # `partition by c ((U))`: see check_operand
+            self.reject_list(j)
             j += 1
         t = self.tok(j)
         if t is None or t.is_p(")", "}"):
