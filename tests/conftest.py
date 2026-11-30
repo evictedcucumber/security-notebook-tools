@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 
 import pytest
 
@@ -17,7 +19,41 @@ def _log_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch, _log_file):
+def azure_profile(tmp_path, monkeypatch):
+    """Point ``$AZURE_CONFIG_DIR`` at a fake Azure CLI profile and return a function to rewrite it.
+
+    ``azure_profile(user="bob@example.com")`` signs in as another account; ``user=None`` deletes
+    the profile (the account becomes unknown). The default account is ``alice@example.com``.
+    Every write sets the same modification time, so only the content tells accounts apart.
+    """
+    config_dir = tmp_path / "azure"
+    config_dir.mkdir()
+    path = config_dir / "azureProfile.json"
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(config_dir))
+
+    def write(
+        user="alice@example.com", *, user_type="user", tenant="tenant-1", assigned=None, cloud=None
+    ):
+        if user is None:
+            path.unlink(missing_ok=True)
+            return path
+        subscription = {"id": "s1", "isDefault": True, "tenantId": tenant}
+        subscription["user"] = {"name": user, "type": user_type}
+        if assigned is not None:
+            subscription["user"]["assignedIdentityInfo"] = assigned
+        if cloud is not None:
+            subscription["environmentName"] = cloud
+        other = {"id": "s2", "isDefault": False, "tenantId": "other", "user": {"name": "x"}}
+        path.write_text(json.dumps({"subscriptions": [other, subscription]}), encoding="utf-8-sig")
+        os.utime(path, ns=(10**9, 10**9))  # one fixed time: a rewrite must be seen by its bytes
+        return path
+
+    write()
+    return write
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch, _log_file, azure_profile):
     """Keep the developer's real env vars and cached clients out of tests."""
     for var in (
         config.TENANT_ID_VAR,
