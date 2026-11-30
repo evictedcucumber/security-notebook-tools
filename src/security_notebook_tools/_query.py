@@ -1,7 +1,8 @@
 """The public ``exec_query`` and ``exec_query_file`` entry points.
 
 Reads connection settings from the environment on every call and dispatches to the Sentinel or
-ADX client. Clients are created on first use and cached per workspace/cluster and tenant. Results
+ADX client. Clients are created on first use and cached per workspace/cluster, tenant and signed-in
+account. Results
 are cached in memory per resolved query (see :func:`exec_query`).
 """
 
@@ -14,16 +15,16 @@ import threading
 import time
 import warnings
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import timedelta
-from functools import cache, lru_cache
+from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pandas as pd
-from azure.kusto.data import ClientRequestProperties
 
 from ._adx import ADXClient
-from ._auth import clear_credential_cache, get_credential
+from ._auth import account_key, clear_account_cache, clear_credential_cache, get_credential
 from ._config import (
     resolve_adx_database,
     resolve_cluster_uri,
@@ -37,25 +38,42 @@ from ._log import dependency_call, fingerprint
 from ._profile import PROFILE_ATTR, STATISTICS_ATTR, profile_dict
 from ._profile_render import show_profile
 from ._render import set_visualization
-from ._sentinel import SentinelClient, _table_to_df
+from ._sentinel import _CLIENT_SERVER_DELTA, SentinelClient, _table_to_df
 from ._tablepolicy import clear_policy_cache
 from ._timerange import Timespan, resolve_timespan, validate_timespan
 
 logger = logging.getLogger("security_notebook_tools.query")
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 Target = Literal["sentinel", "adx"]
 DEFAULT_TIMEOUT = 300
+# Largest timeout (seconds) every use accepts: it must fit a ``timedelta`` (the ADX request option)
+# and, with the Sentinel deadline margin added, a thread wait (``threading.TIMEOUT_MAX``, which is
+# about 292 years on Linux and macOS and about 49 days on Windows).
+MAX_TIMEOUT = min(
+    timedelta.max // timedelta(seconds=1), int(threading.TIMEOUT_MAX) - _CLIENT_SERVER_DELTA
+)
 RESULT_CACHE_SIZE = 32
+# Memory bounds of the result and batch window stores, measured with ``memory_usage(deep=True)``
+# (a nested ``dynamic`` value counts as one object). A result over MAX_ENTRY_BYTES is returned but
+# not cached; past MAX_STORE_BYTES in one store, its oldest entries are dropped.
+MAX_ENTRY_BYTES = 128 * 1024**2
+MAX_STORE_BYTES = 512 * 1024**2
 # Batch windows are kept apart from the result cache, all windows of each of this many most
 # recently used batch queries, so a long batch cannot evict its own windows (see _cached_call).
-# Keyed by batch_key, then by the window's fetch arguments.
+# Keyed by the batch query, then by the signed-in account's key and the window's fetch arguments;
+# each window holds its size in bytes.
 BATCH_CACHE_SIZE = 4
-_batch_results: OrderedDict[tuple, dict[tuple, tuple[pd.DataFrame, ...]]] = OrderedDict()
+_Tables = tuple[pd.DataFrame, ...]
+_batch_results: OrderedDict[tuple, dict[tuple, tuple[_Tables, int]]] = OrderedDict()
 _batch_lock = threading.Lock()
+_results: OrderedDict[tuple, tuple[_Tables, int]] = OrderedDict()
+_results_lock = threading.Lock()
+# Bumped by clear_cache(), so a fetch that began before it is not stored after it.
+_generation = 0
 
-# ``ran`` is set by the cached fetch functions when they actually run, so the caller can tell a
-# hit from a miss without racing on ``cache_info()``. ``fresh`` is set by the caller for
-# ``cache=False``: the fetch must not accept a result cached by the service either.
+# ``fresh`` is set by the caller for ``cache=False``: the fetch must not accept a result cached
+# by the service either.
 _fetch = threading.local()
 
 # Oldest result (seconds) the ADX query results cache may answer with. See _server_cache_age.
@@ -75,7 +93,7 @@ def _server_cache_age() -> int:
     return min(SERVER_CACHE_MAX_AGE, int(time.monotonic() - _cleared_at))
 
 
-class _PartialResult(Exception):  # noqa: N818 - internal control flow, not an error
+class _PartialResult(Exception):  # internal control flow, not an error
     """Raised inside a cached fetch so a partial Sentinel result is returned but not cached."""
 
     def __init__(
@@ -96,11 +114,13 @@ def _check_kql(kql: object) -> None:
 
 
 def _check_timeout(timeout: object) -> None:
-    """Raise ``ConfigurationError`` unless ``timeout`` is a positive ``int`` (not a bool)."""
+    """Raise ``ConfigurationError`` unless ``timeout`` is a positive ``int`` a timedelta holds."""
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise ConfigurationError(
             f"timeout must be a positive integer number of seconds, got {timeout!r}."
         )
+    if timeout > MAX_TIMEOUT:
+        raise ConfigurationError(f"timeout must be at most {MAX_TIMEOUT} seconds.")
 
 
 def _check_bool(name: str, value: object) -> None:
@@ -109,40 +129,85 @@ def _check_bool(name: str, value: object) -> None:
         raise ConfigurationError(f"{name} must be a bool, got {value!r}.")
 
 
-@cache
-def _sentinel_client(workspace_id: str, resource_id: str, tenant_id: str | None) -> SentinelClient:
-    """Return the cached Sentinel client for this workspace, resource ID and tenant."""
+_clients: list[Any] = []  # every client created, so clear_cache() can close them
+_clients_lock = threading.Lock()
+
+
+def _tracked(client: Any) -> Any:
+    """Remember ``client`` for :func:`_clear_clients` and return it."""
+    with _clients_lock:
+        _clients.append(client)
+    return client
+
+
+def _new_sentinel_client(
+    workspace_id: str, resource_id: str, tenant_id: str | None
+) -> SentinelClient:
+    """Build a Sentinel client for this workspace, resource ID and tenant."""
     with unexpected_errors(logger, "Sentinel client setup"):
         credential = get_credential(tenant_id)
     return SentinelClient(workspace_id, credential, resource_id=resource_id, tenant_id=tenant_id)
 
 
-@cache
-def _adx_client(cluster_uri: str, tenant_id: str | None) -> ADXClient:
-    """Return the cached ADX client for this cluster and tenant."""
-    # The database is chosen per call, so one client serves every database on the cluster.
+def _new_adx_client(cluster_uri: str, tenant_id: str | None) -> ADXClient:
+    """Build an ADX client for this cluster and tenant (one serves every database on it)."""
     with unexpected_errors(logger, "ADX client setup"):
         credential = get_credential(tenant_id)
     return ADXClient(cluster_uri, credential=credential, tenant_id=tenant_id)
 
 
-def _client_for(factory, *args):
-    """Return ``factory(*args)`` (a ``functools.cache`` function), noting at DEBUG when reused."""
-    before = factory.cache_info().currsize
-    client = factory(*args)
-    if factory.cache_info().currsize == before:
+def _close_client(client: Any) -> None:
+    """Close ``client`` if it can be; a failure is only logged."""
+    try:
+        if close := getattr(client, "close", None):
+            close()
+    except Exception:
+        logger.debug("Closing a %s failed", type(client).__name__, exc_info=True)
+
+
+@cache
+def _cached_client(account: str, build, *args):
+    """Return the client ``build(*args)`` makes for this account, built once and remembered.
+
+    A client keeps the access token it fetched for about an hour, so each account gets its own.
+    """
+    return _tracked(build(*args))
+
+
+@contextmanager
+def _client(account: str | None, build, args: tuple, *, note_reuse: bool = False):
+    """Yield the client ``build(*args)`` makes for ``account``, the account read for this call.
+
+    A known account has one cached client per connection, closed by :func:`_clear_clients`;
+    ``note_reuse`` logs at DEBUG that it was reused. With an unknown account (None) nothing is
+    reused: the client serves this one block and is closed after it.
+    """
+    if account is None:
+        client = build(*args)
+        try:
+            yield client
+        finally:
+            _close_client(client)
+        return
+    before = _cached_client.cache_info().currsize
+    client = _cached_client(account, build, *args)
+    if note_reuse and _cached_client.cache_info().currsize == before:
         logger.debug("Reusing the cached %s", type(client).__name__)
-    return client
+    yield client
 
 
 def _clear_clients() -> None:
-    """Drop the cached Sentinel and ADX clients so the next call creates new ones."""
-    _sentinel_client.cache_clear()
-    _adx_client.cache_clear()
+    """Drop the cached Sentinel and ADX clients, closing those that can be, so new ones are made."""
+    _cached_client.cache_clear()
+    with _clients_lock:
+        clients = _clients[:]
+        _clients.clear()
+    for client in clients:
+        _close_client(client)
 
 
-@lru_cache(maxsize=RESULT_CACHE_SIZE)
 def _sentinel_tables(
+    account: str | None,
     workspace_id: str,
     resource_id: str,
     tenant_id: str | None,
@@ -151,20 +216,24 @@ def _sentinel_tables(
     timeout: int,
     profile: bool = False,
 ) -> tuple[pd.DataFrame, ...]:
-    """Fetch (and cache) all tables of a Sentinel query; partial results are not cached."""
-    _fetch.ran = True
+    """Fetch all tables of a Sentinel query; a partial result raises ``_PartialResult``.
+
+    ``account`` is the signed-in account read at the start of the call (see :func:`_client`).
+    """
     logger.info("Result cache miss; running the query on Sentinel")
-    client = _sentinel_client(workspace_id, resource_id, tenant_id)
     try:
-        return tuple(
-            client.query_tables(
-                kql,
-                timespan,
-                raise_on_partial=True,
-                server_timeout=timeout,
-                **({"profile": True} if profile else {}),
+        with _client(
+            account, _new_sentinel_client, (workspace_id, resource_id, tenant_id)
+        ) as client:
+            return tuple(
+                client.query_tables(
+                    kql,
+                    timespan,
+                    raise_on_partial=True,
+                    server_timeout=timeout,
+                    **({"profile": True} if profile else {}),
+                )
             )
-        )
     except PartialResultError as exc:
         # query_tables already logged it; hand the data back without caching it.
         with dependency_call(logger, "pandas DataFrame conversion", target="sentinel_partial"):
@@ -177,8 +246,8 @@ def _sentinel_tables(
         raise _PartialResult(tables, str(exc), exc.partial_error) from exc
 
 
-@lru_cache(maxsize=RESULT_CACHE_SIZE)
 def _adx_tables(
+    account: str | None,
     cluster_uri: str,
     tenant_id: str | None,
     database: str,
@@ -186,40 +255,42 @@ def _adx_tables(
     timeout: int,
     profile: bool = False,
 ) -> tuple[pd.DataFrame, ...]:
-    """Fetch (and cache) all result tables of an ADX query or ``.show`` command.
+    """Fetch all result tables of an ADX query or ``.show`` command.
 
     A query is sent with the result limit raised to :data:`ADX_MAX_ROWS` rows and
     :data:`ADX_MAX_BYTES` bytes and, unless the caller asked for fresh data, with
-    ``query_results_cache_max_age`` (see :func:`_server_cache_age`).
+    ``query_results_cache_max_age`` (see :func:`_server_cache_age`). ``account`` is the signed-in
+    account read at the start of the call (see :func:`_client`).
     """
-    _fetch.ran = True
     logger.info("Result cache miss; running the query on ADX")
-    client = _client_for(_adx_client, cluster_uri, tenant_id)
-    props = ClientRequestProperties()
-    props.set_option(
-        ClientRequestProperties.request_timeout_option_name, timedelta(seconds=timeout)
-    )
-    if kql.lstrip().startswith("."):
-        return (client.show(kql, database, properties=props),)
-    props.set_option("truncationmaxrecords", ADX_MAX_ROWS)
-    props.set_option("truncationmaxsize", ADX_MAX_BYTES)
-    if age := _server_cache_age():
-        props.set_option("query_results_cache_max_age", timedelta(seconds=age))
+    props: dict[str, Any] = {"servertimeout": timedelta(seconds=timeout)}
+    is_command = kql.lstrip().startswith(".")
+    if not is_command:
+        props["truncationmaxrecords"] = ADX_MAX_ROWS
+        props["truncationmaxsize"] = ADX_MAX_BYTES
+        if age := _server_cache_age():
+            props["query_results_cache_max_age"] = timedelta(seconds=age)
     extra = {"profile": True} if profile else {}
-    return tuple(client.query_tables(kql, database, properties=props, **extra))
+    with _client(account, _new_adx_client, (cluster_uri, tenant_id), note_reuse=True) as client:
+        if is_command:
+            return (client.show(kql, database, properties=props),)
+        return tuple(client.query_tables(kql, database, properties=props, **extra))
 
 
 # Windows of a batch that timed out, so a re-run goes straight to splitting them instead of
-# waiting a full timeout again. Keyed like the result cache (target, connection, exact query text
-# with the window's let-prefix, API time range, timeout); the value is how long the attempt ran.
-# Oldest entries are dropped past this size. Cleared by clear_cache().
+# waiting a full timeout again. Keyed like the result cache (signed-in account, target,
+# connection, exact query text with the window's let-prefix, API time range, timeout); the value
+# is how long the attempt ran and when (time.monotonic()). Oldest entries are dropped past this
+# size, and an entry is forgotten after TIMED_OUT_TTL seconds, so a transient timeout does not
+# split the window for good. Cleared by clear_cache().
 TIMED_OUT_SIZE = 512
-_timed_out: dict[tuple, float] = {}
+TIMED_OUT_TTL = 30 * 60
+_timed_out: dict[tuple, tuple[float, float]] = {}
 _timed_out_lock = threading.Lock()
 
 
-def window_key(target: Target, kql: str, timespan: Timespan | None, timeout: int) -> tuple:
-    """The identity of a batch window's query, as the result cache sees it (reads the env)."""
+def _query_key(target: Target, kql: str, timespan: Timespan | None, timeout: int) -> tuple:
+    """The connection settings and arguments of a query, as the result cache sees them."""
     if target == "sentinel":
         return (
             "sentinel",
@@ -235,13 +306,30 @@ def window_key(target: Target, kql: str, timespan: Timespan | None, timeout: int
     return ("adx", cluster_uri, resolve_tenant_id(), database, kql, timeout)
 
 
+def window_key(target: Target, kql: str, timespan: Timespan | None, timeout: int) -> tuple:
+    """The identity of a batch window's query, as the result cache sees it (reads the env).
+
+    The key starts with the hash of the signed-in account (see :func:`account_key`), so a window
+    that timed out as one account is not remembered for another. It starts with None when the
+    account is unknown, and then :func:`remember_timed_out` and :func:`timed_out_before` ignore it.
+    """
+    return (account_key(), *_query_key(target, kql, timespan, timeout))
+
+
 class BatchRun:
-    """One run of a batch query: its key in the window store and the windows it has used."""
+    """One run of a batch query: its key in the window store and the windows it has used.
+
+    The key names the batch query only. Each stored window is keyed by the signed-in account too
+    (see :func:`_cached_call`), read per window, so an account switch during the run is seen.
+    ``generation`` is the cache generation at the start of the run: a window still running
+    after ``clear_cache()`` stores nothing and remembers no timeout.
+    """
 
     def __init__(self, target: Target, kql: str, timeout: int) -> None:
         """Key the run by the batch query: ``kql`` without a window's prefix (reads the env)."""
-        self.key = window_key(target, kql, None, timeout)
+        self.key = _query_key(target, kql, None, timeout)
         self.used: set[tuple] = set()
+        self.generation = _generation
 
     def keep_only_used(self) -> None:
         """Drop the stored windows of this batch query that this run did not use.
@@ -251,23 +339,38 @@ class BatchRun:
         """
         with _batch_lock:
             windows = _batch_results.get(self.key, {})
-            for args in windows.keys() - self.used:
-                del windows[args]
+            for window in windows.keys() - self.used:
+                del windows[window]
 
 
-def remember_timed_out(key: tuple, elapsed: float) -> None:
-    """Note that the window with this :func:`window_key` timed out after ``elapsed`` seconds."""
+def remember_timed_out(key: tuple, elapsed: float, generation: int) -> None:
+    """Note that the window with this :func:`window_key` timed out after ``elapsed`` seconds.
+
+    Nothing is noted if ``clear_cache()`` ran since ``generation`` was read, or if the account
+    is unknown (the key starts with None).
+    """
     with _timed_out_lock:
+        if generation != _generation or key[0] is None:
+            return
         _timed_out.pop(key, None)
-        _timed_out[key] = elapsed
+        _timed_out[key] = (elapsed, time.monotonic())
         while len(_timed_out) > TIMED_OUT_SIZE:
             del _timed_out[next(iter(_timed_out))]
 
 
 def timed_out_before(key: tuple) -> float | None:
-    """Seconds the window ran before it timed out in an earlier run, or None if unknown."""
+    """Seconds the window ran before it timed out in an earlier run, or None if unknown or old."""
+    if key[0] is None:
+        return None
     with _timed_out_lock:
-        return _timed_out.get(key)
+        entry = _timed_out.get(key)
+        if entry is None:
+            return None
+        elapsed, noted_at = entry
+        if time.monotonic() - noted_at > TIMED_OUT_TTL:
+            del _timed_out[key]
+            return None
+        return elapsed
 
 
 _CONTAINERS = (dict, list, set)
@@ -316,67 +419,154 @@ def _flag_partial(tables: list[pd.DataFrame], partial: bool) -> list[pd.DataFram
     return tables
 
 
-def _batch_lookup(run: BatchRun, args: tuple) -> tuple[pd.DataFrame, ...] | None:
-    """The stored tables of a batch window, or None; marks the batch as most recently used."""
+def _nbytes(tables: _Tables) -> int:
+    """The memory the tables use, including the strings they hold."""
+    return sum(int(df.memory_usage(index=True, deep=True).sum()) for df in tables)
+
+
+def _too_large(size: int) -> bool:
+    """Whether a result of ``size`` bytes is too large to cache (logs it at INFO)."""
+    if size <= MAX_ENTRY_BYTES:
+        return False
+    logger.info(
+        "Result of %d MiB is over the %d MiB cache limit; it is returned but not cached",
+        size >> 20,
+        MAX_ENTRY_BYTES >> 20,
+    )
+    return True
+
+
+def _result_lookup(key: tuple) -> _Tables | None:
+    """The cached tables of a query, or None; marks the query as most recently used."""
+    with _results_lock:
+        entry = _results.get(key)
+        if entry is None:
+            return None
+        _results.move_to_end(key)
+        return entry[0]
+
+
+def _result_store(key: tuple, tables: _Tables, size: int, generation: int) -> None:
+    """Keep the tables of a query, dropping the least recently used past the count or byte limit.
+
+    Nothing is kept if ``clear_cache()`` ran since ``generation`` was read.
+    """
+    with _results_lock:
+        if generation != _generation:
+            return
+        _results[key] = (tables, size)
+        _results.move_to_end(key)
+        total = sum(entry[1] for entry in _results.values())
+        while len(_results) > RESULT_CACHE_SIZE or total > MAX_STORE_BYTES:
+            total -= _results.popitem(last=False)[1][1]
+
+
+def _batch_lookup(run: BatchRun, window: tuple) -> _Tables | None:
+    """The stored tables of a batch window, or None; marks the batch as most recently used.
+
+    ``window`` is the signed-in account's key and the window's fetch arguments.
+    """
     with _batch_lock:
-        run.used.add(args)
+        run.used.add(window)
         windows = _batch_results.get(run.key)
         if windows is None:
             return None
         _batch_results.move_to_end(run.key)
-        return windows.get(args)
+        entry = windows.get(window)
+        return entry[0] if entry else None
 
 
-def _batch_store(run: BatchRun, args: tuple, tables: tuple[pd.DataFrame, ...]) -> None:
-    """Keep the tables of a batch window, dropping the least recently used batch past the limit."""
+def _batch_store(run: BatchRun, window: tuple, tables: _Tables, size: int, generation: int) -> None:
+    """Keep the tables of a batch window within the count and byte limits.
+
+    Past :data:`BATCH_CACHE_SIZE` the least recently used batch is dropped. Past
+    :data:`MAX_STORE_BYTES` older batches go too, and if this batch alone is over the limit its
+    newest window is not kept (earlier windows stay, so a re-run does not thrash). Nothing is kept
+    if ``clear_cache()`` ran since ``generation`` was read.
+    """
     with _batch_lock:
-        _batch_results.setdefault(run.key, {})[args] = tables
+        if generation != _generation:
+            return
+        windows = _batch_results.setdefault(run.key, {})
+        windows[window] = (tables, size)
         _batch_results.move_to_end(run.key)
         while len(_batch_results) > BATCH_CACHE_SIZE:
             dropped = len(_batch_results.popitem(last=False)[1])
             logger.info("Dropped %d stored window(s) of an older batch query", dropped)
+        total = sum(entry[1] for stored in _batch_results.values() for entry in stored.values())
+        while total > MAX_STORE_BYTES and len(_batch_results) > 1:
+            older = _batch_results.popitem(last=False)[1]
+            total -= sum(entry[1] for entry in older.values())
+            logger.info(
+                "Dropped %d stored window(s) of an older batch query to stay within the "
+                "memory limit",
+                len(older),
+            )
+        if total > MAX_STORE_BYTES:
+            del windows[window]
+            logger.info(
+                "Window not stored: the batch query is over the %d MiB limit", MAX_STORE_BYTES >> 20
+            )
 
 
 def _cached_call(
-    fetch, args: tuple, *, cache: bool, batch: BatchRun | None = None
+    fetch, account: str | None, args: tuple, *, cache: bool, batch: BatchRun | None = None
 ) -> list[pd.DataFrame]:
-    """Call the cached ``fetch`` (or its uncached function), logging a cache hit.
+    """Call ``fetch(account, *args)``, serving and keeping the result in the cache.
+
+    ``account`` is the signed-in account (see :func:`account_key`) read at the start of the call;
+    the fetch runs as it (see :func:`_client`). A cache hit is logged.
 
     With ``batch`` the window is read from and kept in the store of that batch query instead of
-    the ``lru_cache`` of ``fetch``: the windows of the :data:`BATCH_CACHE_SIZE` most recent batch
-    queries are kept, however many there are, so a re-run after a failure or interrupt finds all
-    the windows that succeeded.
+    the result store: the windows of the :data:`BATCH_CACHE_SIZE` most recent batch queries are
+    kept, however many there are, so a re-run after a failure or interrupt finds all the windows
+    that succeeded. A result over :data:`MAX_ENTRY_BYTES` is not kept (and not copied).
+
+    Every entry is keyed by ``account``. If it is unknown (None), or changes while the fetch
+    runs, the cache is neither read nor written (and the ADX service's own results cache is not
+    accepted either).
     """
-    _fetch.fresh = not cache
-    if not cache:
-        logger.info("Result cache bypassed (cache=False); running the query")
-        return list(fetch.__wrapped__(*args))  # fresh and unshared, so no copy is needed
+    _fetch.fresh = not cache or account is None
+    if not cache or account is None:
+        if cache:
+            logger.debug("Result cache skipped: the signed-in account is unknown")
+        else:
+            logger.info("Result cache bypassed (cache=False); running the query")
+        return list(fetch(account, *args))  # fresh and unshared, so no copy is needed
+    key = (account, fetch, args)
+    window = (account, args)
+    generation = _generation
     if batch is not None:
-        tables = _batch_lookup(batch, args)
-        if tables is not None:
-            logger.info("Returning cached window (clear_cache() or cache=False for fresh data)")
-            return _copies(tables)
-        tables = fetch.__wrapped__(*args)  # a partial result raises and is not stored
-        _batch_store(batch, args, tables)
+        tables = _batch_lookup(batch, window)
+        hit_message = "Returning cached window (clear_cache() or cache=False for fresh data)"
+    else:
+        tables = _result_lookup(key)
+        hit_message = "Returning cached result (clear_cache() or cache=False for fresh data)"
+    if tables is not None:
+        logger.info(hit_message)
         return _copies(tables)
-    _fetch.ran = False
-    tables = fetch(*args)
-    if not _fetch.ran:
-        logger.info("Returning cached result (clear_cache() or cache=False for fresh data)")
+    tables = fetch(account, *args)  # a partial result raises and is not stored
+    if account_key() != account:
+        logger.info("The signed-in account changed during the query; the result is not cached")
+        return list(tables)
+    size = _nbytes(tables)
+    if _too_large(size):
+        return list(tables)
+    if batch is not None:
+        _batch_store(batch, window, tables, size, generation)
+    else:
+        _result_store(key, tables, size, generation)
     return _copies(tables)
 
 
 def _warn_retention(kql: str, timespan: Timespan | None) -> None:
-    """Warn if ``timespan`` is longer than the Analytics retention of the tables ``kql`` reads."""
-    # This is the first client lookup of a call (and the only one on a result cache hit), so it
-    # logs the reuse; _sentinel_tables then looks the client up without logging it again.
-    client = _client_for(
-        _sentinel_client,
-        resolve_workspace_id(),
-        resolve_workspace_resource_id(),
-        resolve_tenant_id(),
-    )
-    client.warn_retention(kql, timespan)
+    """Warn if ``timespan`` is longer than the Analytics retention of the tables ``kql`` reads.
+
+    The client is the one for the account signed in when this call starts.
+    """
+    args = (resolve_workspace_id(), resolve_workspace_resource_id(), resolve_tenant_id())
+    with _client(account_key(), _new_sentinel_client, args, note_reuse=True) as client:
+        client.warn_retention(kql, timespan)
 
 
 def _with_profile(tables: list[pd.DataFrame], started: float, profile: bool) -> list[pd.DataFrame]:
@@ -414,6 +604,7 @@ def _query_sentinel(
     cache = cache and not profile
     if check_retention:
         _warn_retention(kql, timespan)
+    account = account_key()
     args = (
         resolve_workspace_id(),
         resolve_workspace_resource_id(),
@@ -425,12 +616,13 @@ def _query_sentinel(
     )
     started = time.perf_counter()
     try:
-        tables = _cached_call(_sentinel_tables, args, cache=cache, batch=batch)
+        tables = _cached_call(_sentinel_tables, account, args, cache=cache, batch=batch)
         return _with_profile(_flag_partial(tables, False), started, profile)
     except _PartialResult as partial:
         # built fresh for this call and never cached, so no copy is needed
         tables = list(partial.tables) or [pd.DataFrame()]
         if raise_on_partial:
+            tables[0].attrs.pop(STATISTICS_ATTR, None)
             raise PartialResultError(
                 partial.message,
                 partial.error,
@@ -438,7 +630,8 @@ def _query_sentinel(
                 visualization=tables[0].attrs.get("visualization"),
             ) from partial
         if warn_partial:
-            warnings.warn(partial.message, stacklevel=2)
+            # Attributed to the notebook cell, so the default filter does not hide a repeat.
+            warnings.warn(partial.message, skip_file_prefixes=(_PACKAGE_DIR,))
         return _with_profile(_flag_partial(tables, True), started, profile)
 
 
@@ -460,8 +653,9 @@ def _query_adx(
     cluster_uri = resolve_cluster_uri()
     database = resolve_adx_database(cluster_uri)
     args = (cluster_uri, tenant_id, database, kql, timeout, profile)
+    account = account_key()
     started = time.perf_counter()
-    tables = _cached_call(_adx_tables, args, cache=cache, batch=batch)
+    tables = _cached_call(_adx_tables, account, args, cache=cache, batch=batch)
     return _with_profile(_flag_partial(tables, False), started, profile)
 
 
@@ -470,22 +664,28 @@ def clear_cache() -> None:
 
     The next query fetches fresh data, creates new clients and credentials, and re-reads the
     Sentinel table plans. It also forgets which batch windows timed out (see ``min_interval`` of
-    ``exec_batch_query``), so they are tried whole again.
+    ``exec_batch_query``), so they are tried whole again. The old clients are closed.
+
+    Switching account (``az login``, ``az account set``) needs no call: results, table plans and
+    clients are kept per signed-in account, so a query fetches again as the new one. Call it to
+    force fresh data.
 
     Example:
         >>> from security_notebook_tools import clear_cache
         >>> clear_cache()
     """
-    global _cleared_at
+    global _cleared_at, _generation
     _cleared_at = time.monotonic()
-    results = _sentinel_tables.cache_info().currsize + _adx_tables.cache_info().currsize
-    _sentinel_tables.cache_clear()
-    _adx_tables.cache_clear()
+    with _results_lock:
+        _generation += 1
+        results = len(_results)
+        _results.clear()
     with _batch_lock:
         results += sum(len(windows) for windows in _batch_results.values())
         _batch_results.clear()
     _clear_clients()
     clear_credential_cache()
+    clear_account_cache()
     clear_policy_cache()
     with _timed_out_lock:
         _timed_out.clear()
@@ -532,8 +732,7 @@ def _run_query(
         tables = _query_adx(kql, timeout, cache=cache, profile=profile)
     else:
         raise ConfigurationError(f"Unknown target {target!r}; use 'sentinel' or 'adx'.")
-    df = tables[0] if tables else pd.DataFrame()
-    df.attrs.setdefault("partial", False)
+    df = tables[0] if tables else _flag_partial([pd.DataFrame()], False)[0]
     return df, tables
 
 
@@ -570,41 +769,16 @@ def exec_query(
     plan (this includes Defender XDR tables streamed into the workspace). Before each query the
     table plans and saved functions of the workspace are read from Azure Resource Manager (cached
     for 5 minutes; needs ``tables/read`` and ``savedSearches/read``, e.g. Log Analytics Reader) and
-    the KQL is checked client-side; a query that fails the check is never sent. Rejected:
-
-    * Any table that is not on the Analytics plan, wherever its name appears, and unknown names.
-      Table names are case-sensitive: ``signinlogs`` is rejected, use ``SigninLogs``.
-    * Every tabular source (start of a statement, ``let`` value, ``union``/``join``/``lookup``
-      operand, subquery, ``materialize()``/``toscalar()``/``view()`` argument) must be a
-      ``let``-bound name or an Analytics table.
-    * Any call to a function that is not a built-in KQL scalar, aggregate or window function
-      and not defined with ``let f = (...) { ... }`` in the query. This includes saved
-      functions and parsers, the built-in Sentinel parsers (``_Im_*``, ``_ASim_*``) and
-      ``_GetWatchlist()``.
-    * Any operator after a pipe that is not a known tabular operator (``where``, ``project``,
-      ``extend``, ``summarize``, ``top``, ``sort``, ``join``, ``union``, ``mv-expand``,
-      ``parse``, ``make-series``, ``render``, ``partition``, ``fork``, ``graph-match`` ...; for
-      example ``graph-merge`` and ``macro-expand`` are rejected). The tabular operands of
-      ``join``, ``lookup``, ``union``, ``invoke``, ``make-graph``, ``fork``, ``facet``,
-      ``partition`` and ``mv-apply`` are checked like any other source.
-    * ``search``, ``find``, ``union`` with a wildcard, ``table()``, ``workspace()``, ``app()``,
-      ``resource()``, ``adx()``, ``arg()`` (other than the form above), ``cluster()``,
-      ``database()``, ``external_table()``, ``externaldata``, calls through escaped names, and
-      ``evaluate`` plugins that read external data or run code (``sql_request``,
-      ``http_request``, ``python`` ...). Ordinary plugins such as ``bag_unpack`` are fine.
-    * KQL it cannot analyse with certainty (unterminated strings, control characters,
-      non-ASCII outside strings and comments, unbalanced brackets).
-
-    Azure Resource Graph is allowed (it is free and read-only): ``arg("").<table>`` with an
-    empty plain string and one of the documented ARG tables (``Resources``,
-    ``ResourceContainers``, ``SecurityResources`` ...; case-insensitive) is a valid table
-    source. It is an Azure Monitor Preview feature capped at 1,000 rows, and a ``join`` with a
-    Log Analytics table needs ``hint.remote=left`` or ``hint.remote=right``. Any other
-    ``arg()`` form is rejected.
-
-    If the table plans cannot be read, the query is not sent (it fails closed). The check is a
-    conservative text analysis (it may reject unusual but harmless KQL) and is a guard, not a
-    guarantee: use an identity limited to Analytics tables for a server-enforced limit.
+    the KQL is checked client-side; a query that fails the check is never sent. It rejects tables
+    that are not Analytics (names are case-sensitive), unknown names, functions that are not
+    built-in or defined in the query (saved functions, parsers, ``_GetWatchlist()``), unknown
+    tabular operators, ``search``, ``find``, ``table()``, ``workspace()``, ``cluster()``,
+    ``external_table()``, ``externaldata``, data-reading ``evaluate`` plugins, and KQL it cannot
+    analyse with certainty. Only ``arg("")`` of Azure Resource Graph is allowed. If the table
+    plans cannot be read, the query is not sent (it fails closed). The check is a conservative
+    text analysis, a guard and not a guarantee: use an identity limited to Analytics tables for a
+    server-enforced limit. The full rules are in the "Cost guard" section of the README and
+    docs/api.md.
 
     Time range (Sentinel only) works like the Log Analytics portal's time picker:
 
@@ -624,14 +798,19 @@ def exec_query(
     explicitly in that case.
 
     Caching: results are kept in memory for up to 32 distinct queries (the least recently used
-    is dropped), keyed by target, connection settings, exact KQL text, resolved time range and
-    timeout. A relative time range (a ``timedelta``, including the default 1 day) is not
-    re-evaluated on a hit, so the data is from when the query first ran. Failures and partial
-    results are not cached, and a copy is returned each time. On a hit no query is sent, so
-    the cost guard check is not re-run and nothing is billed (on Sentinel the retention
-    warning is still checked, which re-reads the table plans once they are 5 minutes old). Use
-    ``cache=False`` or ``clear_cache()`` for fresh data. The windows of ``exec_batch_query`` are
-    cached apart from these 32 (see there).
+    is dropped) and 512 MiB in total, keyed by target, connection settings, exact KQL text,
+    resolved time range and timeout. A result over 128 MiB (measured in memory, strings included)
+    is returned but not cached, and the call is logged at INFO. A relative time range (a
+    ``timedelta``, including the default 1 day) is not re-evaluated on a hit, so the data is from
+    when the query first ran. Failures and partial results are not cached, and a copy is returned
+    each time. On a hit no query is sent, so the cost guard check is not re-run and nothing is
+    billed (on Sentinel the retention warning is still checked, which re-reads the table plans
+    once they are 5 minutes old). The key includes a hash of the signed-in Azure CLI account (the
+    user and tenant of the default subscription in ``azureProfile.json``), so after ``az login``
+    or ``az account set`` as another account the next call fetches again. If that account cannot
+    be determined, nothing is cached (logged once at INFO). Use ``cache=False`` or
+    ``clear_cache()`` for fresh data.
+    The windows of ``exec_batch_query`` are cached apart from these (see there).
 
     An ADX query may return up to 10,000,000 rows and 2 GB (the service default is 500,000
     rows and 64 MB), and with ``cache=True`` the service may answer from its own query results
@@ -655,7 +834,7 @@ def exec_query(
             on time in the KQL instead.
         target: ``"sentinel"`` (default) or ``"adx"``.
         timeout: Server-side timeout in seconds (default 300); must be a positive
-            ``int``. Applies to both targets.
+            ``int`` of at most about 292 years (49 days on Windows). Applies to both targets.
         cache: If true (default), return a cached result for an identical earlier query and
             keep this one for later. Pass false to always run the query (the result is not
             stored and does not replace a cached one). See Caching above.
@@ -696,12 +875,12 @@ def exec_query(
 
     Raises:
         ConfigurationError: ``kql`` is not a string or is blank, ``timeout`` is not a positive
-            integer, ``cache``, ``raise_on_partial``, ``debug`` or ``profile`` is not a bool,
-            ``target`` is unknown, ``timespan`` is not one of the accepted forms (a positive
-            ``timedelta``, or a ``(start, end)`` / ``(start, timedelta)`` tuple of datetimes with
-            a positive length), ``timespan``
-            is combined with ``target="adx"``, a required environment variable is unset or
-            invalid (workspace ID not a GUID, workspace resource ID not an
+            integer or is above the largest allowed (about 292 years, 49 days on Windows),
+            ``cache``, ``raise_on_partial``, ``debug`` or ``profile`` is not a bool, ``target`` is
+            unknown, ``timespan`` is not one of the accepted forms (a positive ``timedelta``, or a
+            ``(start, end)`` / ``(start, timedelta)`` tuple of datetimes with a positive length),
+            ``timespan`` is combined with ``target="adx"``, a required environment variable is
+            unset or invalid (workspace ID not a GUID, workspace resource ID not an
             ``/subscriptions/.../workspaces/<name>`` ID, tenant not a GUID or domain name,
             cluster URI not a plain ``https://host`` URI on a Kusto cluster domain or the URL
             of one workspace, blank database, ``ADX_DATABASE`` not the workspace in that URL),
@@ -802,9 +981,10 @@ def exec_query_file(
 
     Raises:
         ConfigurationError: ``path`` is not a ``str`` or ``os.PathLike``, does not end in
-            ``.kql``, cannot be read (missing, a directory, no permission) or is not valid
-            UTF-8, or ``exec_query`` raises it for the file's text or the other arguments. It is
-            also a ``ValueError``.
+            ``.kql``, cannot be read (missing, not a regular file such as a directory or
+            pipe, a path with a null byte, no permission) or is not valid UTF-8, or
+            ``exec_query`` raises it for the file's text or the other arguments. It is also a
+            ``ValueError``.
         QueryError: As for ``exec_query``.
         PartialResultError: As for ``exec_query``.
 
@@ -821,6 +1001,8 @@ def exec_query_file(
         file = Path(path)
         if file.suffix.lower() != ".kql":
             raise ConfigurationError(f"path must be a .kql file, got {file.name!r}.")
+        if file.exists() and not file.is_file():
+            raise ConfigurationError(f"Could not read {file.name!r}: not a regular file.")
         logger.debug("Reading KQL from %s", file)
         try:
             kql = file.read_text(encoding="utf-8-sig")
@@ -830,6 +1012,8 @@ def exec_query_file(
             raise ConfigurationError(
                 f"Could not read {file.name!r}: {exc.strerror or type(exc).__name__}."
             ) from exc
+        except ValueError as exc:
+            raise ConfigurationError(f"Could not read {file.name!r}: invalid path.") from exc
         return exec_query(
             kql,
             timespan,

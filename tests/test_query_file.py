@@ -1,3 +1,4 @@
+import os
 from datetime import timedelta
 from unittest import mock
 
@@ -115,9 +116,23 @@ def test_missing_file(sentinel, tmp_path):
 
 def test_directory(sentinel, tmp_path):
     (tmp_path / "x.kql").mkdir()
-    with pytest.raises(ConfigurationError, match="Could not read") as info:
+    with pytest.raises(ConfigurationError, match="Could not read.*not a regular file"):
         snt.exec_query_file(tmp_path / "x.kql")
-    assert isinstance(info.value.__cause__, OSError)
+    sentinel.return_value.query_tables.assert_not_called()
+
+
+def test_null_byte_in_path(sentinel):
+    with pytest.raises(ConfigurationError, match="Could not read") as info:
+        snt.exec_query_file("a\x00b.kql")
+    assert isinstance(info.value.__cause__, ValueError)
+    sentinel.return_value.query_tables.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_named_pipe_is_refused_without_opening_it(sentinel, tmp_path):
+    os.mkfifo(tmp_path / "x.kql")  # opening it for reading would block forever
+    with pytest.raises(ConfigurationError, match="not a regular file"):
+        snt.exec_query_file(tmp_path / "x.kql")
     sentinel.return_value.query_tables.assert_not_called()
 
 

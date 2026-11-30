@@ -10,6 +10,7 @@ import pytest
 
 import security_notebook_tools as snt
 from security_notebook_tools import _query
+from security_notebook_tools._auth import account_key
 from security_notebook_tools._error_display import error_html
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._tablepolicy import TablePolicy
@@ -129,7 +130,7 @@ def test_sentinel_changed_resource_var_gets_new_client(sentinel, monkeypatch, va
 
 
 def _adx_options(call):
-    return call.kwargs["properties"]._options
+    return call.kwargs["properties"]
 
 
 def test_adx_query_asks_for_untruncated_results_but_a_command_does_not(adx):
@@ -188,13 +189,13 @@ def test_adx_query_and_command(adx, monkeypatch):
     assert list(snt.exec_query("T", target="adx").columns) == ["a"]
     args, kwargs = cls.return_value.query_tables.call_args
     assert args == ("T", "db1")
-    assert kwargs["properties"].get_option("servertimeout", None) == timedelta(seconds=300)
+    assert kwargs["properties"]["servertimeout"] == timedelta(seconds=300)
 
     monkeypatch.setenv("ADX_DATABASE", "db2")  # read per call, not pinned by the cached client
     assert list(snt.exec_query("  .show tables", target="adx", timeout=30).columns) == ["t"]
     args, kwargs = cls.return_value.show.call_args
     assert args == ("  .show tables", "db2")
-    assert kwargs["properties"].get_option("servertimeout", None) == timedelta(seconds=30)
+    assert kwargs["properties"]["servertimeout"] == timedelta(seconds=30)
     cls.assert_called_once_with(
         "https://env.kusto.windows.net", credential=mock.ANY, tenant_id=None
     )
@@ -820,28 +821,29 @@ def test_batch_first_window_failure_stops_before_the_pool(sentinel):
     assert cls.return_value.query_tables.call_count == 1
 
 
-def test_batch_fail_fast_cancels_pending_and_raises_lowest_index(sentinel):
+def test_batch_fail_fast_cancels_pending_and_raises_first_failure(sentinel):
     cls, _ = sentinel
     called = []
-    three_failed = threading.Event()
+    release = threading.Event()
 
     def query(kql, timespan, server_timeout=None, raise_on_partial=False):
         n = _window_no(timespan)
         called.append(n)
         if n == 3:
-            three_failed.set()
             raise QueryError("w3 failed")
-        if n == 2:  # still running when 3 fails, then fails too: the lower index wins
-            assert three_failed.wait(10)
-            time.sleep(0.05)
+        if n == 2:  # still running when 3 fails; the batch does not wait for it
+            assert release.wait(10)
             raise QueryError("w2 failed")
         if n > 3:
             time.sleep(0.2)  # keeps a freed worker busy while the batch cancels the rest
         return [pd.DataFrame({"a": [n]})]
 
     cls.return_value.query_tables.side_effect = query
-    with pytest.raises(QueryError, match=r"window 2/20 .*w2 failed") as info:
-        snt.exec_batch_query(FILTER, D0, _days(20), max_workers=2)
+    try:
+        with pytest.raises(QueryError, match=r"window 3/20 .*w3 failed") as info:
+            snt.exec_batch_query(FILTER, D0, _days(20), max_workers=2)
+    finally:
+        release.set()
     assert isinstance(info.value.__cause__, QueryError)
     assert set(called) <= {1, 2, 3, 4}
     assert len(called) < 20
@@ -988,7 +990,7 @@ def test_batch_agg_kql_types(two_days, func, expected):
 def test_batch_agg_logs(two_days, caplog):
     with caplog.at_level(logging.INFO, logger="security_notebook_tools.batch"):
         snt.exec_batch_query(FILTER, D0, _days(2), merge_on="User", agg_column="n")
-    assert "Re-aggregated 4 rows into 3 by ['User'] (sum of ['n'])" in caplog.text
+    assert "Re-aggregated 4 rows into 3 by 1 key column(s) (sum of 1 column(s))" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1187,6 +1189,15 @@ def test_partial_results_are_not_cached_and_warn(monkeypatch):
             assert df.loc[0, "a"] == 1
             assert df.attrs["kql_types"] == {"a": "long"}
         assert sdk.return_value.query_workspace.call_count == 2
+        # Under the default filter a repeat from another line is still shown, and every
+        # warning points at the caller rather than a package frame.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("default")
+            snt.exec_query("T")
+            snt.exec_query("T")
+        partial = [w for w in caught if "partial" in str(w.message)]
+        assert len(partial) == 2
+        assert {w.filename for w in partial} == {__file__}
 
 
 def test_batch_rerun_reuses_succeeded_windows(sentinel):
@@ -1635,9 +1646,8 @@ def test_batch_min_interval_stop_is_honoured_between_halves(sentinel):
         mock.patch.object(_batch, "_attempt_window", side_effect=attempt),
         pytest.raises(_batch._Stopped),
     ):
-        _batch._run_window(
-            1,
-            1,
+        _batch._run_or_split(
+            "1/1",
             (D0, _days(2)),
             FILTER,
             "sentinel",
@@ -1656,8 +1666,8 @@ def test_batch_min_interval_stop_set_before_the_first_half(sentinel):
         mock.patch.object(_batch, "_attempt_window", side_effect=_batch._WindowTimeout("x", 1.0)),
         pytest.raises(_batch._Stopped),
     ):
-        _batch._run_window(
-            1, 1, (D0, _days(2)), FILTER, "sentinel", 300, True, stop, timedelta(hours=1)
+        _batch._run_or_split(
+            "1/1", (D0, _days(2)), FILTER, "sentinel", 300, True, stop, timedelta(hours=1)
         )
 
 
@@ -1786,6 +1796,62 @@ def test_clear_cache_forgets_timed_out_windows(sentinel):
     seen.clear()
     snt.exec_batch_query(FILTER, D0, _days(2), **kwargs)
     assert (D0, _days(2)) in [span for span, _ in seen]
+
+
+def test_batch_remembers_a_timeout_in_the_ingestion_lag_though_its_result_is_not_cached(sentinel):
+    cls, _ = sentinel
+    seen = []
+    cls.return_value.query_tables.side_effect = _slow_over(timedelta(days=1), seen)
+    end = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    whole = (end - timedelta(days=2), end)
+    kwargs = {"interval": timedelta(days=2), "min_interval": timedelta(hours=1)}
+    snt.exec_batch_query(FILTER, *whole, **kwargs)
+    assert [span for span, _ in seen][0] == whole
+    seen.clear()
+    snt.exec_batch_query(FILTER, *whole, **kwargs)
+    spans = [span for span, _ in seen]
+    assert whole not in spans  # split at once, not tried whole at full timeout again
+    assert len(spans) == 2  # the recent halves are not cached: they are fetched again
+    seen.clear()
+    snt.exec_batch_query(FILTER, *whole, cache=False, **kwargs)
+    assert whole in [span for span, _ in seen]  # cache=False ignores the memory
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "rows"])
+def test_batch_straggler_after_clear_cache_stores_and_remembers_nothing(sentinel, outcome):
+    cls, _ = sentinel
+    started, release = threading.Event(), threading.Event()
+
+    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+        if timespan[0] == _days(1):
+            started.wait(5)
+            raise QueryError("boom")
+        if timespan[0] == _days(2):  # the straggler: still running when the batch has failed
+            started.set()
+            release.wait(5)
+            if outcome == "timeout":
+                raise QueryTimeoutError("slow")
+        return [_hourly_rows(timespan)]
+
+    cls.return_value.query_tables.side_effect = query
+    with pytest.raises(QueryError, match="boom"):
+        snt.exec_batch_query(FILTER, D0, _days(3), interval=timedelta(days=1), max_workers=2)
+    snt.clear_cache()
+    release.set()
+    for thread in threading.enumerate():
+        if thread.name.startswith("snt"):
+            thread.join(5)
+    assert not _query._batch_results
+    assert not _query._results
+    assert not _query._timed_out
+
+
+def test_remember_timed_out_ignores_an_older_generation():
+    key = ("sentinel", "k")
+    generation = _query._generation
+    snt.clear_cache()
+    _query.remember_timed_out(key, 42.0, generation)
+    assert _query.timed_out_before(key) is None
 
 
 def test_batch_remembered_timeout_at_the_minimum_fails_without_a_request(sentinel):
@@ -2023,7 +2089,9 @@ def test_batch_checks_the_cost_guard_once(monkeypatch, workers):
     monkeypatch.setenv("SENTINEL_RESOURCE_GROUP", "rg")
     monkeypatch.setenv("SENTINEL_WORKSPACE_NAME", "sentinel-ws")
     policy = TablePolicy(
-        customer_id="11111111-1111-1111-1111-111111111111", tables={"t": ("T", "Analytics")}
+        customer_id="11111111-1111-1111-1111-111111111111",
+        tables={"t": ("T", "Analytics")},
+        account=account_key(),
     )
     table = LogsTable(name="T", columns=["a"], columns_types=["long"], rows=[[1]])
     with (
@@ -2484,6 +2552,7 @@ def workspace(monkeypatch):
             "signinlogs": ("SigninLogs", "Analytics"),
             "aux_cl": ("Aux_CL", "Auxiliary"),
         },
+        account=account_key(),
     )
     with (
         mock.patch("security_notebook_tools._adx.KustoClient") as kusto,
@@ -2818,3 +2887,506 @@ def test_exec_query_runs_logs_warmup_and_runs_without_kql(sentinel, caplog):
         "exec_query_runs: run 2 of 2",
     ]
     assert "SecretTable" not in caplog.text
+
+
+# --- review fixes: memory bounds, timeout range, client close, timeout memory ------------------
+
+
+def _big_frame(rows=200):
+    return pd.DataFrame({"s": ["x" * 100] * rows})
+
+
+def test_result_over_the_entry_limit_is_returned_but_not_cached(sentinel, monkeypatch, caplog):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_big_frame()]
+    size = _query._nbytes((_big_frame(),))
+    monkeypatch.setattr(_query, "MAX_ENTRY_BYTES", size - 1)
+    with caplog.at_level(logging.INFO, logger="security_notebook_tools.query"):
+        first = snt.exec_query("T")
+    assert len(first) == 200
+    assert "is over the" in caplog.text
+    assert "x" * 20 not in caplog.text
+    snt.exec_query("T")
+    assert _sdk_calls(cls) == 2
+    monkeypatch.setattr(_query, "MAX_ENTRY_BYTES", size)
+    snt.exec_query("T")
+    snt.exec_query("T")
+    assert _sdk_calls(cls) == 3
+
+
+def test_result_store_drops_the_oldest_past_the_byte_budget(sentinel, monkeypatch):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_big_frame()]
+    size = _query._nbytes((_big_frame(),))
+    monkeypatch.setattr(_query, "MAX_STORE_BYTES", 2 * size + size // 2)
+    for kql in ("A", "B", "C"):
+        snt.exec_query(kql)
+    assert _sdk_calls(cls) == 3
+    snt.exec_query("B")
+    snt.exec_query("C")
+    assert _sdk_calls(cls) == 3
+    snt.exec_query("A")  # was dropped for C
+    assert _sdk_calls(cls) == 4
+
+
+def test_batch_store_keeps_earlier_windows_past_the_byte_budget(sentinel, monkeypatch):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_big_frame()]
+    size = _query._nbytes((_big_frame(),))
+    monkeypatch.setattr(_query, "MAX_STORE_BYTES", 2 * size + size // 2)
+    _batch_n(0, days=3)
+    assert _sdk_calls(cls) == 3
+    assert sum(len(w) for w in _query._batch_results.values()) == 2
+    _batch_n(0, days=3)
+    assert _sdk_calls(cls) == 4  # only the window that did not fit is fetched again
+
+
+def test_batch_store_drops_older_batches_for_the_byte_budget(sentinel, monkeypatch):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_big_frame()]
+    size = _query._nbytes((_big_frame(),))
+    monkeypatch.setattr(_query, "MAX_STORE_BYTES", 2 * size + size // 2)
+    _batch_n(0, days=2)
+    _batch_n(1, days=2)
+    assert _sdk_calls(cls) == 4
+    _batch_n(1, days=2)
+    assert _sdk_calls(cls) == 4
+    _batch_n(0, days=2)  # batch 0 was dropped for batch 1
+    assert _sdk_calls(cls) == 6
+
+
+def test_clear_cache_empties_the_byte_bounded_stores(sentinel):
+    snt.exec_query("T")
+    _batch_n(0)
+    assert _query._results
+    assert _query._batch_results
+    snt.clear_cache()
+    assert not _query._results
+    assert not _query._batch_results
+
+
+@pytest.mark.parametrize("target", ["sentinel", "adx"])
+@pytest.mark.parametrize(
+    "timeout", [10**15, 10**5000, _query.MAX_TIMEOUT + 1], ids=["1e15", "huge", "max-plus-1"]
+)
+def test_timeout_too_large_for_a_timedelta_is_a_configuration_error(sentinel, adx, target, timeout):
+    with pytest.raises(ConfigurationError, match="timeout must be at most"):
+        snt.exec_query("T", target=target, timeout=timeout)
+
+
+def test_largest_timeout_that_fits_still_works(adx):
+    cls, _ = adx
+    snt.exec_query("T", target="adx", timeout=_query.MAX_TIMEOUT)
+    props = cls.return_value.query_tables.call_args.kwargs["properties"]
+    assert props["servertimeout"] == timedelta(seconds=_query.MAX_TIMEOUT)
+
+
+def test_clear_cache_closes_the_cached_clients(adx):
+    cls, _ = adx
+    snt.exec_query("T", target="adx")
+    cls.return_value.close.assert_not_called()
+    snt.clear_cache()
+    cls.return_value.close.assert_called_once_with()
+    snt.clear_cache()  # already closed and forgotten
+    cls.return_value.close.assert_called_once_with()
+
+
+def test_clear_cache_ignores_a_client_that_fails_to_close(adx, sentinel):
+    cls, _ = adx
+    cls.return_value.close.side_effect = OSError("boom")
+    snt.exec_query("T", target="adx")
+    snt.clear_cache()
+    cls.return_value.close.assert_called_once_with()
+    snt.exec_query("T", target="adx")  # a new client is made
+    assert cls.call_count == 2
+
+
+def test_remembered_timeouts_expire():
+    key = ("sentinel", "k")
+    with mock.patch.object(_query.time, "monotonic", return_value=1000.0):
+        _query.remember_timed_out(key, 42.0, _query._generation)
+        assert _query.timed_out_before(key) == 42.0
+    with mock.patch.object(_query.time, "monotonic", return_value=1000.0 + _query.TIMED_OUT_TTL):
+        assert _query.timed_out_before(key) == 42.0
+    with mock.patch.object(
+        _query.time, "monotonic", return_value=1000.0 + _query.TIMED_OUT_TTL + 1
+    ):
+        assert _query.timed_out_before(key) is None
+    assert key not in _query._timed_out
+
+
+def test_raise_on_partial_with_profile_leaves_no_statistics_in_partial_data(monkeypatch):
+    from azure.monitor.query import LogsQueryPartialResult, LogsTable
+
+    from security_notebook_tools._exceptions import PartialResultError
+
+    stack, sdk = _partial_sentinel(monkeypatch)
+    table = LogsTable(name="T", columns=["a"], columns_types=["long"], rows=[[1]])
+    sdk.return_value.query_workspace.return_value = LogsQueryPartialResult(
+        partial_data=[table], partial_error="boom", statistics={"query": {"executionTime": 0.5}}
+    )
+    with stack, pytest.raises(PartialResultError) as error:
+        snt.exec_query("T", profile=True, raise_on_partial=True)
+    assert "_statistics" not in error.value.partial_data[0].attrs
+    assert error.value.partial_data[0].attrs["partial"] is True
+
+
+def test_a_query_with_no_tables_returns_an_empty_frame_marked_not_partial(sentinel):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = []
+    df = snt.exec_query("T")
+    assert df.empty
+    assert df.attrs["partial"] is False
+
+
+def test_a_result_fetched_across_clear_cache_is_not_stored(sentinel):
+    cls, _ = sentinel
+    ok = cls.return_value.query_tables.return_value
+
+    def clear_during_fetch(*args, **kwargs):
+        snt.clear_cache()
+        return ok
+
+    cls.return_value.query_tables.side_effect = clear_during_fetch
+    assert len(snt.exec_query("T")) == 1
+    assert _sdk_calls(cls) == 1
+    cls.return_value.query_tables.side_effect = None
+    snt.exec_query("T")  # not served from a result fetched before the clear
+    assert _sdk_calls(cls) == 2
+    snt.exec_query("T")
+    assert _sdk_calls(cls) == 2
+
+
+def test_a_batch_window_fetched_across_clear_cache_is_not_stored(sentinel):
+    cls, _ = sentinel
+    ok = cls.return_value.query_tables.return_value
+
+    def clear_during_fetch(*args, **kwargs):
+        snt.clear_cache()
+        return ok
+
+    cls.return_value.query_tables.side_effect = clear_during_fetch
+    _batch_n(0, days=1)
+    assert not _query._batch_results
+    cls.return_value.query_tables.side_effect = None
+    _batch_n(0, days=1)
+    assert _sdk_calls(cls) == 2
+    _batch_n(0, days=1)
+    assert _sdk_calls(cls) == 2
+
+
+def test_largest_allowed_timeout_plus_the_sentinel_margin_fits_a_thread_wait():
+    assert _query.MAX_TIMEOUT + _query._CLIENT_SERVER_DELTA <= threading.TIMEOUT_MAX
+    assert timedelta(seconds=_query.MAX_TIMEOUT) <= timedelta.max
+
+
+# --- the signed-in account is part of every cache key -----------------------------------------
+
+
+@pytest.mark.parametrize("target", ["sentinel", "adx"])
+def test_switching_the_signed_in_account_fetches_again(sentinel, adx, azure_profile, target):
+    cls = (sentinel if target == "sentinel" else adx)[0]
+    snt.exec_query("T", target=target)
+    snt.exec_query("T", target=target)
+    assert _sdk_calls(cls) == 1
+    azure_profile("bob@example.com")
+    snt.exec_query("T", target=target)
+    assert _sdk_calls(cls) == 2
+    snt.exec_query("T", target=target)
+    assert _sdk_calls(cls) == 2
+    azure_profile()  # back to the first account: its result is still cached
+    snt.exec_query("T", target=target)
+    assert _sdk_calls(cls) == 2
+
+
+def test_switching_the_default_subscription_to_another_tenant_fetches_again(
+    sentinel, azure_profile
+):
+    cls, _ = sentinel
+    snt.exec_query("T")
+    azure_profile(tenant="tenant-2")
+    snt.exec_query("T")
+    assert _sdk_calls(cls) == 2
+
+
+@pytest.mark.parametrize("target", ["sentinel", "adx"])
+def test_unknown_account_means_no_caching(sentinel, adx, azure_profile, caplog, target):
+    cls = (sentinel if target == "sentinel" else adx)[0]
+    snt.exec_query("T", target=target)  # cached for the known account
+    azure_profile(None)
+    with caplog.at_level(logging.INFO, logger="security_notebook_tools"):
+        snt.exec_query("T", target=target)
+        snt.exec_query("T", target=target)
+    assert _sdk_calls(cls) == 3  # neither the hit for the known account nor a new entry
+    assert len(_query._results) == 1
+    notices = [r.getMessage() for r in caplog.records if "Caching is off" in r.getMessage()]
+    assert notices == ["Caching is off: the signed-in Azure account could not be determined"]
+    azure_profile()
+    snt.exec_query("T", target=target)
+    assert _sdk_calls(cls) == 3  # the known account's entry is back
+
+
+def test_unknown_account_does_not_let_the_adx_service_answer_from_its_cache(
+    adx, azure_profile, monkeypatch
+):
+    cls, _ = adx
+    monkeypatch.setattr(_query, "_cleared_at", None)  # as in a fresh process
+    snt.exec_query("T", target="adx")
+    assert "query_results_cache_max_age" in _adx_options(cls.return_value.query_tables.call_args)
+    azure_profile(None)
+    snt.exec_query("T", target="adx")
+    assert "query_results_cache_max_age" not in _adx_options(
+        cls.return_value.query_tables.call_args
+    )
+
+
+def test_result_fetched_across_an_account_switch_is_not_cached(sentinel, azure_profile):
+    cls, _ = sentinel
+
+    def query(*args, **kwargs):
+        azure_profile("bob@example.com")  # signs in as someone else while the query runs
+        return [pd.DataFrame({"a": [1]})]
+
+    cls.return_value.query_tables.side_effect = query
+    snt.exec_query("T")
+    assert not _query._results
+    snt.exec_query("T")
+    assert _sdk_calls(cls) == 2
+
+
+def test_account_hash_and_name_are_never_logged_or_in_errors(sentinel, azure_profile, caplog):
+    from security_notebook_tools._auth import account_key
+
+    azure_profile("secret-user@example.com")
+    key = account_key()
+    cls, _ = sentinel
+    caplog.set_level(logging.DEBUG, logger="security_notebook_tools")
+    snt.exec_query("T")
+    azure_profile(None)
+    cls.return_value.query_tables.side_effect = QueryTimeoutError("slow")
+    with pytest.raises(QueryTimeoutError) as error:
+        snt.exec_query("T")
+    assert "secret-user" not in caplog.text + str(error.value)
+    assert key not in caplog.text + str(error.value)
+
+
+def _auth_key():
+    from security_notebook_tools._auth import account_key
+
+    return account_key()
+
+
+def test_batch_windows_are_kept_per_signed_in_account(sentinel, azure_profile):
+    cls, _ = sentinel
+    _batch_n(0)
+    assert _sdk_calls(cls) == 2
+    _batch_n(0)
+    assert _sdk_calls(cls) == 2
+    azure_profile("bob@example.com")
+    _batch_n(0)
+    assert _sdk_calls(cls) == 4
+    _batch_n(0)
+    assert _sdk_calls(cls) == 4
+    assert all(account == _auth_key() for account, _ in next(iter(_query._batch_results.values())))
+
+
+def test_batch_account_switch_during_a_run_applies_to_the_windows_after_it(sentinel, azure_profile):
+    cls, _ = sentinel
+    real = cls.return_value.query_tables.return_value
+
+    def query(*args, **kwargs):
+        if _sdk_calls(cls) == 1:
+            azure_profile("bob@example.com")  # while the first window runs
+        return real
+
+    cls.return_value.query_tables.side_effect = query
+    _batch_n(0)
+    assert _sdk_calls(cls) == 2
+    stored = next(iter(_query._batch_results.values()))
+    assert len(stored) == 1  # the first window changed account mid-fetch: not stored
+    assert {account for account, _ in stored} == {_auth_key()}  # the second one, as bob
+    azure_profile()
+    _batch_n(0)
+    assert _sdk_calls(cls) == 4  # nothing is stored for the first account
+
+
+def test_batch_unknown_account_stores_no_windows(sentinel, azure_profile):
+    cls, _ = sentinel
+    azure_profile(None)
+    _batch_n(0)
+    _batch_n(0)
+    assert _sdk_calls(cls) == 4
+    assert not _query._batch_results
+
+
+def test_window_key_starts_with_the_account_key_and_batch_run_key_does_not(sentinel, azure_profile):
+    from security_notebook_tools._auth import account_key
+
+    key = _query.window_key("sentinel", "T", None, 300)
+    assert key[0] == account_key()
+    azure_profile("bob@example.com")
+    assert _query.window_key("sentinel", "T", None, 300) != key
+    run = _query.BatchRun("sentinel", "T", 300)
+    assert run.key == key[1:]
+
+
+def test_timed_out_windows_are_remembered_per_signed_in_account(sentinel, azure_profile):
+    cls, _ = sentinel
+    seen = []
+    cls.return_value.query_tables.side_effect = _slow_over(timedelta(days=1), seen)
+    kwargs = {"interval": timedelta(days=2), "min_interval": timedelta(days=1)}
+    snt.exec_batch_query(FILTER, D0, _days(2), **kwargs)
+    seen.clear()
+    snt.exec_batch_query(FILTER, D0, _days(2), **kwargs)
+    assert (D0, _days(2)) not in [span for span, _ in seen]  # remembered for the same account
+    azure_profile("bob@example.com")
+    seen.clear()
+    snt.exec_batch_query(FILTER, D0, _days(2), **kwargs)
+    assert (D0, _days(2)) in [span for span, _ in seen]  # not for another
+
+
+def test_unknown_account_remembers_no_timed_out_window(sentinel, azure_profile):
+    azure_profile(None)
+    key = _query.window_key("sentinel", "T", None, 300)
+    assert key[0] is None
+    _query.remember_timed_out(key, 42.0, _query._generation)
+    assert not _query._timed_out
+    azure_profile()
+    assert _query.timed_out_before(_query.window_key("sentinel", "T", None, 300)) is None
+
+
+def test_clear_cache_reads_the_profile_again(azure_profile):
+    from security_notebook_tools import _auth
+
+    _auth.account_key()
+    assert _auth._account is not None
+    snt.clear_cache()
+    assert _auth._account is None
+
+
+def test_clear_cache_closes_the_cached_sentinel_clients(sentinel):
+    cls, _ = sentinel
+    snt.exec_query("T")
+    cls.return_value.close.assert_not_called()
+    snt.clear_cache()
+    cls.return_value.close.assert_called_once_with()
+    snt.clear_cache()  # already closed and forgotten
+    cls.return_value.close.assert_called_once_with()
+    snt.exec_query("T")  # a new client is made
+    assert cls.call_count == 2
+
+
+def test_clear_cache_closes_a_real_sentinel_client(monkeypatch):
+    from security_notebook_tools import _sentinel
+
+    with mock.patch.object(_sentinel, "LogsQueryClient") as sdk:
+        client = _sentinel.SentinelClient(
+            "11111111-1111-1111-1111-111111111111", mock.Mock(), resource_id=RID
+        )
+        _query._tracked(client)
+        snt.clear_cache()
+    sdk.return_value.close.assert_called_once_with()
+    assert client._closed
+
+
+def test_clear_cache_ignores_a_sentinel_client_that_fails_to_close(sentinel):
+    cls, _ = sentinel
+    cls.return_value.close.side_effect = OSError("boom")
+    snt.exec_query("T")
+    snt.clear_cache()
+    cls.return_value.close.assert_called_once_with()
+    snt.exec_query("T")
+    assert cls.call_count == 2
+
+
+# --- the cached clients are per signed-in account ----------------------------------------------
+
+
+def _distinct_clients(cls, method="query_tables", frame=None):
+    """Make ``cls`` return a new mock client per call; return the list they are appended to."""
+    clients = []
+
+    def make(*args, **kwargs):
+        client = mock.MagicMock(name=f"client{len(clients)}")
+        getattr(client, method).return_value = frame
+        clients.append(client)
+        return client
+
+    cls.side_effect = make
+    return clients
+
+
+@pytest.mark.parametrize("target", ["sentinel", "adx"])
+def test_a_client_is_built_per_signed_in_account(request, azure_profile, target):
+    cls, _ = request.getfixturevalue(target)
+    clients = _distinct_clients(cls, frame=[pd.DataFrame({"a": [1]})])
+    snt.exec_query("T", target=target, cache=False)
+    snt.exec_query("T", target=target, cache=False)
+    assert len(clients) == 1
+    azure_profile("bob@example.com")
+    snt.exec_query("T", target=target, cache=False)
+    assert len(clients) == 2  # alice's client, with its token, is not used for bob
+    assert clients[0].query_tables.call_count == 2
+    assert clients[1].query_tables.call_count == 1
+    azure_profile()
+    snt.exec_query("T", target=target, cache=False)
+    assert len(clients) == 2  # alice's first client is reused
+    assert clients[0].query_tables.call_count == 3
+    assert clients[1].query_tables.call_count == 1
+
+
+def test_the_retention_check_uses_the_client_of_the_current_account(sentinel, azure_profile):
+    cls, _ = sentinel
+    clients = _distinct_clients(cls, frame=[pd.DataFrame({"a": [1]})])
+    snt.exec_query("T", cache=False)
+    azure_profile("bob@example.com")
+    snt.exec_query("T", cache=False)
+    assert [c.warn_retention.call_count for c in clients] == [1, 1]
+
+
+def test_clear_cache_closes_the_clients_of_every_account(sentinel, azure_profile):
+    cls, _ = sentinel
+    clients = _distinct_clients(cls, frame=[pd.DataFrame({"a": [1]})])
+    snt.exec_query("T")
+    azure_profile("bob@example.com")
+    snt.exec_query("T")
+    snt.clear_cache()
+    assert [c.close.call_count for c in clients] == [1, 1]
+
+
+@pytest.mark.parametrize("target", ["sentinel", "adx"])
+def test_an_unknown_account_gets_a_single_use_client_that_is_closed(request, azure_profile, target):
+    cls, _ = request.getfixturevalue(target)
+    clients = _distinct_clients(cls, frame=[pd.DataFrame({"a": [1]})])
+    azure_profile(None)
+    snt.exec_query("T", target=target)
+    snt.exec_query("T", target=target)
+    # Sentinel also builds one for the retention check of each call.
+    assert len(clients) == (4 if target == "sentinel" else 2)
+    assert all(c.close.call_count == 1 for c in clients)
+    assert _query._clients == []
+    assert _query._cached_client.cache_info().currsize == 0
+
+
+def test_a_single_use_client_is_closed_when_the_query_fails(sentinel, azure_profile):
+    cls, _ = sentinel
+    clients = _distinct_clients(cls, frame=[pd.DataFrame({"a": [1]})])
+    azure_profile(None)
+    with pytest.raises(QueryTimeoutError):
+        cls.side_effect = None
+        cls.return_value.query_tables.side_effect = QueryTimeoutError("slow")
+        snt.exec_query("T")
+    assert clients == []
+    assert cls.return_value.close.call_count == 2  # the retention check's client and the query's
+
+
+def test_a_timeout_is_remembered_for_the_account_read_when_the_window_started(
+    sentinel, azure_profile
+):
+    key = _query.window_key("sentinel", "T", None, 300)  # alice, as the window starts
+    azure_profile("bob@example.com")  # the sign-in changes while the window runs
+    _query.remember_timed_out(key, 12.0, _query._generation)
+    assert _query.timed_out_before(key) == 12.0
+    assert _query.timed_out_before(_query.window_key("sentinel", "T", None, 300)) is None
+    azure_profile()
+    assert _query.timed_out_before(_query.window_key("sentinel", "T", None, 300)) == 12.0
