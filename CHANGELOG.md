@@ -1,5 +1,130 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- `exec_batch_query` with `max_workers` raises the first failure seen, not the lowest-numbered
+  failed window's, and does not wait for running windows. Windows failing together can now raise a
+  different error than before.
+- `pivot_dataframe(..., totals=True)` keeps column dtypes. An `int` or `bool` column that the
+  totals leave with missing cells becomes the nullable `Int64` or `boolean`, so code that expects
+  NumPy `int64` or `bool` there may break.
+- `compare_performance` shows an infinite change (`+∞%`) for a zero baseline, credits every
+  query that ties for the lead with the win, and raises `ConfigurationError` for an unusable
+  `attrs["profile"]`.
+- A log file that cannot be opened or written now issues one `RuntimeWarning` per path instead
+  of dropping records silently, which fails notebooks that run with warnings as errors.
+- `timeout` above `MAX_TIMEOUT` raises `ConfigurationError` in `exec_query` and
+  `exec_batch_query`. The bound is the platform's thread-wait limit less the Sentinel deadline
+  margin: about 292 years on Linux and macOS, about 49 days on Windows. A larger value used to
+  fail with `OverflowError` on Sentinel.
+- ADX management commands must be a single `.show` (see Security): other input that used to be
+  sent now raises `ConfigurationError`.
+- `notebooks.log` keeps only the current UTC day: a file last modified on an earlier UTC date is
+  truncated in place before the next record is written, with no backup or archive. Kernels
+  sharing the file may lose a few records written around midnight UTC.
+- `exec_batch_query` with `min_interval` stops splitting a timed-out window once it and its halves
+  have run for 4 × `timeout` (wall clock, retries and waits included) and raises
+  `QueryTimeoutError`. A slow batch that used to finish after many splits can now fail; a re-run
+  reuses the cached halves and the remembered timeouts.
+
+### Added
+
+- Dependabot updates for GitHub Actions and uv (`.github/dependabot.yml`), and a CI workflow
+  under `.github/workflows/`.
+- `tests/test_version.py` checks that every copy of the version and the install pins agree.
+- The error of a failed `merge_on` aggregation in `exec_batch_query` carries the merged rows in
+  `partial_data`.
+
+### Changed
+
+- Result cache limits: a result over 128 MiB is returned but not cached (logged at INFO), each
+  store holds at most 512 MiB and 32 entries, and the batch store the windows of 4 batches.
+  `clear_cache()` also closes the ADX clients.
+- Batch windows ending less than 30 minutes before now are not cached (ingestion lag).
+- The cost guard's table-plan lookup has a 60 second deadline, and a failed lookup is remembered
+  for 10 seconds.
+- The log root search stops at the first directory the user does not own when outside the home
+  directory, and the log file is reopened when it is deleted or replaced.
+- The HTML error card is shown only in notebook (ZMQ) front ends; elsewhere the text traceback.
+- Runtime dependencies are capped below their next major version, and `azure-core>=1.41.0,<2` is
+  declared.
+- The dev shell runs `uv sync --locked --inexact --quiet` on every entry, `.envrc` watches
+  `uv.lock`, and ruff comes from the lock, not from Nix.
+- `exec_batch_query` waits for a transient failure's `Retry-After` time (seconds or an HTTP date,
+  at most 300 s, plus up to 5 s of jitter) before retrying, instead of the 2-30 s backoff, so
+  throttling that lasts minutes no longer uses up the 4 retries in about 30 s.
+- A throttled `exec_batch_query` window (HTTP 429) halves how many windows may start at once,
+  down to 1, for the rest of the batch, logged at INFO.
+- Cached results, batch windows, remembered timeouts, table plans and the Sentinel and ADX
+  clients are kept per signed-in Azure CLI account (user, managed identity, tenant and cloud of
+  the default subscription in `azureProfile.json`, hashed; the file is read on every call, at most
+  1 MiB). `az login` and `az account set` no longer need
+  `clear_cache()`. If the account cannot be determined, nothing is cached and no client is
+  reused, logged once at INFO.
+- `clear_cache()` also closes the cached Sentinel clients.
+- An error repeated from a failed table-plan lookup says it was remembered (for 10 seconds) and
+  that `clear_cache()` retries at once. Sign-in failures are no longer remembered.
+
+### Fixed
+
+- `merge_dataframe` no longer raises `TypeError` on frames with a query profile (from
+  `exec_query(profile=True)` or `exec_query_runs`), and no longer removes `attrs["profile"]`
+  from the frames passed in.
+- A partial-result warning is shown on every partial query. It was attributed to a line inside
+  the package, so Python's default filter showed each message only once per session.
+- The cost guard accepts unquoted `datetime(2026-01-01T00:00:00Z)` and
+  `guid(74be27de-1e4e-49d9-b579-fe0b331d3642)` literals, which it refused as an "ambiguous
+  number literal". They are analysed exactly like the quoted forms.
+- `exec_query_file` raises a clear `ConfigurationError` for a path with a NUL byte or one that is
+  not a regular file.
+- `format_dataframe` renders every cell, no longer stopping at pandas' Styler element cap.
+- `render_dataframe` plots `timedelta` y values in seconds, with "(seconds)" in the axis title.
+- `.env.*` files are gitignored, except `.env.example`.
+- Windows still running after a failed `exec_batch_query` no longer store results or remember
+  timeouts once `clear_cache()` has run.
+- `exec_batch_query` remembers a timed-out window in the last 30 minutes too (its result is still
+  not cached), so a re-run with `min_interval` splits it at once instead of retrying it whole.
+- Warnings from the package skip its frames by directory prefix with a trailing separator, so a
+  sibling directory with a longer name is not skipped as well.
+
+### Security
+
+- ADX management commands must be a single `.show`: a second statement (`.show tables; .drop
+  table T`, or a command on a new line) is refused on every cluster before any request, and
+  query text that starts with a command after a comment (`// c` then `.drop table T`) is refused
+  instead of being sent to the query endpoint. Member access after `.show` (`parse_json(x).Foo`,
+  `a[0].b`) is still accepted.
+- A result being fetched while `clear_cache()` runs is not stored afterwards, so a stale result
+  cannot outlive the clear.
+- ADX copies caller-supplied `ClientRequestProperties` into a plain base object, so a subclass
+  cannot change how `request_readonly` is serialised.
+- The log file is opened with `O_NOCTTY`, and the path in the unwritable-log warning has control
+  characters escaped.
+- A cached result or table plan can no longer be served to a different signed-in account, and a
+  cached client no longer sends the previous account's token after `az login` (see Changed).
+- A rejected configuration value is shown as scheme and host for a URL (nothing more if it has
+  user info), in full only when it is short and has no long run of letters or digits, and
+  otherwise as its length and first characters, so a misplaced secret is not echoed.
+
+### Docs
+
+- README: the Security section described logging as off by default with KQL text in the log;
+  logging is always on and KQL is written only as a fingerprint.
+- README is now install and usage only. Its sections on batch queries, caching, profiling,
+  display, charts, pivot, merge and errors moved into `docs/api.md`; logging and debug output
+  moved to the new `docs/logging.md`, and the security notes and cost guard to
+  `docs/cost-guard.md`. The allowlist, `.env` trust, caching by identity and notebook outputs are
+  each stated once.
+- `docs/api.md`: query profile is its own section; logger tables list every logger; the debug
+  function lists include `render_dataframe`; blocked-query wording corrected (the 12.0.0 entry
+  below calls the service error `QueryCostError`, which is not an exception class here).
+- Documented import side effects (log handler on the `azure` loggers, the DataFrame HTML
+  formatter in IPython), the Development setup, and what `uv.lock` pins (this repository's
+  development environment, not a notebook project's dependencies). `uv init` in the notebook
+  setup passes `--python 3.14`.
+
 ## 12.1.0 - 2026-11-20
 
 ### Added
