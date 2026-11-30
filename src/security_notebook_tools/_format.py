@@ -252,16 +252,19 @@ def _kql_type(frame: pd.DataFrame, position: int, name: Any, recorded: dict[Any,
     return kql_type.lower()
 
 
+def _check_row_limit(name: str, value: Any) -> None:
+    """Raise ``ValueError`` unless ``value`` is a positive integer or ``None``."""
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+        raise ValueError(f"{name} must be a positive integer or None, got {value!r}.")
+
+
 def _check_format_args(df: Any, max_rows: Any, debug: Any) -> None:
     """Raise ``ValueError`` for an invalid ``df``, ``max_rows`` or ``debug``."""
     if not isinstance(df, pd.DataFrame):
         raise ValueError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
     if not isinstance(debug, bool):
         raise ValueError(f"debug must be a bool, got {debug!r}.")
-    if max_rows is not None and (
-        isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0
-    ):
-        raise ValueError(f"max_rows must be a positive integer or None, got {max_rows!r}.")
+    _check_row_limit("max_rows", max_rows)
 
 
 def _row_count(rows: int) -> str:
@@ -281,10 +284,20 @@ class _FullStyler(Styler):
 
 
 def _style_dataframe(
-    df: pd.DataFrame, max_rows: int | None, *, log_level: int = logging.INFO
+    df: pd.DataFrame,
+    max_rows: int | None,
+    *,
+    from_end: bool = False,
+    log_level: int = logging.INFO,
 ) -> Styler:
-    """Build the ``Styler`` for validated arguments; see :func:`format_dataframe`."""
-    view = df if max_rows is None or len(df) <= max_rows else df.head(max_rows)
+    """Build the ``Styler`` for validated arguments; see :func:`format_dataframe`.
+
+    ``from_end`` shows the last ``max_rows`` rows instead of the first.
+    """
+    if max_rows is None or len(df) <= max_rows:
+        view = df
+    else:
+        view = df.tail(max_rows) if from_end else df.head(max_rows)
     recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
 
     kql_types: list[str] = []
@@ -335,7 +348,8 @@ def _style_dataframe(
         if all(name is None for name in df.index.names):
             styler = styler.hide(axis="index")
         if len(view) < len(df):
-            styler = styler.set_caption(f"Showing the first {len(view):,} of {len(df):,} rows.")
+            which = "last" if from_end else "first"
+            styler = styler.set_caption(f"Showing the {which} {len(view):,} of {len(df):,} rows.")
         else:
             styler = styler.set_caption(_row_count(len(df)))
     return styler
@@ -436,20 +450,25 @@ class SplitTables:
         return self._html
 
 
+def _named_columns(names: list[Any], argument: str, value: Any) -> list[Any]:
+    """Return ``value`` as a list of column names, each naming one column of ``names``, once."""
+    try:
+        requested = [value] if isinstance(value, str) else list(value)
+    except TypeError:
+        raise ValueError(
+            f"{argument} must be a column name or a list of them, got {value!r}."
+        ) from None
+    invalid = [n for n in requested if names.count(n) != 1 or requested.count(n) != 1]
+    if invalid:
+        raise ValueError(f"{argument} must each name one column of df, once; not {invalid!r}.")
+    return requested
+
+
 def _shown_positions(names: list[Any], key: Any, columns: Any) -> list[int]:
     """Return the positions of the columns to show, by default all but ``key``."""
     if columns is None:
         return [position for position, name in enumerate(names) if name != key]
-    try:
-        requested = [columns] if isinstance(columns, str) else list(columns)
-    except TypeError:
-        raise ValueError(
-            f"columns must be a column name or a list of them, got {columns!r}."
-        ) from None
-    invalid = [n for n in requested if names.count(n) != 1 or requested.count(n) != 1]
-    if invalid:
-        raise ValueError(f"columns must each name one column of df, once; not {invalid!r}.")
-    return [names.index(name) for name in requested]
+    return [names.index(name) for name in _named_columns(names, "columns", columns)]
 
 
 def format_dataframe_by(
@@ -457,6 +476,10 @@ def format_dataframe_by(
     key: Any,
     *,
     columns: str | Sequence[str] | None = None,
+    sort_by: str | Sequence[str] | None = None,
+    ascending: bool | Sequence[bool] = True,
+    head: int | None = None,
+    tail: int | None = None,
     max_rows: int | None = DEFAULT_MAX_ROWS,
     debug: bool = False,
 ) -> SplitTables:
@@ -464,17 +487,24 @@ def format_dataframe_by(
 
     Each heading is the value, rendered like a cell of its KQL type. Each table holds that value's
     rows without the ``key`` column, formatted as by :func:`format_dataframe`. Values appear in
-    order of first appearance, so a query's ``order by`` decides the order; row order is kept.
-    Rows with a null ``key`` are grouped under ``(null)`` and empty strings under ``(empty)``, so
-    no row is dropped; a value that is literally the text ``(null)`` or ``(empty)`` is a group of
-    its own with the same heading. Headings are HTML-escaped. With ``columns=[]`` each table has
-    no columns, only its row count.
+    order of first appearance, so a query's ``order by`` decides the order; row order is kept
+    unless ``sort_by`` is given. Rows with a null ``key`` are grouped under ``(null)`` and empty
+    strings under ``(empty)``, so no row is dropped; a value that is literally the text ``(null)``
+    or ``(empty)`` is a group of its own with the same heading. Headings are HTML-escaped. With
+    ``columns=[]`` each table has no columns, only its row count.
 
     Args:
         df: The DataFrame to split, usually the result of :func:`exec_query`. It is not modified.
         key: The column to split on.
         columns: The column name(s) to show in each table, in this order. ``None`` (default) shows
             every column but ``key``.
+        sort_by: The column name(s) to sort each table's rows by, which need not be shown. Ties
+            keep their order and nulls go last. ``None`` (default) keeps the rows' order.
+        ascending: Sort ascending (default) or, if false, descending; or a list with one bool per
+            ``sort_by`` column.
+        head: Show only the first this many rows of each table, after sorting, with a caption
+            giving that table's total. ``None`` (default) shows up to ``max_rows``.
+        tail: As ``head``, but the last rows.
         max_rows: Show at most this many rows per table (default 1000), with a caption giving that
             table's total; ``None`` shows every row.
         debug: If true, also print this call's log records, at DEBUG and above, to the
@@ -489,14 +519,19 @@ def format_dataframe_by(
         rows renders as ``No rows.``.
 
     Raises:
-        ValueError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` does not name
-            exactly one column, a name in ``columns`` is repeated, ``debug`` is not a bool, or
-            ``max_rows`` is not a positive integer or ``None``.
+        ValueError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` or ``sort_by``
+            does not name exactly one column, a name in ``columns`` or ``sort_by`` is repeated,
+            the ``sort_by`` values cannot be compared, ``ascending`` is not a bool or one bool
+            per ``sort_by`` column, ``debug`` is not a bool, ``head``, ``tail`` or ``max_rows``
+            is not a positive integer or ``None``, or both ``head`` and ``tail`` are given.
 
     Example:
-        >>> df = exec_query("SigninLogs | project ResultType, UserPrincipalName, AppDisplayName")
+        >>> df = exec_query(
+        ...     "SigninLogs | summarize n = count() by ResultType, UserPrincipalName"
+        ... )
         >>> format_dataframe_by(df, "ResultType")
         >>> format_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
+        >>> format_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
     """
     shape = getattr(df, "shape", None)
     with public_call(
@@ -507,13 +542,37 @@ def format_dataframe_by(
         rows=shape[0] if shape else None,
         columns=shape[1] if shape else None,
         key=key,
+        sort_by=sort_by,
+        ascending=ascending,
+        head=head,
+        tail=tail,
         max_rows=max_rows,
     ) as call:
         _check_format_args(df, max_rows, debug)
+        _check_row_limit("head", head)
+        _check_row_limit("tail", tail)
+        if head is not None and tail is not None:
+            raise ValueError("Give head or tail, not both.")
+        limit = min((n for n in (head, tail, max_rows) if n is not None), default=None)
         names = df.columns.tolist()
         if names.count(key) != 1:
             raise ValueError(f"key must name exactly one column of df, got {key!r}.")
         shown = _shown_positions(names, key, columns)
+        sort_names = [] if sort_by is None else _named_columns(names, "sort_by", sort_by)
+        if not isinstance(ascending, bool):
+            try:
+                directions = list(ascending)
+            except TypeError:
+                directions = None
+            if (
+                directions is None
+                or len(directions) != len(sort_names)
+                or not all(isinstance(d, bool) for d in directions)
+            ):
+                raise ValueError(
+                    f"ascending must be a bool or one bool per sort_by column, got {ascending!r}."
+                )
+            ascending = directions
         key_position = names.index(key)
         recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
         render_cell = _cell_formatter(_kql_type(df, key_position, key, recorded))
@@ -526,11 +585,19 @@ def format_dataframe_by(
         parts: list[str] = []
         for (is_null, is_empty, text), rows in groups.items():
             heading = _NULL_HEADING if is_null else _EMPTY_HEADING if is_empty else text
-            # Styler's default 5-hex-digit ids could collide within one output and mix tables' CSS.
-            table = df.iloc[rows, shown]
-            styler = _style_dataframe(table, max_rows, log_level=logging.DEBUG).set_uuid(
-                uuid4().hex
+            table = df.iloc[rows]
+            if sort_names:
+                try:
+                    table = table.sort_values(sort_names, ascending=ascending, kind="stable")
+                except TypeError:
+                    raise ValueError(
+                        f"sort_by {sort_names!r} has values that cannot be compared."
+                    ) from None
+            styler = _style_dataframe(
+                table.iloc[:, shown], limit, from_end=tail is not None, log_level=logging.DEBUG
             )
+            # Styler's default 5-hex-digit ids could collide within one output and mix tables' CSS.
+            styler = styler.set_uuid(uuid4().hex)
             with dependency_call(
                 logger, "pandas Styler to_html", level=logging.DEBUG, rows=len(rows)
             ):

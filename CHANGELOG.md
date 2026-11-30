@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `format_dataframe_by` takes `sort_by` and `ascending` (one bool, or one per `sort_by` column)
+  to sort each table's rows, and `head` or `tail` to show only each table's first or last rows
+  (for example the top 10 by count per value). A `tail` cut is captioned
+  `Showing the last N of M rows.`.
+
 ## 13.0.0 - 2026-11-30
 
 ### Breaking

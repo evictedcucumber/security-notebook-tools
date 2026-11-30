@@ -688,6 +688,10 @@ format_dataframe_by(
     key,
     *,
     columns: str | Sequence[str] | None = None,
+    sort_by: str | Sequence[str] | None = None,
+    ascending: bool | Sequence[bool] = True,
+    head: int | None = None,
+    tail: int | None = None,
     max_rows: int | None = 1000,
     debug: bool = False,
 ) -> SplitTables
@@ -699,28 +703,39 @@ to `display`. `to_html()` returns the HTML.
 
 Each heading is the value, rendered like a cell of its KQL type and HTML-escaped. Each table holds
 that value's rows without the `key` column, formatted as by `format_dataframe`. Values appear in
-order of first appearance, so a query's `order by` decides the order, and row order is kept. Rows
-with a null `key` are grouped under `(null)` and empty strings under `(empty)`, so no row is
-dropped. A `df` with no rows renders as `No rows.`. The DataFrame is not modified.
+order of first appearance, so a query's `order by` decides the order, and row order is kept
+unless `sort_by` is given. Rows with a null `key` are grouped under `(null)` and empty strings
+under `(empty)`, so no row is dropped. A `df` with no rows renders as `No rows.`. The DataFrame
+is not modified.
 
 | Name | Description |
 | --- | --- |
 | `df` | The DataFrame to split, usually the result of `exec_query`. |
 | `key` | The column to split on. |
 | `columns` | The column name(s) to show in each table, in this order. `None` (default) shows every column but `key`. |
+| `sort_by` | The column name(s) to sort each table's rows by, which need not be shown. Ties keep their order and nulls go last. `None` (default) keeps the rows' order. |
+| `ascending` | Sort ascending (default) or, if false, descending; or a list with one bool per `sort_by` column. |
+| `head` | Show only the first this many rows of each table, after sorting, with a caption giving that table's total. `None` (default) shows up to `max_rows`. |
+| `tail` | As `head`, but the last rows. |
 | `max_rows` | Show at most this many rows per table (default 1000), with a caption giving that table's total. `None` shows every row. |
 | `debug` | Same as for [`format_dataframe`](#format_dataframe). |
 
-`columns`, `max_rows` and `debug` are keyword-only. `ValueError` is raised if `df` is not a
-DataFrame, `key` or a name in `columns` does not name exactly one column, a name in `columns` is
-repeated, `debug` is not a bool, or `max_rows` is not a positive integer or `None`.
+Every argument after `key` is keyword-only. `ValueError` is raised if `df` is not a DataFrame,
+`key` or a name in `columns` or `sort_by` does not name exactly one column, a name in `columns`
+or `sort_by` is repeated, the `sort_by` values cannot be compared, `ascending` is not a bool or
+one bool per `sort_by` column, `debug` is not a bool, `head`, `tail` or `max_rows` is not a
+positive integer or `None`, or both `head` and `tail` are given.
 
 ```python
 from security_notebook_tools import exec_query, format_dataframe_by
 
-df = exec_query("SigninLogs | project ResultType, UserPrincipalName, AppDisplayName")
+df = exec_query("SigninLogs | summarize n = count() by ResultType, UserPrincipalName")
 format_dataframe_by(df, "ResultType")
 format_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
+# the 10 users with the most sign-ins for each ResultType
+format_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
+# most sign-ins first, ties by user name
+format_dataframe_by(df, "ResultType", sort_by=["n", "UserPrincipalName"], ascending=[False, True])
 ```
 
 ## render_dataframe

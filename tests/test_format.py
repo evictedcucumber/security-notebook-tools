@@ -552,6 +552,56 @@ def test_by_max_rows_applies_per_table():
     assert "Showing the first 2 of 3 rows." in result.to_html()
 
 
+def test_by_sort_by_sorts_each_table_and_keeps_group_order():
+    df = pd.DataFrame(
+        {"k": ["b", "a", "b", "a", "b"], "n": [1, 5, 3, 2, None], "x": ["p", "q", "r", "s", "t"]}
+    )
+    assert _sections(format_dataframe_by(df, "k", columns="x", sort_by="n")) == [
+        ("b", ["p", "r", "t"]),
+        ("a", ["s", "q"]),
+    ]
+    assert _sections(format_dataframe_by(df, "k", columns="x", sort_by="n", ascending=False)) == [
+        ("b", ["r", "p", "t"]),
+        ("a", ["q", "s"]),
+    ]
+
+
+def test_by_sort_by_several_columns_keeps_ties_in_order():
+    df = pd.DataFrame({"k": ["a"] * 4, "m": [1, 0, 1, 0], "n": [0, 0, 0, 1], "x": list("pqrs")})
+    assert _sections(format_dataframe_by(df, "k", columns="x", sort_by=["m", "n"])) == [
+        ("a", ["q", "s", "p", "r"])
+    ]
+
+
+def test_by_ascending_per_sort_column():
+    df = pd.DataFrame({"k": ["a"] * 4, "m": [1, 2, 2, 1], "n": ["x", "y", "z", "w"]})
+    assert _sections(
+        format_dataframe_by(df, "k", columns="n", sort_by=["m", "n"], ascending=[False, True])
+    ) == [("a", ["y", "z", "w", "x"])]
+
+
+def test_by_head_and_tail_after_sorting():
+    df = pd.DataFrame({"k": ["a", "a", "a", "b"], "n": [2, 3, 1, 9]})
+    top = format_dataframe_by(df, "k", sort_by="n", ascending=False, head=2)
+    assert _sections(top) == [("a", ["3", "2"]), ("b", ["9"])]
+    assert "Showing the first 2 of 3 rows." in top.to_html()
+    bottom = format_dataframe_by(df, "k", sort_by="n", tail=2)
+    assert _sections(bottom) == [("a", ["2", "3"]), ("b", ["9"])]
+    assert "Showing the last 2 of 3 rows." in bottom.to_html()
+
+
+def test_by_head_and_tail_are_capped_by_max_rows():
+    df = pd.DataFrame({"k": ["a"] * 4, "n": [1, 2, 3, 4]})
+    assert _sections(format_dataframe_by(df, "k", head=3, max_rows=2)) == [("a", ["1", "2"])]
+    assert _sections(format_dataframe_by(df, "k", tail=3, max_rows=2)) == [("a", ["3", "4"])]
+
+
+def test_by_sort_by_incomparable_values_is_rejected():
+    df = pd.DataFrame({"k": ["a", "a"], "n": pd.Series([1, "x"], dtype=object)})
+    with pytest.raises(ValueError, match="cannot be compared"):
+        format_dataframe_by(df, "k", sort_by="n")
+
+
 def test_by_table_ids_are_unique():
     df = pd.DataFrame({"k": list(range(50)), "x": list(range(50))})
     ids = re.findall(r'<table id="(T_[^"]+)"', format_dataframe_by(df, "k").to_html())
@@ -581,6 +631,16 @@ def test_by_does_not_modify_df():
         (pd.DataFrame({"k": [1], "x": [1]}), ("k",), {"columns": ["x", "x"]}),
         (pd.DataFrame({"k": [1], "x": [1]}), ("k",), {"columns": 5}),
         (pd.DataFrame({"k": [1]}), ("k",), {"max_rows": 0}),
+        (pd.DataFrame({"k": [1], "x": [1]}), ("k",), {"sort_by": "missing"}),
+        (pd.DataFrame({"k": [1], "x": [1]}), ("k",), {"sort_by": ["x", "x"]}),
+        (pd.DataFrame({"k": [1]}), ("k",), {"ascending": "no"}),
+        (pd.DataFrame({"k": [1]}), ("k",), {"ascending": 1}),
+        (pd.DataFrame({"k": [1], "x": [1]}), ("k",), {"sort_by": "x", "ascending": [True, True]}),
+        (pd.DataFrame({"k": [1], "x": [1]}), ("k",), {"sort_by": "x", "ascending": [1]}),
+        (pd.DataFrame({"k": [1]}), ("k",), {"ascending": [True]}),
+        (pd.DataFrame({"k": [1]}), ("k",), {"head": 0}),
+        (pd.DataFrame({"k": [1]}), ("k",), {"tail": True}),
+        (pd.DataFrame({"k": [1]}), ("k",), {"head": 1, "tail": 1}),
         (pd.DataFrame({"k": [1]}), ("k",), {"debug": "yes"}),
     ],
 )

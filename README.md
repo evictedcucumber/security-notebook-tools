@@ -121,7 +121,7 @@ CLI; see "Find the values with the Azure CLI" in [docs/notebook-setup.md](docs/n
 
 ```python
 from datetime import datetime, timedelta
-from security_notebook_tools import exec_query
+from security_notebook_tools import exec_query, exec_query_file, format_dataframe_by
 
 # Sentinel is the default target.
 df = exec_query("SigninLogs | take 100")  # no time filter -> last 1 day
@@ -134,6 +134,10 @@ df = exec_query("Events | take 100", target="adx")
 df = exec_query(".show tables", target="adx")  # only .show commands are allowed
 
 df = exec_query_file("queries/failed_signins.kql")  # KQL from a .kql file
+
+# One table per ResultType, each showing its 10 users with the most sign-ins.
+df = exec_query("SigninLogs | summarize n = count() by ResultType, UserPrincipalName")
+format_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
 ```
 
 `exec_query` returns the first result table as a DataFrame (empty if there is none); Sentinel
