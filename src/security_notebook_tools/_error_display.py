@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import html
 import logging
+import sys
 import traceback
 from typing import Any
 
@@ -22,7 +23,7 @@ from ._exceptions import (
     QueryTimeoutError,
     SecurityNotebookToolsError,
 )
-from ._log import _escape_controls
+from ._log import escape_controls
 from ._profile import _in_ipython
 
 logger = logging.getLogger("security_notebook_tools.error_display")
@@ -46,11 +47,12 @@ _PRE_STYLE = "font-family:monospace;white-space:pre-wrap;margin:4px 0;overflow-x
 
 def mark_unhandled(exc: BaseException) -> None:
     """Mark ``exc`` as an error the package does not handle yet."""
-    setattr(exc, UNHANDLED_ATTR, True)
+    with contextlib.suppress(Exception):
+        setattr(exc, UNHANDLED_ATTR, True)
 
 
 def _text(value: object) -> str:
-    return html.escape(_escape_controls(str(value)), quote=True)
+    return html.escape(escape_controls(str(value)), quote=True)
 
 
 def _title(exc: BaseException) -> str:
@@ -92,7 +94,15 @@ class _Html:
 
 
 def _standard_lines(exc: BaseException) -> list[str]:
-    return "".join(traceback.format_exception(exc)).splitlines()
+    return escape_controls("".join(traceback.format_exception(exc))).splitlines()
+
+
+def _html_capable() -> bool:
+    """Whether the running shell is a notebook kernel, which can show an HTML card."""
+    if not _in_ipython():
+        return False
+    shell = sys.modules["IPython"].get_ipython()
+    return type(shell).__name__ == "ZMQInteractiveShell"
 
 
 def attach_cell_display(exc: BaseException) -> None:
@@ -103,12 +113,12 @@ def attach_cell_display(exc: BaseException) -> None:
 
         def render_traceback(*_: Any) -> list[str]:
             try:
-                if not _in_ipython():
+                if not _html_capable():
                     return _standard_lines(exc)
                 from IPython.display import display
 
                 display(_Html(error_html(exc)))
-                lines = str(exc).splitlines()
+                lines = escape_controls(str(exc)).splitlines()
                 return [f"{type(exc).__name__}: {lines[0] if lines else ''}"]
             except Exception:
                 logger.debug("Could not show the error card", exc_info=True)

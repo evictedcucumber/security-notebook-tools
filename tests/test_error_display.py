@@ -20,9 +20,17 @@ def _raised(exc):
         return caught
 
 
+class ZMQInteractiveShell:
+    pass
+
+
+class TerminalInteractiveShell:
+    pass
+
+
 def _fake_ipython(monkeypatch, shown):
     ipython = types.ModuleType("IPython")
-    ipython.get_ipython = lambda: object()
+    ipython.get_ipython = lambda: ZMQInteractiveShell()
     ipython_display = types.ModuleType("IPython.display")
     ipython_display.display = shown.append
     monkeypatch.setitem(sys.modules, "IPython", ipython)
@@ -140,3 +148,33 @@ def test_attach_is_idempotent():
     first = exc._render_traceback_
     attach_cell_display(exc)
     assert exc._render_traceback_ is first
+
+
+def test_terminal_ipython_returns_full_traceback_without_card(monkeypatch):
+    shown = []
+    _fake_ipython(monkeypatch, shown)
+    sys.modules["IPython"].get_ipython = lambda: TerminalInteractiveShell()
+    exc = _raised(QueryError("plain"))
+    attach_cell_display(exc)
+    assert len(exc._render_traceback_()) > 1
+    assert not shown
+
+
+def test_returned_lines_escape_control_characters(monkeypatch):
+    shown = []
+    _fake_ipython(monkeypatch, shown)
+    exc = _raised(QueryError("a\x1b]0;evil\x07b"))
+    attach_cell_display(exc)
+    (line,) = exc._render_traceback_()
+    assert "\x1b" not in line
+    assert "\\x1b" in line
+    monkeypatch.setattr(display_mod, "_in_ipython", lambda: False)
+    assert not any("\x1b" in ln for ln in exc._render_traceback_())
+
+
+def test_mark_unhandled_never_raises():
+    class Frozen(Exception):
+        def __setattr__(self, name, value):
+            raise AttributeError(name)
+
+    display_mod.mark_unhandled(Frozen())

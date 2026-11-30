@@ -23,14 +23,16 @@ import re
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 from ._error_display import attach_cell_display, mark_unhandled
 from ._exceptions import ConfigurationError, QueryError, SecurityNotebookToolsError
-from ._kql import _PREFIX_RE
+from ._kql import BATCH_PREFIX_RE
 from ._log import (
+    _MAX_CHAIN,
     clear_failure_mark,
     debug_scope,
     describe_exception,
@@ -39,7 +41,6 @@ from ._log import (
     mark_failure_logged,
 )
 
-_MAX_DEPTH = 20
 _public = threading.local()  # per thread: how deep public calls are nested
 
 # HTTP statuses worth retrying. 504 and 408 are deliberately absent: a query that timed out
@@ -101,9 +102,9 @@ def _chain(exc: BaseException) -> list[BaseException]:
     """The exception and its causes/contexts, outermost first, without cycles, capped."""
     seen: set[int] = set()
     out: list[BaseException] = []
-    todo: list[BaseException | None] = [exc]
-    while todo and len(out) < _MAX_DEPTH:
-        current = todo.pop(0)
+    todo: deque[BaseException | None] = deque([exc])
+    while todo and len(out) < _MAX_CHAIN:
+        current = todo.popleft()
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
@@ -360,7 +361,7 @@ def azure_kql_error(exc: BaseException) -> KqlError | None:
             return None
         message, line, column = getattr(error, "message", None), None, None
         inner = getattr(error, "innererror", None)
-        for _ in range(_MAX_DEPTH):
+        for _ in range(_MAX_CHAIN):
             if not isinstance(inner, dict):
                 break
             message = inner.get("message") or message
@@ -408,7 +409,7 @@ def _user_position(kql: str, error: KqlError) -> tuple[str, int | None, int | No
     """
     if error.line is None or error.column is None:
         return kql, None, None
-    if found := _PREFIX_RE.match(kql):
+    if found := BATCH_PREFIX_RE.match(kql):
         kql = kql[found.end() :]
         return kql, (error.line - 1 or None), error.column
     return kql, error.line, error.column
@@ -556,7 +557,7 @@ def public_call(
         A dict to put result facts in (``call["rows"] = 10``).
     """
     with (
-        debug_scope(debug),
+        debug_scope(debug is True),
         _logged_call(logger, name, rejected, fields) as result,
     ):
         yield result

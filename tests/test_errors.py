@@ -310,3 +310,25 @@ def test_kql_query_error_excerpt_keeps_tabs_and_skips_a_column_past_the_end():
     error = KqlError("syntax", "bad", 1, 3)
     assert kql_query_error("p", error, [], "\tx y").__notes__ == ["1 | \tx y\n  | \t ^"]
     assert not hasattr(kql_query_error("p", KqlError("syntax", "bad", 1, 9), [], "ab"), "__notes__")
+
+
+def test_public_call_opens_debug_scope_only_for_true():
+    from security_notebook_tools import _log
+    from security_notebook_tools._errors import public_call
+
+    log = logging.getLogger("security_notebook_tools.test")
+    with public_call(log, "op", debug="no"):
+        assert not _log.debug_active()
+    with public_call(log, "op", debug=True):
+        assert _log.debug_active()
+
+
+def test_unprintable_exception_keeps_original_type_through_public_call():
+    from security_notebook_tools._errors import public_call
+
+    class Bad(Exception):
+        def __str__(self):
+            raise RuntimeError("no")
+
+    with pytest.raises(Bad), public_call(logging.getLogger("security_notebook_tools.test"), "op"):
+        raise Bad
