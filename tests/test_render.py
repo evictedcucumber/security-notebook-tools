@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import sys
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,9 @@ from security_notebook_tools._render import normalise_visualization, render_data
 from security_notebook_tools._sentinel import SentinelClient
 from security_notebook_tools._tablepolicy import TablePolicy
 
-go = pytest.importorskip("plotly.graph_objects")
+needs_plotly = pytest.mark.skipif(
+    importlib.util.find_spec("plotly") is None, reason="plotly is not installed"
+)
 
 WS = "11111111-1111-1111-1111-111111111111"
 RID = (
@@ -345,6 +348,7 @@ def _spec(chart, **props):
     return {"visualization": chart, **props}
 
 
+@needs_plotly
 def test_validation():
     with pytest.raises(ValueError, match="DataFrame"):
         render_dataframe([1])
@@ -352,6 +356,7 @@ def test_validation():
         render_dataframe(_frame(_spec("timechart")), debug=1)
 
 
+@needs_plotly
 def test_timechart_defaults():
     fig = render_dataframe(_frame(_spec("timechart", ycolumns=["Count"])))
     assert [t.type for t in fig.data] == ["scatter", "scatter"]
@@ -362,18 +367,21 @@ def test_timechart_defaults():
     assert fig.layout.xaxis.title.text == "TimeGenerated"
 
 
+@needs_plotly
 def test_defaults_use_all_numeric_columns_as_y():
     fig = render_dataframe(_frame(_spec("linechart")))
     assert len(fig.data) == 4  # 2 series x (Count, Other)
     assert {t.name for t in fig.data} == {"ok: Count", "ok: Other", "fail: Count", "fail: Other"}
 
 
+@needs_plotly
 def test_timechart_x_is_the_first_datetime_column():
     data = {"Name": ["a", "a"], "T": [T0, T0 + timedelta(1)], "n": [1, 2]}
     fig = render_dataframe(_frame(_spec("timechart"), data))
     assert list(fig.data[0].x) == [T0.isoformat(), (T0 + timedelta(1)).isoformat()]
 
 
+@needs_plotly
 def test_explicit_columns_and_series():
     spec = _spec("linechart", xcolumn="Count", ycolumns=["Other"], series=["Result"])
     fig = render_dataframe(_frame(spec))
@@ -381,12 +389,14 @@ def test_explicit_columns_and_series():
     assert list(next(t for t in fig.data if t.name == "ok").x) == [1, 2]
 
 
+@needs_plotly
 def test_lines_are_sorted_by_time():
     data = {"T": [T0 + timedelta(hours=2), T0], "n": [2, 1]}
     fig = render_dataframe(_frame(_spec("timechart"), data))
     assert list(fig.data[0].y) == [1.0, 2.0]
 
 
+@needs_plotly
 def test_decimal_strings_are_plotted_as_numbers():
     df = _frame(
         _spec("columnchart"),
@@ -396,6 +406,7 @@ def test_decimal_strings_are_plotted_as_numbers():
     assert list(render_dataframe(df).data[0].y) == [1.5, 2.5]
 
 
+@needs_plotly
 def test_areachart_unstacked_and_stacked():
     fig = render_dataframe(_frame(_spec("areachart", ycolumns=["Count"])))
     assert all(t.fill == "tozeroy" and t.stackgroup is None for t in fig.data)
@@ -405,6 +416,7 @@ def test_areachart_unstacked_and_stacked():
     assert all(t.stackgroup == "one" and t.groupnorm == "percent" for t in fig.data)
 
 
+@needs_plotly
 def test_stackedareachart_stacks():
     fig = render_dataframe(_frame(_spec("stackedareachart", ycolumns=["Count"])))
     assert all(t.stackgroup == "one" for t in fig.data)
@@ -412,6 +424,7 @@ def test_stackedareachart_stacks():
     assert all(t.groupnorm == "percent" for t in fig.data)
 
 
+@needs_plotly
 @pytest.mark.parametrize(
     ("kind", "mode", "norm"),
     [
@@ -432,6 +445,7 @@ def test_columnchart_kinds(kind, mode, norm):
     assert fig.layout.barnorm == norm
 
 
+@needs_plotly
 def test_barchart_is_horizontal_with_values_on_x():
     spec = _spec("barchart", xcolumn="Result", ycolumns=["Count"], kind="stacked", xtitle="Res")
     fig = render_dataframe(_frame(spec))
@@ -444,6 +458,7 @@ def test_barchart_is_horizontal_with_values_on_x():
     assert fig.layout.xaxis.title.text == "Count"
 
 
+@needs_plotly
 def test_piechart():
     data = {"Result": ["ok", "fail"], "Count": [3, 1]}
     fig = render_dataframe(_frame(_spec("piechart", title="T", legend="hidden"), data))
@@ -454,11 +469,13 @@ def test_piechart():
     assert fig.layout.showlegend is False
 
 
+@needs_plotly
 def test_scatterchart():
     fig = render_dataframe(_frame(_spec("scatterchart", xcolumn="Count", ycolumns=["Other"])))
     assert all(t.type == "scatter" and t.mode == "markers" for t in fig.data)
 
 
+@needs_plotly
 def test_anomalychart_marks_anomalies():
     data = {
         "T": [T0 + timedelta(hours=i) for i in range(4)],
@@ -473,6 +490,7 @@ def test_anomalychart_marks_anomalies():
     assert len(marks.x) == 1
 
 
+@needs_plotly
 def test_card_number_and_text():
     fig = render_dataframe(_frame(_spec("card"), {"Total": [42, 7]}))
     assert fig.data[0].type == "indicator"
@@ -482,17 +500,20 @@ def test_card_number_and_text():
     assert "<b>" not in fig.layout.annotations[0].text.replace("<br>", "")
 
 
+@needs_plotly
 def test_card_without_rows_is_rejected():
     with pytest.raises(ConfigurationError, match="no rows"):
         render_dataframe(_frame(_spec("card"), {"Total": pd.Series([], dtype="int64")}))
 
 
+@needs_plotly
 def test_table_chart_returns_a_table_figure():
     fig = render_dataframe(_frame(_spec("table")))
     assert fig.data[0].type == "table"
     assert list(fig.data[0].header.values) == ["TimeGenerated", "Result", "Count", "Other"]
 
 
+@needs_plotly
 def test_properties_are_honoured():
     spec = _spec(
         "linechart",
@@ -513,6 +534,7 @@ def test_properties_are_honoured():
     assert layout.yaxis.type == "log"
 
 
+@needs_plotly
 def test_log_axis_with_zero_minimum_keeps_autorange():
     spec = _spec("linechart", ycolumns=["Count"], yaxis="log", ymin=0, ymax=100)
     assert render_dataframe(_frame(spec)).layout.yaxis.range is None
@@ -520,6 +542,7 @@ def test_log_axis_with_zero_minimum_keeps_autorange():
     assert list(render_dataframe(_frame(spec)).layout.yaxis.range) == [0, 2]
 
 
+@needs_plotly
 def test_linear_limits_and_accumulate():
     spec = _spec("linechart", ycolumns=["Count"], ymin=0, ymax=9, xcolumn="Other", accumulate=True)
     fig = render_dataframe(_frame(spec))
@@ -527,6 +550,7 @@ def test_linear_limits_and_accumulate():
     assert list(next(t for t in fig.data if t.name == "ok").y) == [1.0, 3.0]
 
 
+@needs_plotly
 def test_does_not_modify_the_frame():
     df = _frame(_spec("timechart"))
     before = df.copy(deep=True)
@@ -539,11 +563,13 @@ def test_does_not_modify_the_frame():
 # --- errors -------------------------------------------------------------------------------------
 
 
+@needs_plotly
 def test_no_visualization_attr():
     with pytest.raises(ConfigurationError, match="render"):
         render_dataframe(pd.DataFrame({"a": [1]}))
 
 
+@needs_plotly
 @pytest.mark.parametrize(
     "chart",
     ["pivotchart", "ladderchart", "timepivot", "3Dchart", "treemap", "sankey", "plotly", "nope"],
@@ -553,6 +579,7 @@ def test_unsupported_chart_types(chart):
         render_dataframe(_frame(_spec(chart)))
 
 
+@needs_plotly
 def test_plotly_figure_json_in_data_is_never_interpreted():
     payload = json.dumps({"data": [{"type": "scatter"}], "layout": {"title": "x"}})
     df = _frame(_spec("plotly"), {"json": [payload]})
@@ -560,6 +587,7 @@ def test_plotly_figure_json_in_data_is_never_interpreted():
         render_dataframe(df)
 
 
+@needs_plotly
 @pytest.mark.parametrize(
     ("props", "label"),
     [
@@ -574,6 +602,7 @@ def test_missing_named_columns(props, label):
         render_dataframe(_frame(_spec("anomalychart", **props)))
 
 
+@needs_plotly
 def test_no_numeric_column_and_duplicate_columns():
     with pytest.raises(ConfigurationError, match="numeric"):
         render_dataframe(_frame(_spec("columnchart"), {"a": ["x"], "b": ["y"]}))
@@ -617,6 +646,7 @@ def _all_strings(fig):
     return list(_strings(fig.to_plotly_json()))
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["columnchart", "barchart", "linechart", "scatterchart"])
 def test_data_column_names_and_properties_are_escaped(chart):
     data = {EVIL: [EVIL, BOLD], BOLD: [1, 2], "n2": [3, 4]}
@@ -627,6 +657,7 @@ def test_data_column_names_and_properties_are_escaped(chart):
     assert "&lt;b&gt;bold&lt;/b&gt;" in texts
 
 
+@needs_plotly
 def test_category_values_and_series_are_escaped():
     data = {"cat": [EVIL, BOLD], "ser": [BOLD, EVIL], "n": [1, 2]}
     fig = render_dataframe(_frame(_spec("columnchart", xcolumn="cat", series=["ser"]), data))
@@ -636,12 +667,14 @@ def test_category_values_and_series_are_escaped():
     assert {t.name for t in fig.data} == {_render._esc(BOLD), _render._esc(EVIL)}
 
 
+@needs_plotly
 def test_default_axis_titles_from_column_names_are_escaped():
     data = {EVIL: ["a"], BOLD: [1]}
     texts = _all_strings(render_dataframe(_frame(_spec("columnchart"), data)))
     assert not [t for t in texts if "<" in t]
 
 
+@needs_plotly
 def test_pie_labels_title_and_table_are_escaped():
     data = {"k": [EVIL], BOLD: [1]}
     fig = render_dataframe(_frame(_spec("piechart", title=EVIL), data))
@@ -650,6 +683,7 @@ def test_pie_labels_title_and_table_are_escaped():
     assert not [t for t in _all_strings(fig) if "<" in t]
 
 
+@needs_plotly
 def test_ampersand_is_escaped_too():
     fig = render_dataframe(_frame(_spec("piechart"), {"k": ["a&b"], "n": [1]}))
     assert list(fig.data[0].labels) == ["a&amp;b"]
@@ -658,6 +692,7 @@ def test_ampersand_is_escaped_too():
 # --- logging ------------------------------------------------------------------------------------
 
 
+@needs_plotly
 def test_no_data_values_in_the_log(caplog):
     caplog.set_level("INFO", logger="security_notebook_tools")
     render_dataframe(
@@ -673,6 +708,7 @@ TEX = r"$\href{javascript:alert(1)}{x}$"
 HOSTILE = [EVIL, BOLD, TEX, "a&b"]
 
 
+@needs_plotly
 @pytest.mark.parametrize(
     "chart",
     [
@@ -709,6 +745,7 @@ def test_no_raw_markup_or_tex_in_any_string(chart):
     assert not [t for t in texts if "<" in t or ">" in t or "$" in t]
 
 
+@needs_plotly
 def test_no_raw_markup_or_tex_in_card_and_table():
     for data in ({TEX: [EVIL]}, {TEX: [None]}):
         texts = _all_strings(render_dataframe(_frame(_spec("card", title=TEX), data)))
@@ -722,6 +759,7 @@ def test_dollar_is_escaped_to_an_entity():
     assert _render._esc("$x$") == "&#36;x&#36;"
 
 
+@needs_plotly
 def test_card_null_shows_null_marker():
     fig = render_dataframe(_frame(_spec("card"), {"v": [None]}))
     assert any(a.text == "(null)" for a in fig.layout.annotations)
@@ -807,6 +845,7 @@ def _series_frame(**extra):
     return df
 
 
+@needs_plotly
 def test_make_series_arrays_are_expanded():
     fig = render_dataframe(_series_frame())
     assert {t.name for t in fig.data} == {"ok", "fail"}
@@ -816,6 +855,7 @@ def test_make_series_arrays_are_expanded():
     assert fig.layout.xaxis.title.text == "TimeGenerated"
 
 
+@needs_plotly
 def test_make_series_datetime_object_arrays_are_expanded():
     df = _series_frame()
     df["TimeGenerated"] = [[T0 + timedelta(hours=i) for i in range(3)]] * 2
@@ -824,6 +864,7 @@ def test_make_series_datetime_object_arrays_are_expanded():
     assert all(len(t.x) == 3 for t in fig.data)
 
 
+@needs_plotly
 def test_make_series_json_text_cells_and_columnchart():
     df = _series_frame()
     df["c"] = [json.dumps(v) for v in df["c"]]
@@ -832,6 +873,7 @@ def test_make_series_json_text_cells_and_columnchart():
     assert [t.type for t in fig.data] == ["bar", "bar"]
 
 
+@needs_plotly
 def test_make_series_anomaly_arrays():
     df = _series_frame(anomalies=[[0, 0, 1], [0, 0, 0]])
     df.attrs["visualization"] = _spec("anomalychart", anomalycolumns=["anomalies"])
@@ -864,6 +906,7 @@ def _wire_series_frame(chart, **props):
     return df
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["timechart", "linechart", "columnchart", "areachart"])
 def test_make_series_axis_after_the_aggregates_is_the_x_axis(chart):
     df = _wire_series_frame(chart).drop(columns=["anomalies"])
@@ -875,6 +918,7 @@ def test_make_series_axis_after_the_aggregates_is_the_x_axis(chart):
     assert fig.layout.xaxis.title.text == "TimeGenerated"
 
 
+@needs_plotly
 def test_make_series_wire_format_anomalychart():
     fig = render_dataframe(_wire_series_frame("anomalychart", anomalycolumns=["anomalies"]))
     marked = [t for t in fig.data if t.mode == "markers"]
@@ -882,6 +926,7 @@ def test_make_series_wire_format_anomalychart():
     assert list(marked[0].y) == [30.0]
 
 
+@needs_plotly
 def test_make_series_on_a_numeric_axis():
     df = pd.DataFrame({"n": [json.dumps([5, 6, 7])], "bucket": [json.dumps([0, 10, 20])]})
     df.attrs["kql_types"] = {"n": "dynamic", "bucket": "dynamic"}
@@ -891,6 +936,7 @@ def test_make_series_on_a_numeric_axis():
     assert list(fig.data[0].y) == [5.0, 6.0, 7.0]
 
 
+@needs_plotly
 def test_make_series_unequal_lengths_are_rejected():
     df = _series_frame()
     df["c"] = [[1, 2], [4, 5, 6]]
@@ -898,6 +944,7 @@ def test_make_series_unequal_lengths_are_rejected():
         render_dataframe(df)
 
 
+@needs_plotly
 def test_a_lone_list_column_is_not_a_make_series():
     df = _frame(_spec("columnchart"), {"k": ["a", "b"], "n": [1, 2], "tags": [["x"], ["y"]]})
     fig = render_dataframe(df)  # not expanded: the list column just splits the series
@@ -908,6 +955,7 @@ def test_a_lone_list_column_is_not_a_make_series():
 # category axes, y columns, traces
 
 
+@needs_plotly
 def test_string_categories_are_a_category_axis():
     data = {"k": ["0", "50126", "2024-05"], "n": [1, 2, 3]}
     assert render_dataframe(_frame(_spec("columnchart"), data)).layout.xaxis.type == "category"
@@ -916,12 +964,14 @@ def test_string_categories_are_a_category_axis():
     assert fig.layout.xaxis.type is None
 
 
+@needs_plotly
 def test_ycolumns_without_numeric_values_is_rejected():
     data = {"k": ["a", "b"], "n": ["x", "y"]}
     with pytest.raises(ConfigurationError, match="no numeric values"):
         render_dataframe(_frame(_spec("columnchart", ycolumns=["n"]), data))
 
 
+@needs_plotly
 @pytest.mark.filterwarnings("ignore:Could not infer format")
 def test_bad_datetimes_do_not_break_sorting():
     data = {"T": [T0, T0 + timedelta(hours=1)], "n": [1, 2]}
@@ -932,6 +982,7 @@ def test_bad_datetimes_do_not_break_sorting():
     render_dataframe(df)
 
 
+@needs_plotly
 def test_anomaly_trace_name_keeps_group_and_column():
     data = {
         "T": [T0, T0 + timedelta(hours=1)] * 2,
@@ -943,6 +994,7 @@ def test_anomaly_trace_name_keeps_group_and_column():
     assert {"a: an (anomaly)", "b: an (anomaly)"} <= {t.name for t in fig.data}
 
 
+@needs_plotly
 def test_series_cap(caplog):
     n = _render.MAX_TRACES + 1
     data = {"k": [str(i) for i in range(n)], "n": list(range(n))}
@@ -954,6 +1006,7 @@ def test_series_cap(caplog):
     assert len(render_dataframe(_frame(spec, ok)).data) == _render.MAX_TRACES
 
 
+@needs_plotly
 def test_user_error_is_logged_once(caplog):
     caplog.set_level("DEBUG", logger="security_notebook_tools")
     with pytest.raises(ConfigurationError):
@@ -986,6 +1039,7 @@ def test_partial_error_carries_visualization(monkeypatch, sentinel_sdk):
         assert ei.value.visualization == RENDER
 
 
+@needs_plotly
 @pytest.mark.parametrize(
     "chart", ["timechart", "columnchart", "barchart", "piechart", "card", "table"]
 )
@@ -995,6 +1049,7 @@ def test_charts_are_dark_by_default(chart):
     assert fig.layout.template.layout.colorway[0] == "#bd93f9"
 
 
+@needs_plotly
 def test_a_template_the_user_chose_is_kept(monkeypatch):
     import plotly.io as pio
 
@@ -1004,6 +1059,7 @@ def test_a_template_the_user_chose_is_kept(monkeypatch):
     assert fig.layout.legend.yref == "container"
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["timechart", "columnchart", "barchart", "piechart"])
 def test_the_legend_sits_under_the_chart(chart):
     legend = render_dataframe(_frame(_spec(chart))).layout.legend
@@ -1013,6 +1069,7 @@ def test_the_legend_sits_under_the_chart(chart):
     assert legend.traceorder == "normal"
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["card", "table"])
 def test_a_chart_with_no_legend_does_not_place_one(chart):
     assert render_dataframe(_frame(_spec(chart))).layout.legend.orientation is None
@@ -1025,6 +1082,7 @@ def _visibility(fig):
     return {trace.name: trace.visible for trace in fig.data}
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["timechart", "columnchart", "barchart", "scatterchart"])
 def test_hidden_series_value_starts_switched_off(chart):
     data = {"X": [1, 2, 1, 2], "Result": ["ok", "ok", "fail", "fail"], "Count": [1, 2, 3, 4]}
@@ -1033,6 +1091,7 @@ def test_hidden_series_value_starts_switched_off(chart):
     assert fig.layout.showlegend is True
 
 
+@needs_plotly
 def test_hidden_takes_a_list_and_any_iterable():
     df = _frame(_spec("timechart", series=["Result"], ycolumns=["Count", "Other"]))
     fig = render_dataframe(df, hidden=["fail: Count", "ok: Other"])
@@ -1046,12 +1105,14 @@ def test_hidden_takes_a_list_and_any_iterable():
     assert _visibility(fig)["ok: Count"] == "legendonly"
 
 
+@needs_plotly
 def test_no_hidden_changes_nothing():
     fig = render_dataframe(_frame(_spec("timechart")))
     assert set(_visibility(fig).values()) == {None}
     assert fig.layout.showlegend is None
 
 
+@needs_plotly
 def test_hidden_only_trace_keeps_a_legend_to_click():
     # Plotly leaves the legend out of a one-trace chart, which would strand the hidden trace.
     df = _frame(_spec("timechart", ycolumns=["Count"]), {"X": [1, 2], "Count": [1, 2]})
@@ -1060,18 +1121,21 @@ def test_hidden_only_trace_keeps_a_legend_to_click():
     assert fig.layout.showlegend is True
 
 
+@needs_plotly
 def test_hidden_overrides_legend_hidden():
-    fig = df = _frame(_spec("timechart", ycolumns=["Count"], legend="hidden"))
+    df = _frame(_spec("timechart", ycolumns=["Count"], legend="hidden"))
     fig = render_dataframe(df, hidden="fail")
     assert fig.layout.showlegend is True
 
 
+@needs_plotly
 def test_hidden_matches_the_escaped_legend_text():
     data = {"X": [1, 2], "Result": ["<b>$x", "ok"], "Count": [1, 2]}
     fig = render_dataframe(_frame(_spec("columnchart"), data), hidden="<b>$x")
     assert _visibility(fig) == {"&lt;b&gt;&#36;x": "legendonly", "ok": None}
 
 
+@needs_plotly
 def test_hidden_anomaly_markers():
     data = {"X": [1, 2], "Count": [1, 2], "Flag": [0, 1]}
     spec = _spec("anomalychart", ycolumns=["Count"], anomalycolumns=["Flag"])
@@ -1079,6 +1143,7 @@ def test_hidden_anomaly_markers():
     assert _visibility(fig) == {"Count": None, "Flag (anomaly)": "legendonly"}
 
 
+@needs_plotly
 def test_hidden_pie_slice():
     data = {"App": ["a", "<b>"], "Count": [1, 2]}
     fig = render_dataframe(_frame(_spec("piechart"), data), hidden=["<b>"])
@@ -1086,6 +1151,7 @@ def test_hidden_pie_slice():
     assert fig.layout.showlegend is True
 
 
+@needs_plotly
 def test_hidden_entry_not_in_the_legend_warns_and_still_draws():
     df = _frame(_spec("timechart", ycolumns=["Count"]))
     with pytest.warns(UserWarning, match="legend does not have") as caught:
@@ -1094,18 +1160,21 @@ def test_hidden_entry_not_in_the_legend_warns_and_still_draws():
     assert _visibility(fig)["fail"] == "legendonly"
 
 
+@needs_plotly
 def test_hidden_with_no_match_leaves_the_legend_alone():
     with pytest.warns(UserWarning, match="legend does not have"):
         fig = render_dataframe(_frame(_spec("timechart", legend="hidden")), hidden="nope")
     assert fig.layout.showlegend is False
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["card", "table"])
 def test_hidden_on_a_chart_with_no_legend_warns(chart):
     with pytest.warns(UserWarning, match="legend does not have"):
         render_dataframe(_frame(_spec(chart)), hidden="fail")
 
 
+@needs_plotly
 @pytest.mark.parametrize("bad", [1, True, {"fail": 1}, ["fail", 1], b"fail"])
 def test_hidden_of_the_wrong_type_is_rejected(bad):
     with pytest.raises(ValueError, match="hidden must be"):
@@ -1117,12 +1186,14 @@ def test_hidden_of_the_wrong_type_is_rejected(bad):
 TITLE_DATA = {"Result": ["ok", "fail"], "Count": [1, 2]}
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["columnchart", "piechart", "card", "table"])
 def test_title_is_used_when_the_render_has_none(chart):
     fig = render_dataframe(_frame(_spec(chart), TITLE_DATA), title="Mine")
     assert fig.layout.title.text == "Mine"
 
 
+@needs_plotly
 @pytest.mark.parametrize("chart", ["columnchart", "piechart", "card", "table"])
 def test_title_replaces_the_render_title_and_leaves_the_frame_alone(chart):
     df = _frame(_spec(chart, title="Query"), TITLE_DATA)
@@ -1131,17 +1202,50 @@ def test_title_replaces_the_render_title_and_leaves_the_frame_alone(chart):
     assert render_dataframe(df).layout.title.text == "Query"
 
 
+@needs_plotly
 def test_empty_title_removes_the_render_title():
     fig = render_dataframe(_frame(_spec("columnchart", title="Query"), TITLE_DATA), title="")
     assert fig.layout.title.text is None
 
 
+@needs_plotly
 def test_title_is_escaped():
     fig = render_dataframe(_frame(_spec("columnchart"), TITLE_DATA), title="<b>x</b>")
     assert fig.layout.title.text == "&lt;b&gt;x&lt;/b&gt;"
 
 
+@needs_plotly
 @pytest.mark.parametrize("bad", [1, True, ["x"], b"x"])
 def test_title_of_the_wrong_type_is_rejected(bad):
     with pytest.raises(ValueError, match="title must be"):
         render_dataframe(_frame(_spec("columnchart"), TITLE_DATA), title=bad)
+
+
+@needs_plotly
+def test_card_without_columns_says_columns():
+    with pytest.raises(ConfigurationError, match="no columns"):
+        render_dataframe(_frame(_spec("card"), {}).iloc[:, :0])
+
+
+@needs_plotly
+def test_timespan_ycolumn_is_plotted_in_seconds():
+    data = {"X": [1, 2], "Took": pd.to_timedelta([2, 3], unit="s")}
+    fig = render_dataframe(_frame(_spec("linechart", ycolumns=["Took"]), data))
+    assert list(fig.data[0].y) == [2.0, 3.0]
+    assert fig.layout.yaxis.title.text == "Took (seconds)"
+
+
+def test_null_check_accepts_array_cells():
+    import numpy as np
+
+    assert not _render._is_null_scalar(np.array([1, 2]))
+    assert not _render._is_null_scalar([None])
+    assert _render._is_null_scalar(None)
+    assert _render._is_null_scalar(float("nan"))
+
+
+def test_unsupported_chart_message_lists_every_supported_type():
+    df = _frame(_spec("nope"))
+    with pytest.raises(ConfigurationError) as caught:
+        _render.check_spec(df)
+    assert all(chart in str(caught.value) for chart in _render.SUPPORTED_TYPES)

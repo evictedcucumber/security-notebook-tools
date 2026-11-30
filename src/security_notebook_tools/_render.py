@@ -27,7 +27,7 @@ import pandas as pd
 
 from ._errors import public_call
 from ._exceptions import ConfigurationError
-from ._format import KQL_TYPES_ATTR
+from ._format import _NUMERIC_TYPES, KQL_TYPES_ATTR
 from ._log import dependency_call
 
 logger = logging.getLogger("security_notebook_tools.render")
@@ -55,7 +55,6 @@ _LIST_KEYS = ("ycolumns", "series", "anomalycolumns")
 _TEXT_KEYS = ("title", "xtitle", "ytitle")
 _ENUM_KEYS = ("kind", "legend", "xaxis", "yaxis", "ysplit")
 _LIMIT_KEYS = ("ymin", "ymax", "xmin", "xmax")
-_NUMERIC_KQL = {"int", "int32", "int64", "long", "real", "double", "decimal"}
 _STACK_KINDS = {"stacked", "stacked100"}
 MAX_TRACES = 100  # more series than this is unreadable and slow to draw: refuse, do not truncate
 # Dracula (https://draculatheme.com). The order keeps neighbours apart for colour-blind readers.
@@ -104,7 +103,7 @@ LEGEND_BELOW = {
     "maxheight": 0.25,
     "traceorder": "normal",
 }
-_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 
 class PlotlyMissingError(ConfigurationError):
@@ -231,9 +230,8 @@ def check_spec(df: Any) -> dict[str, Any]:
     if not isinstance(spec, dict) or not isinstance(spec.get(VISUALIZATION_ATTR), str):
         raise ConfigurationError(
             'The DataFrame has no chart to draw: df.attrs["visualization"] is not set. End the '
-            "KQL query with `| render <charttype>` (timechart, linechart, areachart, "
-            "stackedareachart, columnchart, barchart, piechart, scatterchart, anomalychart, card, "
-            "table) and run it with exec_query."
+            f"KQL query with `| render <charttype>` ({', '.join(sorted(SUPPORTED_TYPES))}) and "
+            "run it with exec_query."
         )
     chart = spec[VISUALIZATION_ATTR].lower()
     if chart not in SUPPORTED_TYPES:
@@ -250,7 +248,7 @@ def _kind_of(df: pd.DataFrame, position: int) -> str:
     recorded = (df.attrs.get(KQL_TYPES_ATTR) or {}).get(df.columns[position])
     if pd.api.types.is_datetime64_any_dtype(column.dtype) or recorded in ("datetime", "date"):
         return "datetime"
-    if recorded in _NUMERIC_KQL:
+    if recorded in _NUMERIC_TYPES:
         return "numeric"
     if pd.api.types.is_bool_dtype(column.dtype):
         return "other"
@@ -274,16 +272,21 @@ def _labels(series: pd.Series, kind: str) -> list[Any]:
         return [None if pd.isna(v) else v.isoformat() for v in values]
     if kind == "numeric":
         return [None if pd.isna(v) else v for v in pd.to_numeric(series, errors="coerce")]
-    return ["(null)" if _is_missing(v) else _esc(v) for v in series]
+    return ["(null)" if _is_null_scalar(v) else _esc(v) for v in series]
 
 
-def _is_missing(value: Any) -> bool:
-    """Whether a scalar cell is null (containers are not)."""
-    return not isinstance(value, dict | list | tuple | set) and bool(pd.isna(value))
+def _is_null_scalar(value: Any) -> bool:
+    """Whether a cell is a null scalar (``None``, NaN, ``NA``, ``NaT``); containers are not."""
+    return pd.api.types.is_scalar(value) and bool(pd.isna(value))
 
 
 def _numbers(series: pd.Series) -> pd.Series:
-    """The series as floats (Log Analytics decimals arrive as strings); unparsable become NaN."""
+    """The series as floats (Log Analytics decimals arrive as strings); unparsable become NaN.
+
+    Timespans become seconds.
+    """
+    if pd.api.types.is_timedelta64_dtype(series.dtype):
+        return series.dt.total_seconds()
     return pd.to_numeric(series, errors="coerce")
 
 
@@ -315,7 +318,9 @@ def _expand_arrays(df: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.DataFrame
         if (
             cells
             and any(c is not None for c in cells)
-            and all(c is not None or _is_missing(v) for c, v in zip(cells, df[name], strict=True))
+            and all(
+                c is not None or _is_null_scalar(v) for c, v in zip(cells, df[name], strict=True)
+            )
         ):
             arrays[name] = pd.Series(cells, index=df.index, dtype=object)
     if not arrays:
@@ -425,6 +430,7 @@ class _Plan:
             )
         self.kinds = kinds
         self.x_kind = kinds[self.x]
+        self.seconds = [c for c in self.y if pd.api.types.is_timedelta64_dtype(df[c].dtype)]
 
 
 def _groups(df: pd.DataFrame, plan: _Plan) -> list[tuple[str | None, pd.DataFrame]]:
@@ -545,7 +551,7 @@ def _card(go: Any, df: pd.DataFrame) -> Any:
     if _kind_of(df, 0) == "numeric" and not pd.isna(number):
         return go.Figure(go.Indicator(mode="number", value=float(number), title={"text": title}))
     fig = go.Figure()
-    text = "(null)" if _is_missing(value) else _esc(value)
+    text = "(null)" if _is_null_scalar(value) else _esc(value)
     fig.add_annotation(text=title, showarrow=False, font={"size": 14}, x=0.5, y=0.65)
     fig.add_annotation(text=text, showarrow=False, font={"size": 28}, x=0.5, y=0.45)
     fig.update_xaxes(visible=False)
@@ -591,7 +597,7 @@ def _style(fig: Any, spec: dict[str, Any], plan: _Plan, chart: str) -> None:
     x_title = _esc(spec.get("xtitle") or plan.x)
     y_title = _esc(spec["ytitle"]) if spec.get("ytitle") else None
     if y_title is None and len(plan.y) == 1:
-        y_title = _esc(plan.y[0])
+        y_title = _esc(plan.y[0]) + (" (seconds)" if plan.seconds else "")
     # In a barchart the x column runs along the vertical axis.
     cat, val = ("yaxis", "xaxis") if horizontal else ("xaxis", "yaxis")
     cat_axis: dict[str, Any] = {"title": {"text": x_title}}
@@ -621,7 +627,7 @@ def _hidden_keys(hidden: Any) -> list[str]:
         return []
     if isinstance(hidden, str):
         return [hidden]
-    if hasattr(hidden, "__iter__") and not isinstance(hidden, dict):
+    if isinstance(hidden, Iterable) and not isinstance(hidden, dict):
         keys = list(hidden)
         if all(isinstance(key, str) for key in keys):
             return keys
@@ -666,7 +672,8 @@ def build_figure(df: pd.DataFrame, spec: dict[str, Any]) -> Any:
     frame, spec = (df, spec) if chart in ("card", "table") else _expand_arrays(df, spec)
     plan = groups = None
     if chart == "card" and df.empty:
-        raise ConfigurationError("The result has no rows to show in a card.")
+        what = "columns" if df.shape[1] == 0 else "rows"
+        raise ConfigurationError(f"The result has no {what} to show in a card.")
     if chart not in ("card", "table"):
         plan = _Plan(frame, spec, chart)
         logger.debug("Chart columns: x=%r y=%r series=%r", plan.x, plan.y, plan.series)

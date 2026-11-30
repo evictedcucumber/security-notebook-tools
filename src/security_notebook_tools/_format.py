@@ -17,16 +17,15 @@ import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pandas as pd
+from pandas.io.formats.style import Styler
 
 from ._errors import public_call
 from ._log import dependency_call
-
-if TYPE_CHECKING:
-    from pandas.io.formats.style import Styler
 
 logger = logging.getLogger("security_notebook_tools.format")
 
@@ -75,7 +74,7 @@ def _fraction(ticks: int) -> str:
 
 def _fmt_bool(value: Any) -> str:
     """Render a bool as Kusto does (``true`` / ``false``)."""
-    if isinstance(value, bool) or (isinstance(value, Integral) and value in (0, 1)):
+    if isinstance(value, bool | np.bool_) or (isinstance(value, Integral) and value in (0, 1)):
         return "true" if value else "false"
     return str(value)
 
@@ -116,7 +115,10 @@ def _fmt_timespan(value: Any) -> str:
     """Render a duration in Kusto's ``[-][d.]hh:mm:ss[.fffffff]`` form."""
     if not isinstance(value, timedelta):
         return str(value)  # Log Analytics already returns timespans as Kusto-formatted strings
-    total = pd.Timedelta(value).value // 100  # 100 ns ticks
+    if isinstance(value, pd.Timedelta):
+        total = value.value // 100  # 100 ns ticks
+    else:  # integer arithmetic, so spans beyond pandas' +-292 years still work
+        total = ((value.days * 86_400 + value.seconds) * 1_000_000 + value.microseconds) * 10
     sign = "-" if total < 0 else ""
     seconds, ticks = divmod(abs(total), _TICKS_PER_SECOND)
     minutes, seconds = divmod(seconds, 60)
@@ -133,7 +135,10 @@ def _fmt_dynamic(value: Any) -> str:
             value = json.loads(value)
         except ValueError, RecursionError:
             return value
-    return json.dumps(value, ensure_ascii=False, default=str)
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except ValueError, RecursionError:  # a circular structure
+        return str(value)
 
 
 _FORMATTERS: dict[str, Callable[[Any], str]] = {
@@ -159,7 +164,9 @@ def _group_digits(text: str) -> str:
     if match is None:
         return text
     sign, whole, fraction = match.groups()
-    return f"{sign}{int(whole):_}".replace("_", " ") + (fraction or "")
+    head = len(whole) % 3 or 3
+    groups = [whole[:head], *(whole[i : i + 3] for i in range(head, len(whole), 3))]
+    return sign + " ".join(groups) + (fraction or "")
 
 
 def _infer_type(column: pd.Series) -> str:
@@ -178,7 +185,7 @@ def _infer_type(column: pd.Series) -> str:
     values = [v for v in column if not _is_null(v)]
     if not values:
         return "string"
-    if all(isinstance(v, bool) for v in values):
+    if all(isinstance(v, bool | np.bool_) for v in values):
         return "bool"
     if all(isinstance(v, Integral) and not isinstance(v, bool) for v in values):
         return "long"
@@ -262,6 +269,17 @@ def _row_count(rows: int) -> str:
     return f"{rows:,} row{'' if rows == 1 else 's'}"
 
 
+class _FullStyler(Styler):
+    """A ``Styler`` that renders every cell, not just pandas' ``styler.render.max_elements``."""
+
+    def _render_html(self, *args: Any, **kwargs: Any) -> str:
+        rows, columns = self.data.shape
+        cells = (rows + 1) * (columns + self.data.index.nlevels + 1)
+        limit = max(cells, pd.get_option("styler.render.max_elements"))
+        with pd.option_context("styler.render.max_elements", limit):
+            return super()._render_html(*args, **kwargs)
+
+
 def _style_dataframe(
     df: pd.DataFrame, max_rows: int | None, *, log_level: int = logging.INFO
 ) -> Styler:
@@ -276,7 +294,7 @@ def _style_dataframe(
     with dependency_call(
         logger, "pandas Styler", level=log_level, rows=len(view), columns=len(view.columns)
     ):
-        styler = view.style
+        styler = _FullStyler(view)
         numeric: list[Any] = []
         for name, kql_type in zip(view.columns, kql_types, strict=True):
             styler = styler.format(_cell_formatter(kql_type), subset=[name])
@@ -360,7 +378,9 @@ def format_dataframe(
         df: The DataFrame to format, usually the result of :func:`exec_query`. It is not
             modified.
         max_rows: Show at most this many rows (default 1000), with the caption giving the total;
-            ``None`` shows every row. Rendering very large tables can make a notebook slow.
+            ``None`` shows every row. Rendering very large tables can make a notebook slow:
+            pandas' cap of 262,144 cells (``styler.render.max_elements``) is lifted for the
+            table, so every cell is written to the page.
         debug: If true, also print this call's log records, at DEBUG and above, to the
             notebook cell's output while it runs. Default false. The lines are printed unredacted
             (debug output is not written to the file; be careful when sharing a notebook saved
@@ -400,9 +420,13 @@ def format_dataframe(
 class SplitTables:
     """The tables of :func:`format_dataframe_by`, rendered by Jupyter as one cell output."""
 
-    def __init__(self, html_text: str) -> None:
-        """Hold the already escaped HTML of the headings and tables."""
+    def __init__(self, html_text: str, tables: int = 0) -> None:
+        """Hold the already escaped HTML of the headings and ``tables`` tables."""
         self._html = html_text
+        self._tables = tables
+
+    def __repr__(self) -> str:
+        return f"SplitTables({self._tables} table{'' if self._tables == 1 else 's'})"
 
     def to_html(self) -> str:
         """Return the headings and tables as HTML."""
@@ -442,7 +466,9 @@ def format_dataframe_by(
     rows without the ``key`` column, formatted as by :func:`format_dataframe`. Values appear in
     order of first appearance, so a query's ``order by`` decides the order; row order is kept.
     Rows with a null ``key`` are grouped under ``(null)`` and empty strings under ``(empty)``, so
-    no row is dropped. Headings are HTML-escaped.
+    no row is dropped; a value that is literally the text ``(null)`` or ``(empty)`` is a group of
+    its own with the same heading. Headings are HTML-escaped. With ``columns=[]`` each table has
+    no columns, only its row count.
 
     Args:
         df: The DataFrame to split, usually the result of :func:`exec_query`. It is not modified.
@@ -492,13 +518,14 @@ def format_dataframe_by(
         recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
         render_cell = _cell_formatter(_kql_type(df, key_position, key, recorded))
 
-        groups: dict[str, list[int]] = {}
+        groups: dict[tuple[bool, bool, str], list[int]] = {}
         for row, value in enumerate(df.iloc[:, key_position]):
-            heading = render_cell(value) or (_NULL_HEADING if _is_null(value) else _EMPTY_HEADING)
-            groups.setdefault(heading, []).append(row)
+            text = render_cell(value)
+            groups.setdefault((_is_null(value), text == "", text), []).append(row)
 
         parts: list[str] = []
-        for heading, rows in groups.items():
+        for (is_null, is_empty, text), rows in groups.items():
+            heading = _NULL_HEADING if is_null else _EMPTY_HEADING if is_empty else text
             # Styler's default 5-hex-digit ids could collide within one output and mix tables' CSS.
             table = df.iloc[rows, shown]
             styler = _style_dataframe(table, max_rows, log_level=logging.DEBUG).set_uuid(
@@ -509,7 +536,7 @@ def format_dataframe_by(
             ):
                 parts.append(f"<h3>{heading}</h3>{styler.to_html()}")
         call.update(tables=len(groups))
-        return SplitTables("".join(parts) or "<p>No rows.</p>")
+        return SplitTables("".join(parts) or "<p>No rows.</p>", len(groups))
 
 
 def _html_with_row_count(df: pd.DataFrame) -> str | None:

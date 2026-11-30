@@ -643,3 +643,55 @@ def test_show_row_counts_without_a_shell_does_nothing(monkeypatch):
     show_row_counts()
     monkeypatch.setitem(sys.modules, "IPython", SimpleNamespace(get_ipython=lambda: None))
     show_row_counts()
+
+
+def test_every_row_is_rendered_beyond_the_styler_cell_cap():
+    df = pd.DataFrame({"a": range(100), "b": range(100)})
+    with pd.option_context("styler.render.max_elements", 50):
+        html = format_dataframe(df, max_rows=None).to_html()
+    assert html.count("<tr>") == 101
+
+
+def test_digit_strings_beyond_python_int_limit_are_grouped():
+    cells = _cells(_typed(["1" * 5000], "decimal"))
+    assert cells[0].replace(" ", "") == "1" * 5000
+    assert cells[0].startswith("11 111")
+
+
+@pytest.mark.parametrize(
+    ("delta", "expected"),
+    [
+        (timedelta(days=200_000_000), "200000000.00:00:00"),
+        (timedelta(days=-200_000_000, microseconds=1), "-199999999.23:59:59.999999"),
+        (pd.Timedelta(1, "ns") * 100, "00:00:00.0000001"),
+    ],
+)
+def test_timespans_beyond_pandas_range(delta, expected):
+    assert _cells(_typed([delta], "timespan")) == [expected]
+
+
+def test_numpy_bool_in_an_object_column():
+    import numpy as np
+
+    df = pd.DataFrame({"c": pd.Series([np.bool_(True), np.bool_(False)], dtype=object)})
+    assert _cells(df) == ["true", "false"]
+
+
+def test_circular_dynamic_value_does_not_fail():
+    loop: list = []
+    loop.append(loop)
+    assert _cells(_typed([loop], "dynamic")) == ["[[...]]"]
+
+
+def test_split_keeps_literal_null_and_empty_text_apart_from_real_ones():
+    df = pd.DataFrame({"k": ["(null)", None, "(empty)", ""], "v": [1, 2, 3, 4]})
+    result = format_dataframe_by(df, "k")
+    assert result.to_html().count("<table") == 4
+    assert repr(result) == "SplitTables(4 tables)"
+
+
+def test_split_with_no_columns_shows_only_row_counts():
+    df = pd.DataFrame({"k": ["a", "a"], "v": [1, 2]})
+    html = format_dataframe_by(df, "k", columns=[]).to_html()
+    assert "2 rows" in html
+    assert "<td" not in html
