@@ -8,14 +8,8 @@ from typing import Any
 
 import pandas as pd
 
-from ._batch import (
-    _DEFAULT_AGG,
-    PARTIAL_ATTR,
-    PARTIAL_WINDOWS_ATTR,
-    _aggregate,
-    _check_agg_args,
-    _merge,
-)
+from ._agg import _DEFAULT_AGG, _aggregate, _check_agg_args, agg_name
+from ._batch import PARTIAL_ATTR, PARTIAL_WINDOWS_ATTR, _merge
 from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._query import _check_bool
@@ -65,15 +59,18 @@ def merge_dataframe(
             with debug output). See the logging section of the README.
 
     Returns:
-        ``attrs["partial"]`` is True if any input had it True, else False (and
-        ``attrs["partial_windows"]`` is carried over if an input had it).
-
         A new DataFrame with one row per distinct key sorted by the keys, with the ``merge_on``
         columns then the ``agg_column`` columns and a fresh index. If the (concatenated) input
         has no columns at all, an empty copy is returned as is. ``kql_types`` keeps the key
         types; an aggregated column keeps its type for ``sum``, ``min``, ``max``, ``first`` and
         ``last``, becomes ``long`` for ``count``, ``nunique`` and ``size``, ``real`` for
         ``mean``, ``median``, ``std`` and ``var``, and has no entry otherwise.
+
+        ``attrs["partial"]`` is True if any input had it True, else False (and
+        ``attrs["partial_windows"]`` is carried over if an input had it). ``attrs["profile"]``:
+        from a list of frames, only the per-window lists of ``exec_batch_query(profile=True)``
+        are combined (sorted by window start) and a flat profile of an ``exec_query`` call is
+        dropped; a single frame keeps its profile as it is. The render spec is dropped.
 
     Raises:
         ConfigurationError: ``df`` is not a DataFrame or a non-empty sequence of DataFrames;
@@ -99,7 +96,7 @@ def merge_dataframe(
         frames=len(frames) if isinstance(frames, Sequence) else None,
         merge_on=merge_on,
         agg_column=agg_column,
-        agg_func=agg_func if isinstance(agg_func, str) else getattr(agg_func, "__name__", None),
+        agg_func=agg_name(agg_func) if callable(agg_func) or isinstance(agg_func, str) else None,
     ) as call:
         if (
             isinstance(frames, str)
@@ -124,12 +121,12 @@ def merge_dataframe(
         if PARTIAL_WINDOWS_ATTR in merged.attrs:
             out.attrs[PARTIAL_WINDOWS_ATTR] = list(merged.attrs[PARTIAL_WINDOWS_ATTR])
         logger.info(
-            "Merged %d rows into %d by %s (%s of %s)",
+            "Merged %d rows into %d by %d key column(s) (%s of %d column(s))",
             len(merged),
             len(out),
-            keys,
-            agg_func if isinstance(agg_func, str) else getattr(agg_func, "__name__", agg_func),
-            cols,
+            len(keys),
+            agg_name(agg_func),
+            len(cols),
         )
         call.update(rows=len(out), columns=len(out.columns))
         return out

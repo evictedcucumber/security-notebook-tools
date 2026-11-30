@@ -253,3 +253,18 @@ def test_pivot_keeps_the_partial_flags(df):
     out = pivot_dataframe(df, "User", columns="App")
     assert out.attrs["partial"] is True
     assert out.attrs["partial_windows"] == [("s", "e")]
+
+
+def test_empty_pivot_does_not_inherit_source_attrs():
+    df = pd.DataFrame({"i": ["a"], "c": ["x"]}).iloc[0:0]
+    df.attrs.update(visualization={"v": 1}, profile={"p": 1}, partial=True)
+    out = pivot_dataframe(df, "i", "c")
+    assert out.attrs == {"partial": True}
+
+
+def test_totals_keep_non_first_index_dtypes():
+    df = pd.DataFrame({"i": ["a", "b"], "j": [1, 2], "c": ["x", "y"]})
+    out = pivot_dataframe(df, ["i", "j"], "c", totals=True)
+    assert out["j"].dtype == "Int64"
+    assert out["j"].tolist()[:2] == [1, 2]
+    assert pd.isna(out["j"].iloc[-1])

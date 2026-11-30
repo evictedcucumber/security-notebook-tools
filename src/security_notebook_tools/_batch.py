@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import random
 import sys
 import threading
 import time
 import warnings
-from collections.abc import Callable, Sequence
-from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import Any
 
 import pandas as pd
 
+from ._agg import _DEFAULT_AGG, _aggregate, _check_agg_args, _check_columns, agg_name
 from ._error_display import mark_unhandled
-from ._errors import describe_network_error, log_unexpected, public_call
+from ._errors import _chain, describe_network_error, log_unexpected, public_call
 from ._exceptions import (
     ConfigurationError,
     PartialResultError,
@@ -30,7 +34,7 @@ from ._exceptions import (
     SecurityNotebookToolsError,
 )
 from ._format import KQL_TYPES_ATTR
-from ._kql import _PREFIX_RE, Token, tokenize
+from ._kql import BATCH_PREFIX_RE, Token, tokenize
 from ._log import (
     dependency_call,
     describe_exception,
@@ -85,24 +89,22 @@ MAX_WINDOWS = 10_000
 _MAX_RETRIES = 4
 _BACKOFF_BASE = 2.0
 _BACKOFF_CAP = 30.0
+# When the service says how long to wait (a ``Retry-After`` header), wait that long instead, at
+# most _RETRY_AFTER_CAP seconds, plus a random 0 to _RETRY_AFTER_JITTER seconds so that the
+# workers do not all resume together.
+_RETRY_AFTER_CAP = 300.0
+_RETRY_AFTER_JITTER = 5.0
+# One top-level window, split tree included, may run for at most this many times ``timeout``
+# (wall clock) before it stops splitting and fails with its timeout.
+SPLIT_DEADLINE_FACTOR = 4
 # A connection that was reset or timed out after the attempt ran for at least this fraction of
 # ``timeout`` was cut off for being too slow (a proxy or the gateway giving up on a long query),
 # not dropped by a network blip: it is treated as a timeout and not retried.
 _LATE_RESET_FRACTION = 0.5
 _clock = time.monotonic  # tests replace it
-
-
-class _DefaultAgg(str):
-    """The default ``agg_func``; a ``str`` that equals "sum" but tells "not passed" by identity."""
-
-    __slots__ = ()
-
-
-_DEFAULT_AGG = _DefaultAgg("sum")
-# Result type of an aggregation: None keeps the column's own type, a string replaces it.
-_SAME_TYPE = {"sum", "min", "max", "first", "last"}
-_LONG_TYPE = {"count", "nunique", "size"}
-_REAL_TYPE = {"mean", "median", "std", "var"}
+# A window ending later than this long before now may miss rows still being ingested, so it is
+# not cached.
+_INGESTION_LAG = timedelta(minutes=30)
 
 
 class _Stopped(Exception):
@@ -131,8 +133,7 @@ def _utc(value: datetime) -> datetime:
 def _literal(value: datetime) -> str:
     """Format a UTC datetime as a KQL ``datetime("...")`` literal.
 
-    The string form is used because the bare form ``datetime(2026-01-01T00:00:00Z)`` is rejected
-    by the KQL tokenizer behind the cost guard (ambiguous number literal).
+    The quoted form is the one the cost guard's batch prefix (``_kql.BATCH_PREFIX_RE``) pins.
     """
     return f'datetime("{value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}")'
 
@@ -156,32 +157,69 @@ def _windows(
     """
     windows = []
     cursor = start
-    cut = _EPOCH + ((start - _EPOCH) // interval + 1) * interval if aligned else start + interval
+    try:
+        cut = (
+            _EPOCH + ((start - _EPOCH) // interval + 1) * interval if aligned else start + interval
+        )
+    except OverflowError:  # an interval beyond the datetime range: one window
+        cut = end
     while cursor < end:
         windows.append((cursor, min(cut, end)))
         cursor = cut
-        cut += interval
+        try:
+            cut += interval
+        except OverflowError:
+            cut = end
     return windows
+
+
+def _exact_longs(frames: list[pd.DataFrame], types: dict[str, str]) -> list[pd.DataFrame]:
+    """Cast an all-null float ``long`` column to ``Int64`` where another frame holds integers.
+
+    Otherwise the concatenation turns the whole column to float64 and rounds values above 2**53.
+    The frames are copied before they are changed.
+    """
+    for name, kql_type in types.items():
+        if kql_type != "long":
+            continue
+        dtypes = [df[name].dtype for df in frames if name in df.columns]
+        if not any(dtype.kind in "iu" for dtype in dtypes):
+            continue
+        frames = [
+            df.assign(**{name: df[name].astype("Int64")})
+            if name in df.columns and df[name].dtype.kind == "f" and df[name].isna().all()
+            else df
+            for df in frames
+        ]
+    return frames
 
 
 def _merge(results: list[pd.DataFrame]) -> pd.DataFrame:
     """Concatenate the non-empty window results and combine their ``kql_types``."""
     types: dict[str, str] = {}
     for df in results:
-        for name, kql_type in df.attrs.get("kql_types", {}).items():
+        for name, kql_type in df.attrs.get(KQL_TYPES_ATTR, {}).items():
             types.setdefault(name, kql_type)
-    profiles = [entry for df in results for entry in df.attrs.pop(PROFILE_ATTR, [])]
+    # Only a batch's per-window list is combined; exec_query's flat dict profile is dropped.
+    profiles = [
+        entry
+        for df in results
+        if isinstance(profile := df.attrs.get(PROFILE_ATTR), list)
+        for entry in profile
+    ]
     non_empty = [df for df in results if not df.empty]
     with dependency_call(logger, "pandas merge", windows=len(results)) as call:
         if non_empty:
-            merged = pd.concat(non_empty, ignore_index=True)
+            merged = pd.concat(_exact_longs(non_empty, types), ignore_index=True)
         elif results:
             merged = results[0].copy()  # no rows; a copy keeps the caller's attrs untouched
         else:
             merged = pd.DataFrame()
         call["rows"] = len(merged)
+    types = {name: kql_type for name, kql_type in types.items() if name in merged.columns}
     if types:
-        merged.attrs["kql_types"] = types
+        merged.attrs[KQL_TYPES_ATTR] = types
+    merged.attrs.pop(PROFILE_ATTR, None)  # concat or the copy may carry an input's profile
     if profiles:
         merged.attrs[PROFILE_ATTR] = sorted(profiles, key=lambda entry: entry["window_start"])
     # A frame from exec_query has "partial" only; one from a batch window has both keys.
@@ -242,87 +280,59 @@ def _warn_partial(windows: list[tuple[datetime, datetime]], total: int) -> None:
         warnings.warn(message, stacklevel=3)
 
 
-def _names(value: str | Sequence[str], label: str) -> list[str]:
-    """Return ``value`` as a list of column names, or raise ``ConfigurationError``."""
-    items = [value] if isinstance(value, str) else list(value)
-    if not items:
-        raise ConfigurationError(f"{label} must not be empty.")
-    for item in items:
-        if not isinstance(item, str) or not item:
-            raise ConfigurationError(f"{label} must be non-empty column names, got {item!r}.")
-    if len(set(items)) != len(items):
-        raise ConfigurationError(f"{label} must not repeat a column, got {items!r}.")
-    return items
+class _Concurrency:
+    """How many windows may run at once; a throttled window halves it (down to 1) for good."""
+
+    def __init__(self, limit: int) -> None:
+        """Start at ``limit`` windows at once."""
+        self.limit = limit
+        self._lock = threading.Lock()
+
+    def throttled(self) -> None:
+        """Halve the limit, rounded down to at least 1, and log the change."""
+        with self._lock:
+            before = self.limit
+            self.limit = max(1, before // 2)
+            after = self.limit
+        if after != before:
+            logger.info("Throttled: running at most %d windows at once, was %d", after, before)
 
 
-def _check_columns(df: pd.DataFrame, needed: list[str], where: str = "the query result") -> None:
-    """Raise ``ConfigurationError`` if ``df`` lacks any of the ``needed`` columns."""
-    missing = [name for name in needed if name not in df.columns]
-    if missing:
-        raise ConfigurationError(
-            f"Column(s) {missing} named in merge_on/agg_column are not in {where}; "
-            f"available columns: {list(df.columns)}."
-        )
+def _wait_seconds(value: object) -> float | None:
+    """Seconds from a ``Retry-After`` value (a number or an HTTP date), or None if unreadable."""
+    try:
+        seconds = float(str(value))
+    except ValueError:
+        try:
+            seconds = (_utc(parsedate_to_datetime(str(value))) - datetime.now(UTC)).total_seconds()
+        except TypeError, ValueError:
+            return None
+    return max(seconds, 0.0) if math.isfinite(seconds) else None
 
 
-def _check_agg_args(
-    merge_on: str | Sequence[str], agg_column: str | Sequence[str], agg_func: Any
-) -> tuple[list[str], list[str]]:
-    """Validate ``merge_on``, ``agg_column`` and ``agg_func``; return the key and value names."""
-    keys = _names(merge_on, "merge_on")
-    cols = _names(agg_column, "agg_column")
-    both = [name for name in keys if name in cols]
-    if both:
-        raise ConfigurationError(f"{both} cannot be in both merge_on and agg_column.")
-    if not callable(agg_func) and not (isinstance(agg_func, str) and agg_func):
-        raise ConfigurationError(
-            f"agg_func must be a function name or a callable, got {agg_func!r}."
-        )
-    return keys, cols
+def _retry_after(exc: BaseException) -> float | None:
+    """The seconds the service asked to wait, from a ``Retry-After`` header, or None.
 
-
-def _agg_type(func: str | Callable[..., Any], original: str | None) -> str | None:
-    """The KQL type of an aggregated column, or None when it cannot be known."""
-    if not isinstance(func, str):
-        return None
-    if func in _SAME_TYPE:
-        return original
-    if func in _LONG_TYPE:
-        return "long"
-    if func in _REAL_TYPE:
-        return "real"
+    The package error is mapped from an SDK error that is chained to it: azure-core's
+    ``HttpResponseError`` (Sentinel) has ``.response``, Kusto's ``KustoServiceError`` (ADX) has
+    ``.http_response``; both hold the response headers.
+    """
+    for error in _chain(exc):
+        for attribute in ("response", "http_response"):
+            headers = getattr(getattr(error, attribute, None), "headers", None)
+            if isinstance(headers, Mapping):
+                for name, value in headers.items():
+                    if str(name).lower() == "retry-after":
+                        return _wait_seconds(value)
     return None
 
 
-def _aggregate(
-    merged: pd.DataFrame,
-    keys: list[str],
-    cols: list[str],
-    func: str | Callable[..., Any],
-    *,
-    log: logging.Logger = logger,
-    where: str = "the query result",
-) -> pd.DataFrame:
-    """Group ``merged`` by ``keys`` and aggregate ``cols`` with ``func``; keep ``kql_types``."""
-    _check_columns(merged, keys + cols, where)
-    try:
-        with dependency_call(log, "pandas groupby aggregation", keys=keys, columns=cols):
-            out = merged.groupby(keys, as_index=False, dropna=False, sort=True)[cols].agg(func)
-    except Exception as exc:
-        name = func if isinstance(func, str) else getattr(func, "__name__", repr(func))
-        raise ConfigurationError(
-            f"Cannot aggregate {cols} with {name!r} grouped by {keys}: {exc}"
-        ) from exc
-    old = merged.attrs.get(KQL_TYPES_ATTR, {})
-    types = {k: old[k] for k in keys if k in old}
-    for col in cols:
-        kql_type = _agg_type(func, old.get(col))
-        if kql_type is not None:
-            types[col] = kql_type
-    if types:
-        out.attrs[KQL_TYPES_ATTR] = types
-    out.attrs.pop(VISUALIZATION_ATTR, None)  # groupby copies attrs; the columns changed
-    return out
+def _retry_delay(exc: BaseException, retries: int) -> float:
+    """Seconds to wait before retry number ``retries + 1``: the service's ask, else full jitter."""
+    asked = _retry_after(exc)
+    if asked is None:
+        return random.uniform(0, min(_BACKOFF_CAP, _BACKOFF_BASE * 2**retries))
+    return min(asked, _RETRY_AFTER_CAP) + random.uniform(0, _RETRY_AFTER_JITTER)
 
 
 def _sleep(delay: float, stop: threading.Event) -> bool:
@@ -351,6 +361,7 @@ def _attempt_window(
     raise_on_partial: bool = False,
     run: BatchRun | None = None,
     profile: bool = False,
+    limiter: _Concurrency | None = None,
 ) -> pd.DataFrame:
     """Run one window, retrying transient failures; wrap a failure with the window's name.
 
@@ -370,6 +381,7 @@ def _attempt_window(
             rather than the result cache of ``exec_query``.
         profile: Keep the window's statistics in ``attrs["profile"]``, as a one-entry list with
             the window bounds.
+        limiter: Told when the window is throttled, so the batch runs fewer windows at once.
 
     Raises:
         PartialResultError: ``raise_on_partial`` and the window's result was partial.
@@ -455,10 +467,12 @@ def _attempt_window(
                     describe_exception(exc),
                 )
                 raise QueryError(f"{name} failed after {retries} retries: {exc}") from exc
-            delay = random.uniform(0, min(_BACKOFF_CAP, _BACKOFF_BASE * 2**retries))
+            delay = _retry_delay(exc, retries)
             retries += 1
             if isinstance(exc, QueryThrottledError):
                 why = "throttled"
+                if limiter is not None:
+                    limiter.throttled()
             else:
                 why = f"failed with a transient error ({_reason(exc)})"
             logger.warning(
@@ -508,29 +522,34 @@ def _run_or_split(
     raise_on_partial: bool = False,
     run: BatchRun | None = None,
     profile: bool = False,
+    limiter: _Concurrency | None = None,
+    deadline: float | None = None,
 ) -> pd.DataFrame:
     """Run a window; if it times out and ``min_interval`` is set, run its two halves instead.
 
     The halves ``[start, middle)`` and ``[middle, end)`` run one after another, oldest first,
     each as a window of its own (own ``BatchStart``/``BatchEnd`` and API time range, own
     retries), and are split again the same way, until a half would be shorter than
-    ``min_interval``. Their frames are merged like the windows of a batch.
+    ``min_interval``. Their frames are merged like the windows of a batch. The whole tree of one
+    top-level window may run for ``SPLIT_DEADLINE_FACTOR * timeout`` seconds (``deadline``, a
+    ``_clock`` time, is set by the top-level call); a window that times out after that is not
+    split but fails like one below ``min_interval``.
 
-    With ``cache`` on, a window that times out is remembered (see ``remember_timed_out`` in
-    :mod:`._query`; ``clear_cache()`` forgets it), and a later run with ``min_interval`` splits
-    it at once instead of waiting for another timeout; the halves come from the result cache.
+    With a ``run`` (the batch's ``cache`` is on), a window that times out is remembered (see
+    ``remember_timed_out`` in :mod:`._query`; ``clear_cache()`` forgets it), whether or not its
+    own result may be cached, and a later run with ``min_interval`` splits it at once instead of
+    waiting for another timeout; the halves come from the result cache.
 
     Raises:
         QueryTimeoutError: The window timed out and cannot be split further (or splitting is
-            off: ``min_interval`` is None).
+            off: ``min_interval`` is None, or the split deadline has passed).
         QueryError: A window failed for another reason.
         _Stopped: ``stop`` was set before a half started or while waiting to retry.
     """
     w_start, w_end = bounds
-    key = None
-    if cache:
-        # The result cache keys on the same things: a window that timed out is not stored there.
-        key = window_key(target, _prefix(bounds) + kql, bounds, timeout)
+    if deadline is None:
+        deadline = _clock() + SPLIT_DEADLINE_FACTOR * timeout
+    key = window_key(target, _prefix(bounds) + kql, bounds, timeout) if run is not None else None
     earlier = timed_out_before(key) if key is not None and min_interval is not None else None
     if earlier is not None:
         logger.info(
@@ -548,32 +567,49 @@ def _run_or_split(
     else:
         try:
             return _attempt_window(
-                label, bounds, kql, target, timeout, cache, stop, raise_on_partial, run, profile
+                label,
+                bounds,
+                kql,
+                target,
+                timeout,
+                cache,
+                stop,
+                raise_on_partial,
+                run,
+                profile,
+                limiter,
             )
         except _WindowTimeout as exc:
             if key is not None:
-                remember_timed_out(key, exc.elapsed)
+                remember_timed_out(key, exc.elapsed, run.generation)
             if min_interval is None:
                 raise
             timed_out = exc
     size = w_end - w_start
     half = size / 2
-    if half < min_interval:
+    out_of_time = _clock() >= deadline
+    if half < min_interval or out_of_time:
+        if out_of_time:
+            reason = (
+                f"splitting it already ran for its limit of {SPLIT_DEADLINE_FACTOR} x timeout "
+                f"({SPLIT_DEADLINE_FACTOR * timeout} s)"
+            )
+            advice = "Use a smaller `interval`, or raise `timeout`"
+        else:
+            reason = f"half of {size} is shorter than min_interval={min_interval}"
+            advice = "Use a smaller `min_interval` or raise `timeout`"
         logger.warning(
-            "Batch %s (%s to %s) timed out after %.0f s and cannot be split further: half of "
-            "%s is shorter than min_interval %s",
+            "Batch %s (%s to %s) timed out after %.0f s and cannot be split further: %s",
             label,
             w_start,
             w_end,
             timed_out.elapsed,
-            size,
-            min_interval,
+            reason,
         )
         raise QueryTimeoutError(
             f"Batch window {label} ({w_start} to {w_end}) timed out ({timed_out.detail}) and was "
-            f"not split further: the smallest window tried was {size} (half of it is shorter "
-            f"than min_interval={min_interval}). Use a smaller `min_interval` or raise "
-            "`timeout`; the original error is chained."
+            f"not split further: the smallest window tried was {size} ({reason}). {advice}; the "
+            "original error is chained."
         ) from timed_out
     middle = w_start + half
     logger.warning(
@@ -606,78 +642,56 @@ def _run_or_split(
                 raise_on_partial,
                 run,
                 profile,
+                limiter,
+                deadline,
             )
         )
     return _merge(parts)
 
 
-def _run_window(
-    index: int,
-    total: int,
-    bounds: tuple[datetime, datetime],
-    kql: str,
-    target: Target,
-    timeout: int,
-    cache: bool,
-    stop: threading.Event,
-    min_interval: timedelta | None = None,
-    raise_on_partial: bool = False,
-    run: BatchRun | None = None,
-    profile: bool = False,
-) -> pd.DataFrame:
-    """Run window ``index`` of ``total``: retry transient failures, split on a timeout.
-
-    See :func:`_attempt_window` and :func:`_run_or_split` for the details and the exceptions.
-    """
-    return _run_or_split(
-        f"{index}/{total}",
-        bounds,
-        kql,
-        target,
-        timeout,
-        cache,
-        stop,
-        min_interval,
-        raise_on_partial,
-        run,
-        profile,
-    )
-
-
 def _run_parallel(
-    jobs: list[Callable[[], pd.DataFrame]], max_workers: int, stop: threading.Event
+    jobs: list[Callable[[], pd.DataFrame]], limiter: _Concurrency, stop: threading.Event
 ) -> list[pd.DataFrame]:
-    """Run ``jobs`` on up to ``max_workers`` threads and return their results in job order.
+    """Run ``jobs`` on up to ``limiter.limit`` threads and return their results in job order.
 
-    Fail fast: when a job raises, ``stop`` is set, jobs not yet started are cancelled, running
-    ones are waited for, and the exception of the lowest-indexed failed job is raised. On
-    ``KeyboardInterrupt`` (or any other exception in the calling thread) the pending jobs are
-    cancelled and the exception re-raised without waiting; queries already sent run to
-    completion in their threads.
+    A job starts only when fewer than ``limiter.limit`` are running, and the limit can fall while
+    the batch runs (see :class:`_Concurrency`); the jobs running by then finish as usual.
+
+    Fail fast: as soon as a job raises, ``stop`` is set, jobs not yet started are cancelled and
+    the exception of the job that failed first is raised, without waiting for the
+    running ones (their queries run to completion in their threads). On ``KeyboardInterrupt``
+    (or any other exception in the calling thread) the pending jobs are cancelled and the
+    exception re-raised the same way.
     """
-    pool = ThreadPoolExecutor(max_workers=min(max_workers, len(jobs)), thread_name_prefix="snt")
+    pool = ThreadPoolExecutor(max_workers=min(limiter.limit, len(jobs)), thread_name_prefix="snt")
+    queue = deque(jobs)
     futures: list[Future[pd.DataFrame]] = []
+    running: set[Future[pd.DataFrame]] = set()
+    errors: list[BaseException | None] = []
     try:
-        futures = [pool.submit(in_current_context(job)) for job in jobs]
-        wait(futures, return_when=FIRST_EXCEPTION)
-        failed = any(not f.cancelled() and f.exception() is not None for f in futures if f.done())
-        if failed:
-            stop.set()
-            pool.shutdown(wait=True, cancel_futures=True)
-            logger.warning(
-                "A window failed; %d window(s) not yet started were cancelled",
-                sum(f.cancelled() for f in futures),
-            )
+        while queue or running:
+            while queue and len(running) < limiter.limit:
+                future = pool.submit(in_current_context(queue.popleft()))
+                futures.append(future)
+                running.add(future)
+            _, running = wait(running, return_when=FIRST_COMPLETED)
+            errors = [f.exception() for f in futures if f.done() and f.exception()]
+            if errors:
+                stop.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+                logger.warning(
+                    "A window failed; %d window(s) not yet started were cancelled",
+                    len(queue) + sum(f.cancelled() for f in futures),
+                )
+                break
     except BaseException:
         stop.set()
         pool.shutdown(wait=False, cancel_futures=True)
         logger.warning("Batch interrupted; pending windows are cancelled")
         raise
+    if errors:
+        raise errors[0]
     pool.shutdown()
-    for future in futures:  # lowest index first; all are finished or cancelled by now
-        error = None if future.cancelled() else future.exception()
-        if error is not None and not isinstance(error, _Stopped):
-            raise error
     return [future.result() for future in futures]
 
 
@@ -871,20 +885,28 @@ def exec_batch_query(
     target, connection, KQL and ``timeout``) is kept, however many there are, and the least
     recently run batch query is dropped first. Once a batch query succeeds, only the windows of
     that run are kept for it (not those of other ranges it was run over before). Partial windows
-    are not kept.
+    are not kept, nor is a window that ends less than 30 minutes before now, as the data of its
+    last minutes may still be arriving.
 
     By default the windows run one after another, oldest first. With ``max_workers`` above 1 the
     first window still runs alone (so a bad query or configuration fails once, and the client,
     credential and table-plan caches are warm), then the rest run in parallel on up to
     ``max_workers`` threads. The result order does not depend on which window finishes first.
-    The first failure stops the batch: windows not yet started are skipped, running ones are
-    waited for, and the error of the lowest-numbered failed window is raised.
+    The first failure stops the batch at once: windows not yet started are skipped and the error
+    of the window that failed first is raised without waiting for the running ones. Their queries
+    run to completion in the background, and what they finish later can still be cached (and a
+    timeout remembered) unless ``clear_cache()`` runs first.
 
     A window that fails with a transient error is retried up to 4 times: throttling (HTTP 429,
     "too many requests"), a connection that dropped before a response arrived (reset by peer,
     timed out, DNS), or HTTP 502/503. The wait is a random time between 0 and 2, 4, 8 and 16
-    seconds (full jitter, capped at 30 s), and a warning names the reason each time. After that
-    the window fails with an error that says it was retried. Other errors (bad KQL, HTTP
+    seconds (full jitter, capped at 30 s), and a warning names the reason each time. If the
+    service says how long to wait (a ``Retry-After`` header, in seconds or as an HTTP date), the
+    wait is that long instead, at most 300 s, plus 0 to 5 s of jitter. Each throttled attempt
+    also halves, down to 1, how many windows may start at once (``max_workers`` is the most) for
+    the rest of the batch, so a throttled batch slows down instead of keeping up the pressure;
+    the reduction is logged at INFO. After the retries the window fails with an error that says
+    it was retried. Other errors (bad KQL, HTTP
     401/403, a server-side timeout) are not retried. A connection that was reset or timed out
     after the attempt had already run for at least half of ``timeout`` was cut off for being too
     slow, not dropped by the network: it counts as a timeout and is not retried either; its
@@ -899,9 +921,15 @@ def exec_batch_query(
     Cached windows are reused, and the halves are cached like any window. With ``cache=True`` a
     window that timed out is also remembered (until ``clear_cache()``), so re-running the batch
     splits it at once instead of waiting for another timeout; ``cache=False`` tries every
-    window whole again.
+    window whole again. Splitting one window (all its halves, retries and waits included) has a
+    wall-clock budget of 4 times ``timeout``, counted from when the window started. Once it has
+    passed, a half that times out is not split further but fails like one below ``min_interval``
+    (a ``QueryTimeoutError`` naming that half); halves that do not time out still finish. The
+    budget caps how long a deep split tree can chain timeouts, so a batch that needed more
+    time than that fails instead of finishing: use a smaller ``interval`` or a larger
+    ``timeout``, and a re-run reuses the timeouts it remembered and the cached halves.
 
-    Window bounds reach the query in two ways:
+    Window bounds reach the query in three ways:
 
     * ``BatchStart`` and ``BatchEnd`` are defined as ``datetime`` values by ``let`` statements
       added in front of your KQL, so the query can use them. The window is half-open, so the
@@ -927,6 +955,12 @@ def exec_batch_query(
     wrong. For an average, ``summarize`` the sum and the count per window, re-aggregate both with
     ``"sum"``, then divide in pandas. Null keys are kept as their own group, as in KQL.
 
+    The window check is heuristic: it looks for the two comparisons in the text and cannot tell
+    whether they restrict every table the query reads. A ``union`` or ``join`` side that is not
+    itself filtered on the window (``union (A | where ...window...), B``) passes the check and
+    returns all of ``B`` once per window, so filter every side. Only the first result table is
+    kept; a query that returns several loses the others.
+
     Args:
         kql: The KQL query, a non-blank string. It must not begin with ``.`` on ADX (management
             commands cannot be windowed). Do not define ``BatchStart`` or ``BatchEnd`` yourself.
@@ -946,7 +980,8 @@ def exec_batch_query(
             cut into two halves that run one after another, oldest first, each with its own
             ``BatchStart``/``BatchEnd`` and API time range; a half that times out is cut again,
             and so on, until a half would be shorter than ``min_interval``, where the batch
-            fails and the error names the smallest window tried. Must be positive and not longer
+            fails and the error names the smallest window tried (it also fails once splitting
+            one window has run for 4 times ``timeout``, see above). Must be positive and not longer
             than ``interval``. Every split is logged at WARNING. With ``cache=True`` a window
             that timed out is remembered until ``clear_cache()``, so a re-run splits it at once.
             The result is the same as without splitting, as the halves are concatenated in time
@@ -1028,7 +1063,10 @@ def exec_batch_query(
             repeated or overlapping, ``agg_func`` is not a name or callable or is given without
             ``agg_column``, a named column is not in the result (checked after the first
             window, before the rest run), or any error ``exec_query`` raises for configuration
-            or the cost guard. It is also a ``ValueError``.
+            or the cost guard. It is also a ``ValueError``. If the aggregation of the merged rows
+            fails after the windows ran (for example keys of mixed types), the error also has
+            the merged, not aggregated DataFrame (with ``attrs`` as in Returns) as its
+            ``partial_data`` attribute, so the data of a long batch is not lost.
         PartialResultError: Only with ``raise_on_partial=True``, on Sentinel: a window's result
             was partial. The message names the window; ``partial_error`` and ``partial_data``
             are those of the window's error. Not retried.
@@ -1120,7 +1158,14 @@ def exec_batch_query(
         start_utc = end_utc - start if isinstance(start, timedelta) else _utc(start)
         if start_utc >= end_utc:
             raise ConfigurationError(f"start ({start_utc}) must be before end ({end_utc}).")
+        # Cheap bound first (an aligned grid has at least as many windows), so a tiny interval
+        # never builds a huge list.
         count = -((start_utc - end_utc) // interval)  # rounded up
+        aligned = isinstance(start, timedelta) and end is None
+        windows = (
+            _windows(start_utc, end_utc, interval, aligned=aligned) if count <= MAX_WINDOWS else []
+        )
+        count = max(count, len(windows))
         if count > MAX_WINDOWS:
             raise ConfigurationError(
                 f"interval ({interval}) cuts {start_utc} to {end_utc} into {count} windows; the "
@@ -1138,28 +1183,28 @@ def exec_batch_query(
             _warn_retention(kql, (start_utc, end_utc))
 
         # Relative to now: cut on a fixed grid so re-runs send the same windows and hit the cache.
-        aligned = isinstance(start, timedelta) and end is None
-        windows = _windows(start_utc, end_utc, interval, aligned=aligned)
         total = len(windows)
 
         cache = cache and not profile
         stop = threading.Event()
+        limiter = _Concurrency(max_workers)
         run = BatchRun(target, kql, timeout) if cache else None
+        settled = now - _INGESTION_LAG
         jobs = [
             partial(
-                _run_window,
-                index,
-                total,
+                _run_or_split,
+                f"{index}/{total}",
                 bounds,
                 kql,
                 target,
                 timeout,
-                cache,
+                cache and bounds[1] <= settled,
                 stop,
                 min_interval,
                 raise_on_partial,
                 run,
                 profile,
+                limiter,
             )
             for index, bounds in enumerate(windows, start=1)
         ]
@@ -1173,12 +1218,12 @@ def exec_batch_query(
             max_workers,
         )
         # The cost guard checks the first window sent; the others are the same query.
-        with batch_check(kql, _PREFIX_RE):
+        with batch_check(kql, BATCH_PREFIX_RE):
             results = [jobs[0]()]  # alone first: fails once on a bad query or config, warms caches
             if keys and len(results[0].columns):
                 _check_columns(results[0], keys + cols)  # before the remaining windows run
             if max_workers > 1 and total > 2:
-                results += _run_parallel(jobs[1:], max_workers, stop)
+                results += _run_parallel(jobs[1:], limiter, stop)
             else:
                 results += [job() for job in jobs[1:]]
         if run is not None:
@@ -1189,14 +1234,18 @@ def exec_batch_query(
         logger.info("Batch finished: %d windows, total rows=%d", total, len(merged))
         if keys and len(merged.columns):
             rows = len(merged)
-            merged = _aggregate(merged, keys, cols, agg_func)
+            try:
+                merged = _aggregate(merged, keys, cols, agg_func, log=logger)
+            except ConfigurationError as exc:
+                exc.partial_data = merged  # the windows ran: do not lose their rows
+                raise
             logger.info(
-                "Re-aggregated %d rows into %d by %s (%s of %s)",
+                "Re-aggregated %d rows into %d by %d key column(s) (%s of %d column(s))",
                 rows,
                 len(merged),
-                keys,
-                agg_func if isinstance(agg_func, str) else getattr(agg_func, "__name__", agg_func),
-                cols,
+                len(keys),
+                agg_name(agg_func),
+                len(cols),
             )
         _set_partial(merged, partial_windows)  # concat and groupby do not carry attrs reliably
         if partial_windows:

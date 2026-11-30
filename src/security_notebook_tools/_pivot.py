@@ -7,9 +7,10 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
-from ._batch import _DEFAULT_AGG, _agg_type, _names
+from ._agg import _DEFAULT_AGG, _agg_type, _names, agg_name
 from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._format import KQL_TYPES_ATTR, PIVOT_TOTALS_ATTR
@@ -107,7 +108,7 @@ def pivot_dataframe(
         index=index,
         pivot_columns=columns,
         values=values,
-        agg_func=agg_func if isinstance(agg_func, str) else getattr(agg_func, "__name__", None),
+        agg_func=agg_name(agg_func) if callable(agg_func) or isinstance(agg_func, str) else None,
         totals=totals,
         max_columns=max_columns,
     ) as call:
@@ -207,13 +208,9 @@ def pivot_dataframe(
                     else:
                         out = grouped[vals].agg(agg_func).reset_index()
             except Exception as exc:
-                name = (
-                    agg_func
-                    if isinstance(agg_func, str)
-                    else getattr(agg_func, "__name__", repr(agg_func))
-                )
                 raise ConfigurationError(
-                    f"Cannot aggregate {vals or 'row counts'} with {name!r} grouped by {by}: {exc}"
+                    f"Cannot aggregate {vals or 'row counts'} with {agg_name(agg_func)!r} "
+                    f"grouped by {by}: {exc}"
                 ) from exc
             return out
 
@@ -257,7 +254,10 @@ def pivot_dataframe(
                 extra[total_name(value)] = grand[col].iloc[0]
             first = {n: (_TOTAL if n == idx[0] else None) for n in idx}
             total_row = pd.DataFrame([{**first, **extra}], columns=list(out.columns))
+            index_dtypes = out[idx[1:]].dtypes
             out = pd.concat([out, total_row], ignore_index=True)
+            for name, dtype in index_dtypes.items():  # the null in the total row made them object
+                out[name] = out[name].astype(_with_nulls(dtype))
         result = _finish(out, idx, pairs, old, agg_func, total_columns, df)
         call.update(rows=len(result), columns=len(result.columns))
         return result
@@ -270,6 +270,15 @@ def _listable(value: Any, label: str) -> Any:
     raise ConfigurationError(f"{label} must be a column name or a list of names, got {value!r}.")
 
 
+def _with_nulls(dtype: Any) -> Any:
+    """``dtype``, or its nullable form if it is a NumPy integer or bool that cannot hold a null."""
+    if isinstance(dtype, np.dtype) and dtype.kind in "iu":
+        return f"{'UInt' if dtype.kind == 'u' else 'Int'}{dtype.itemsize * 8}"
+    if isinstance(dtype, np.dtype) and dtype.kind == "b":
+        return "boolean"
+    return dtype
+
+
 def _finish(
     out: pd.DataFrame,
     idx: list[str],
@@ -279,11 +288,12 @@ def _finish(
     total_columns: list[str],
     source: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Attach ``kql_types`` and ``pivot_totals`` to ``out``, and carry over the partial flags.
+    """Reset ``out.attrs`` to ``kql_types``, ``pivot_totals`` and the partial flags of ``source``.
 
     ``pairs`` maps each cell column to its source value. If ``total_columns`` is non-empty, the
     last row of ``out`` (if it has rows) is the total row.
     """
+    out.attrs = {}  # nothing of ``df``'s (render spec, profile, ...) describes the pivot
     types = {n: old[n] for n in idx if n in old}
     for name, value in pairs:
         kql_type = "long" if value is None else _agg_type(agg_func, old.get(value))
@@ -294,7 +304,6 @@ def _finish(
     for key in ("partial", "partial_windows"):
         if key in source.attrs:
             out.attrs[key] = copy.copy(source.attrs[key])
-    out.attrs.pop(PIVOT_TOTALS_ATTR, None)  # never inherit a stale one from ``df``
     if total_columns:
         out.attrs[PIVOT_TOTALS_ATTR] = {
             "columns": total_columns,

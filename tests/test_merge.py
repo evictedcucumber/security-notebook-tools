@@ -174,6 +174,28 @@ def test_all_empty_list_does_not_mutate_attrs():
     assert out.attrs[KQL_TYPES_ATTR] == {"K": "string", "V": "long"}
 
 
+@pytest.mark.parametrize(
+    "profiles",
+    [
+        [{"client_elapsed_seconds": 1.0}, {"client_elapsed_seconds": 2.0}],
+        [
+            [{"window_start": 2, "client_elapsed_seconds": 1.0}],
+            [{"window_start": 1, "client_elapsed_seconds": 2.0}],
+        ],
+        [{"client_elapsed_seconds": 1.0}, [{"window_start": 1}]],
+    ],
+    ids=["exec_query", "batch", "mixed"],
+)
+def test_profiled_frames_merge_without_mutating(profiles):
+    frames = [_frame({"K": ["a"], "V": [i]}, {"K": "string"}) for i in range(2)]
+    for frame, profile in zip(frames, profiles, strict=True):
+        frame.attrs["profile"] = profile
+    out = merge_dataframe(frames, "K", "V")
+    assert _rows(out) == [["a", 1]]
+    for frame, profile in zip(frames, profiles, strict=True):
+        assert frame.attrs["profile"] == profile
+
+
 @pytest.mark.parametrize("many", [False, True])
 def test_no_columns_returns_empty_copy(many):
     frame = pd.DataFrame()
@@ -291,7 +313,7 @@ def test_logs_info_line(df, caplog):
         merge_dataframe(df, "User", "N")
     records = [r for r in caplog.records if r.name == "security_notebook_tools.merge"]
     messages = [r.getMessage() for r in records if r.levelno == logging.INFO]
-    assert any(m.startswith("Merged 5 rows into 2 by ['User']") for m in messages)
+    assert any(m.startswith("Merged 5 rows into 2 by 1 key column(s)") for m in messages)
     # no row values in the log
     assert not any("Other" in m or "vwxyz" in m for m in messages)
 
@@ -311,3 +333,10 @@ def test_merge_carries_the_partial_flag():
     b.attrs["partial"] = True
     assert merge_dataframe(b, "K", "N").attrs["partial"] is True  # single-frame path
     assert merge_dataframe(_frame({"K": ["x"], "N": [1]}), "K", "N").attrs["partial"] is False
+
+
+def test_log_has_no_column_names(caplog):
+    df = _frame({"alice@example.com": ["x", "x"], "bob@example.com": [1, 2]})
+    with caplog.at_level(logging.INFO):
+        merge_dataframe(df, "alice@example.com", "bob@example.com")
+    assert "example.com" not in caplog.text
