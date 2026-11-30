@@ -9,4 +9,6 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .env
+.env.*
+!.env.example
 notebooks.log
