@@ -9,6 +9,7 @@ import requests
 from azure.core.credentials import AccessToken
 
 from security_notebook_tools import _tablepolicy as tp
+from security_notebook_tools._auth import account_key
 from security_notebook_tools._exceptions import (
     ConfigurationError,
     QueryConnectionError,
@@ -64,7 +65,7 @@ def _arm(tables=TABLES, functions=FUNCTIONS, customer_id=WS, table_pages=None):
         answers[url] = payload
     calls = []
 
-    def get_json(client, url):
+    def get_json(client, url, deadline=None):
         calls.append(url)
         return answers[url]
 
@@ -200,7 +201,7 @@ def test_malformed_responses_fail_closed(kwargs):
 def test_malformed_saved_search_fails_closed():
     original = _arm()
 
-    def get_json(client, url):
+    def get_json(client, url, deadline=None):
         if url == SEARCHES_URL:
             return {"value": ["not a dict"]}
         return original(client, url)
@@ -238,6 +239,61 @@ def test_cache_is_per_tenant_and_clearable(arm):
     assert len(arm.calls) == 9
 
 
+def test_cache_is_per_signed_in_account(arm, azure_profile):
+    tp.get_policy(RID, WS, mock.Mock())
+    tp.get_policy(RID, WS, mock.Mock())
+    assert len(arm.calls) == 3
+    azure_profile("bob@example.com")
+    tp.get_policy(RID, WS, mock.Mock())
+    assert len(arm.calls) == 6
+    azure_profile()  # back to the first account: its entry is still there
+    tp.get_policy(RID, WS, mock.Mock())
+    assert len(arm.calls) == 6
+
+
+def test_unknown_account_neither_reads_nor_writes_the_cache(arm, azure_profile):
+    tp.get_policy(RID, WS, mock.Mock())
+    azure_profile(None)
+    tp.get_policy(RID, WS, mock.Mock())
+    tp.get_policy(RID, WS, mock.Mock())
+    assert len(arm.calls) == 9  # fetched each time, although an entry exists for some account
+    assert len(tp._cache) == 1
+
+
+def test_unknown_account_does_not_remember_a_failure(arm, azure_profile):
+    azure_profile(None)
+    fail = mock.Mock(side_effect=QueryError("down"))
+    with mock.patch.object(tp, "_fetch_policy", fail):
+        for _ in range(2):
+            with pytest.raises(QueryError):
+                tp.get_policy(RID, WS, mock.Mock())
+    assert fail.call_count == 2
+    assert not tp._failures
+
+
+def test_failure_is_per_signed_in_account(arm, azure_profile):
+    fail = mock.Mock(side_effect=QueryError("down"))
+    with mock.patch.object(tp, "_fetch_policy", fail):
+        with pytest.raises(QueryError):
+            tp.get_policy(RID, WS, mock.Mock())
+        azure_profile("bob@example.com")
+        with pytest.raises(QueryError):
+            tp.get_policy(RID, WS, mock.Mock())
+    assert fail.call_count == 2
+
+
+def test_policy_fetched_across_an_account_switch_is_not_cached(arm, azure_profile):
+    real = tp._fetch_policy
+
+    def fetch(*args):
+        azure_profile("bob@example.com")
+        return real(*args)
+
+    with mock.patch.object(tp, "_fetch_policy", fetch):
+        tp.get_policy(RID, WS, mock.Mock())
+    assert not tp._cache
+
+
 def test_fetch_does_not_hold_the_cache_lock(arm):
     # A slow fetch for one workspace must not block cached reads for another.
     held = []
@@ -262,6 +318,65 @@ def test_policy_fetched_across_a_clear_is_not_cached(arm):
     with mock.patch.object(tp, "_fetch_policy", fetch):
         tp.get_policy(RID, WS, mock.Mock())
     assert not tp._cache
+
+
+def test_fetch_failure_is_cached_briefly_and_cleared(arm):
+    clock = [1000.0]
+    fail = mock.Mock(side_effect=QueryError("down"))
+    with mock.patch.object(tp.time, "monotonic", lambda: clock[0]):
+        with mock.patch.object(tp, "_fetch_policy", fail):
+            with pytest.raises(QueryError) as first:
+                tp.get_policy(RID, WS, mock.Mock())
+            assert "remembered" not in str(first.value)  # the live failure is not annotated
+            clock[0] += tp.FAILURE_TTL_SECONDS - 1
+            with pytest.raises(QueryError, match="Could not verify") as remembered:
+                tp.get_policy(RID, WS, mock.Mock())
+            assert fail.call_count == 1  # the queued caller did not fetch again
+            message = str(remembered.value)
+            assert f"less than {tp.FAILURE_TTL_SECONDS:g} s ago" in message
+            assert "remembered from a failed lookup" in message
+            assert "clear_cache() retries at once" in message
+            tp.clear_policy_cache()
+            with pytest.raises(QueryError):
+                tp.get_policy(RID, WS, mock.Mock())
+            assert fail.call_count == 2
+            clock[0] += tp.FAILURE_TTL_SECONDS + 1
+            with pytest.raises(QueryError):
+                tp.get_policy(RID, WS, mock.Mock())
+            assert fail.call_count == 3
+        clock[0] += tp.FAILURE_TTL_SECONDS + 1
+        with mock.patch.object(tp, "_get_json", _arm()):
+            assert tp.get_policy(RID, WS, mock.Mock())  # recovers once the fetch works
+
+
+def test_fetch_stops_at_the_total_deadline():
+    client = mock.MagicMock()
+    with (
+        mock.patch.object(tp, "FETCH_DEADLINE_SECONDS", -1.0),
+        mock.patch.object(tp, "_arm_client", return_value=client),
+        pytest.raises(QueryError, match="Could not verify.*took longer"),
+    ):
+        tp.get_policy(RID, WS, mock.Mock())
+    client.__enter__.return_value.send_request.assert_not_called()
+    assert not tp._cache
+
+
+def test_cache_age_counts_from_the_start_of_the_fetch(arm):
+    clock = [1000.0]
+    real = tp._fetch_policy
+
+    def slow_fetch(*args):
+        clock[0] += 100
+        return real(*args)
+
+    with (
+        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        mock.patch.object(tp, "_fetch_policy", slow_fetch),
+    ):
+        policy = tp.get_policy(RID, WS, mock.Mock())
+        assert policy.fetched_at == 1000.0
+        clock[0] = 1000.0 + tp.CACHE_TTL_SECONDS + 1
+        assert tp.get_policy(RID, WS, mock.Mock()) is not policy
 
 
 def test_next_link_must_stay_on_arm():
@@ -484,6 +599,11 @@ ALLOWED = [
     # a scalar `let` may be named like a keyword; only functions may not
     "let limit = 10; let top = 5; SigninLogs | take limit | take top",
     "let f = (limit:int) { SigninLogs | take limit }; f(3)",
+    # datetime and guid literals written without quotes
+    "SigninLogs | where TimeGenerated > datetime(2026-01-01T00:00:00Z) | take 1",
+    "SigninLogs | where A between (datetime(2026-01-01) .. datetime(2026-01-02 12:30:00.123Z))",
+    "SigninLogs | where OperationId == guid(74be27de-1e4e-49d9-b579-fe0b331d3642)",
+    "let from = datetime (2026-01-01T00:00:00.123+01:00); SigninLogs | where TimeGenerated > from",
 ]
 
 
@@ -867,6 +987,16 @@ REJECTED = [
     ("SigninLogs | as hint.materialized=_Im_Dns(1) t | join (t) on a", "_Im_Dns"),
     ("SigninLogs | extend as = 1 | join (Unknown) on a", "Unknown"),
     ("SigninLogs | where x as Unknown | join (Unknown) on a", "Unknown"),
+    # an unquoted literal does not hide what follows it or what is near it
+    ("SigninLogs | where A > datetime(2026-01-01T00:00:00Z) | union Basic_CL", "Basic_CL"),
+    (
+        "SigninLogs | where A == guid(74be27de-1e4e-49d9-b579-fe0b331d3642) | join Aux_CL on A",
+        "Aux_CL",
+    ),
+    ("print d = datetime(2026-01-01T00:00:00Z) | union Basic_CL", "Basic_CL"),
+    ("SigninLogs | where A > datetime(2026-01-01T00:00:00Z) | where search_x(1)", "search_x"),
+    ("SigninLogs | where A > datetime(2026-01-01T00:00:00Z) | search 'x'", "search"),
+    ("SigninLogs | where A > datetime(2026-01-01T00:00:00Z) | union *", "wildcard"),
 ]
 
 
@@ -1138,25 +1268,29 @@ def _window(kql, day=1):
 
 
 def _head():
-    from security_notebook_tools._batch import _PREFIX_RE
+    from security_notebook_tools._kql import BATCH_PREFIX_RE
 
-    return _PREFIX_RE
+    return BATCH_PREFIX_RE
 
 
 BATCH_KQL = "T | where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd"
 IDS = (RID, WS, None)
-BARE = TablePolicy(WS)  # a policy that carries no fetch time: the pass dates from now
+
+
+def _bare():
+    """A policy with no fetch time (the pass dates from now), read as the signed-in account."""
+    return TablePolicy(WS, account=account_key())
 
 
 def test_batch_checked_is_false_outside_a_batch():
-    tp.note_batch_checked(_window(BATCH_KQL), *IDS, BARE)  # no scope: nothing recorded
+    tp.note_batch_checked(_window(BATCH_KQL), *IDS, _bare())  # no scope: nothing recorded
     assert not tp.batch_checked(_window(BATCH_KQL), *IDS)
 
 
 def test_batch_check_skips_later_windows_only_after_a_pass():
     with tp.batch_check(BATCH_KQL, _head()):
         assert not tp.batch_checked(_window(BATCH_KQL, 1), *IDS)
-        tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, BARE)
+        tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, _bare())
         assert tp.batch_checked(_window(BATCH_KQL, 2), *IDS)
         assert tp.batch_checked(_window(BATCH_KQL, 1), RID.upper(), WS.upper(), None)
     assert not tp.batch_checked(_window(BATCH_KQL, 2), *IDS)  # the scope ended
@@ -1172,7 +1306,7 @@ def test_batch_check_skips_later_windows_only_after_a_pass():
 )
 def test_batch_check_holds_only_for_the_workspace_it_passed(ids):
     with tp.batch_check(BATCH_KQL, _head()):
-        tp.note_batch_checked(_window(BATCH_KQL), *IDS, BARE)
+        tp.note_batch_checked(_window(BATCH_KQL), *IDS, _bare())
         assert not tp.batch_checked(_window(BATCH_KQL, 2), *ids)
 
 
@@ -1195,8 +1329,8 @@ def test_batch_check_holds_only_for_the_workspace_it_passed(ids):
 )
 def test_batch_check_does_not_cover_other_text(kql):
     with tp.batch_check(BATCH_KQL, _head()):
-        tp.note_batch_checked(_window(BATCH_KQL), *IDS, BARE)
-        tp.note_batch_checked(kql, *IDS, BARE)  # not a window: nothing recorded for it either
+        tp.note_batch_checked(_window(BATCH_KQL), *IDS, _bare())
+        tp.note_batch_checked(kql, *IDS, _bare())  # not a window: nothing recorded for it either
         assert not tp.batch_checked(kql, *IDS)
 
 
@@ -1206,13 +1340,15 @@ def test_batch_pass_lapses_after_the_policy_ttl():
         mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
         tp.batch_check(BATCH_KQL, _head()),
     ):
-        tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, BARE)
+        tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, _bare())
         clock[0] += tp.CACHE_TTL_SECONDS - 1
         assert tp.batch_checked(_window(BATCH_KQL, 2), *IDS)
         clock[0] += 1  # the pass is now CACHE_TTL_SECONDS old: the full guard runs again
         assert not tp.batch_checked(_window(BATCH_KQL, 3), *IDS)
         assert not tp.batch_checked(_window(BATCH_KQL, 4), *IDS)  # and stays unchecked ...
-        tp.note_batch_checked(_window(BATCH_KQL, 3), *IDS, BARE)  # ... until a new pass is recorded
+        tp.note_batch_checked(
+            _window(BATCH_KQL, 3), *IDS, _bare()
+        )  # ... until a new pass is recorded
         assert tp.batch_checked(_window(BATCH_KQL, 4), *IDS)
         clock[0] += tp.CACHE_TTL_SECONDS
         assert not tp.batch_checked(_window(BATCH_KQL, 5), *IDS)
@@ -1304,3 +1440,157 @@ def test_spaced_hyphenated_operator_is_a_call_not_the_operator(policy, first, su
 
 def test_every_part_of_a_hyphenated_operator_is_reserved():
     assert {suffix for _, suffix in HYPHENATED} <= tp._RESERVED_WORDS
+
+
+# --- sign-in failures, replayed failures, pruning, and the batch pass's account ------------------
+
+
+def _sign_in_failures():
+    from azure.core.exceptions import ClientAuthenticationError
+    from azure.identity import CredentialUnavailableError
+
+    http = QueryError("HTTP 401 from Azure Resource Manager")
+    http.status_code = 401
+    forbidden = QueryError("HTTP 403 from Azure Resource Manager")
+    forbidden.status_code = 403
+    return [
+        CredentialUnavailableError("no az"),
+        ClientAuthenticationError("expired"),
+        http,
+        forbidden,
+    ]
+
+
+@pytest.mark.parametrize("failure", _sign_in_failures(), ids=lambda f: type(f).__name__)
+def test_a_sign_in_failure_is_not_remembered(arm, failure):
+    fail = mock.Mock(side_effect=failure)
+    with mock.patch.object(tp, "_fetch_policy", fail):
+        for _ in range(2):
+            with pytest.raises(QueryError, match="Could not verify") as error:
+                tp.get_policy(RID, WS, mock.Mock())
+            assert "remembered" not in str(error.value)
+    assert fail.call_count == 2
+    assert not tp._failures
+
+
+def test_a_new_login_by_the_same_user_is_tried_at_once(arm):
+    from azure.identity import CredentialUnavailableError
+
+    fail = mock.Mock(side_effect=CredentialUnavailableError("not logged in"))
+    with mock.patch.object(tp, "_fetch_policy", fail), pytest.raises(QueryError):
+        tp.get_policy(RID, WS, mock.Mock())
+    assert tp.get_policy(RID, WS, mock.Mock())  # the same account, logged in again
+
+
+def test_a_non_200_answer_from_arm_carries_its_status():
+    client = mock.Mock()
+    client.send_request.return_value = mock.Mock(status_code=403)
+    with pytest.raises(QueryError, match="HTTP 403") as error:
+        tp._get_json(client, TABLES_URL)
+    assert error.value.status_code == 403
+
+
+def test_a_403_from_arm_is_not_remembered():
+    response = mock.Mock(status_code=403)
+    with mock.patch.object(tp, "_arm_client") as client:
+        client.return_value.__enter__.return_value.send_request.return_value = response
+        for _ in range(2):
+            with pytest.raises(QueryError, match="Could not verify.*HTTP 403"):
+                tp.get_policy(RID, WS, mock.Mock())
+        assert client.return_value.__enter__.return_value.send_request.call_count == 2
+    assert not tp._failures
+
+
+def test_other_http_failures_are_still_remembered(arm):
+    error = QueryError("HTTP 500 from Azure Resource Manager")
+    error.status_code = 500
+    fail = mock.Mock(side_effect=error)
+    with mock.patch.object(tp, "_fetch_policy", fail):
+        for _ in range(2):
+            with pytest.raises(QueryError):
+                tp.get_policy(RID, WS, mock.Mock())
+    assert fail.call_count == 1
+
+
+def test_a_remembered_unexpected_failure_chains_the_original_error(arm):
+    original = RuntimeError("boom")
+    fail = mock.Mock(side_effect=original)
+    with mock.patch.object(tp, "_fetch_policy", fail):
+        with pytest.raises(QueryError, match="traceback is chained") as first:
+            tp.get_policy(RID, WS, mock.Mock())
+        with pytest.raises(QueryError, match="traceback is chained") as again:
+            tp.get_policy(RID, WS, mock.Mock())
+    assert first.value.__cause__ is original
+    assert again.value.__cause__ is original
+    assert "remembered" in str(again.value)
+    assert fail.call_count == 1
+
+
+def test_storing_a_failure_prunes_the_expired_ones_and_their_locks(arm):
+    clock = [1000.0]
+    rids = [RID.replace("sentinel-ws", name) for name in ("one-ws", "two-ws", "three-ws")]
+    fail = mock.Mock(side_effect=QueryError("down"))
+    with (
+        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        mock.patch.object(tp, "_fetch_policy", fail),
+    ):
+        for rid in rids[:2]:
+            with pytest.raises(QueryError):
+                tp.get_policy(rid, WS, mock.Mock())
+        assert len(tp._failures) == 2
+        clock[0] += tp.FAILURE_TTL_SECONDS
+        with pytest.raises(QueryError):
+            tp.get_policy(rids[2], WS, mock.Mock())
+    assert [key[0] for key in tp._failures] == [rids[2].lower()]
+    locked = {key[0] for key in tp._key_locks}
+    assert rids[2].lower() in locked
+    assert not locked & {rids[0].lower(), rids[1].lower()}
+
+
+def test_pruning_keeps_the_lock_of_a_key_that_has_a_cached_policy(arm):
+    clock = [1000.0]
+    other = RID.replace("sentinel-ws", "other-ws")
+    fail = mock.Mock(side_effect=QueryError("down"))
+    with mock.patch.object(tp.time, "monotonic", lambda: clock[0]):
+        with mock.patch.object(tp, "_fetch_policy", fail), pytest.raises(QueryError):
+            tp.get_policy(RID, WS, mock.Mock())
+        clock[0] += tp.FAILURE_TTL_SECONDS
+        tp.get_policy(RID, WS, mock.Mock())  # works again: cached under the same key
+        with mock.patch.object(tp, "_fetch_policy", fail), pytest.raises(QueryError):
+            tp.get_policy(other, WS, mock.Mock())  # this store prunes the first failure
+    assert [key[0] for key in tp._failures] == [other.lower()]
+    assert RID.lower() in {key[0] for key in tp._key_locks}
+
+
+def test_the_policy_carries_the_account_it_was_read_for(arm, azure_profile):
+    policy = tp.get_policy(RID, WS, mock.Mock())
+    assert policy.account == tp.account_key()
+    azure_profile("bob@example.com")
+    assert tp.get_policy(RID, WS, mock.Mock()).account == tp.account_key()
+
+
+def test_a_policy_fetched_across_an_account_switch_carries_no_account(arm, azure_profile):
+    real = tp._fetch_policy
+
+    def fetch(*args):
+        azure_profile("bob@example.com")
+        return real(*args)
+
+    with mock.patch.object(tp, "_fetch_policy", fetch):
+        assert tp.get_policy(RID, WS, mock.Mock()).account is None
+
+
+def test_a_batch_pass_is_recorded_for_the_account_read_before_the_check(arm, azure_profile):
+    with tp.batch_check(BATCH_KQL, _head()):
+        policy = tp.get_policy(RID, WS, mock.Mock())  # read as alice
+        azure_profile("bob@example.com")  # the sign-in changes after the check
+        tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, policy)
+        assert not tp.batch_checked(_window(BATCH_KQL, 2), *IDS)  # bob has not passed
+        azure_profile()
+        assert tp.batch_checked(_window(BATCH_KQL, 2), *IDS)  # alice has
+
+
+def test_no_batch_pass_is_recorded_without_an_account(arm):
+    with tp.batch_check(BATCH_KQL, _head()):
+        tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, TablePolicy(WS))
+        assert not tp.batch_checked(_window(BATCH_KQL, 2), *IDS)

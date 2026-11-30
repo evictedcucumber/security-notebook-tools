@@ -36,7 +36,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from azure.core import PipelineClient
-from azure.core.exceptions import AzureError, ServiceRequestError, ServiceResponseError
+from azure.core.exceptions import (
+    AzureError,
+    ClientAuthenticationError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
 from azure.core.pipeline.policies import (
     BearerTokenCredentialPolicy,
     HeadersPolicy,
@@ -45,8 +50,9 @@ from azure.core.pipeline.policies import (
     UserAgentPolicy,
 )
 from azure.core.rest import HttpRequest
-from azure.identity import AzureCliCredential
+from azure.identity import AzureCliCredential, CredentialUnavailableError
 
+from ._auth import account_key
 from ._errors import describe_network_error, is_network_error, log_unexpected
 from ._exceptions import ConfigurationError, QueryConnectionError, QueryError
 from ._kql import (
@@ -81,6 +87,8 @@ CACHE_TTL_SECONDS = 300.0
 _CONNECT_TIMEOUT = 10
 _READ_TIMEOUT = 30
 _MAX_PAGES = 100
+FETCH_DEADLINE_SECONDS = 60.0
+FAILURE_TTL_SECONDS = 10.0
 _LOGGED_TABLES = 20
 _ANALYTICS = "analytics"
 
@@ -167,6 +175,9 @@ class TablePolicy:
             Used only for a warning; it never takes part in the cost guard.
         fetched_at: ``time.monotonic()`` when :func:`get_policy` read this policy from ARM, or
             ``None`` if it was not read by it (tests). Dates a batch's one-time guard pass.
+        account: The signed-in account's key (see :func:`account_key`) read before the policy was
+            fetched, or ``None`` if it was unknown or changed meanwhile. A batch's one-time guard
+            pass is recorded for this account only.
     """
 
     customer_id: str
@@ -174,6 +185,7 @@ class TablePolicy:
     functions: dict[str, str] = field(default_factory=dict)
     retention: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
     fetched_at: float | None = field(default=None, compare=False)
+    account: str | None = field(default=None, compare=False)
 
 
 def _days(value: object) -> int | None:
@@ -204,11 +216,19 @@ def _arm_client(credential: AzureCliCredential) -> PipelineClient:
         )
 
 
-def _get_json(client: PipelineClient, url: str) -> dict[str, Any]:
+def _get_json(client: PipelineClient, url: str, deadline: float | None = None) -> dict[str, Any]:
     """GET ``url`` and return the JSON object, with timeouts. Raises on any non-200 answer.
+
+    ``deadline`` is a ``time.monotonic()`` instant after which no request is started; the read
+    timeout is capped to the time left.
 
     Only the method, host and path are logged, never the query string.
     """
+    remaining = _CONNECT_TIMEOUT + _READ_TIMEOUT
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise QueryError(f"reading table plans took longer than {FETCH_DEADLINE_SECONDS:g}s")
     parts = urlsplit(url)
     with dependency_call(
         logger,
@@ -221,11 +241,13 @@ def _get_json(client: PipelineClient, url: str) -> dict[str, Any]:
         response = client.send_request(
             HttpRequest("GET", url),
             connection_timeout=_CONNECT_TIMEOUT,
-            read_timeout=_READ_TIMEOUT,
+            read_timeout=min(_READ_TIMEOUT, remaining),
         )
         call["status"] = response.status_code
         if response.status_code != 200:
-            raise QueryError(f"HTTP {response.status_code} from Azure Resource Manager")
+            error = QueryError(f"HTTP {response.status_code} from Azure Resource Manager")
+            error.status_code = response.status_code  # lets get_policy tell sign-in failures apart
+            raise error
         data = json.loads(response.content)
         if not isinstance(data, dict):
             raise QueryError("unexpected response from Azure Resource Manager (not a JSON object)")
@@ -248,14 +270,19 @@ def _check_next_link(link: str) -> str:
     return link
 
 
-def _get_all(client: PipelineClient, url: str, stats: dict[str, int] | None = None) -> list[Any]:
+def _get_all(
+    client: PipelineClient,
+    url: str,
+    stats: dict[str, int] | None = None,
+    deadline: float | None = None,
+) -> list[Any]:
     """Return the ``value`` items of every page of a list call, following ``nextLink``.
 
     If ``stats`` is given, its ``"pages"`` count is increased by one for every page read.
     """
     items: list[Any] = []
     for _ in range(_MAX_PAGES):
-        page = _get_json(client, url)
+        page = _get_json(client, url, deadline)
         if stats is not None:
             stats["pages"] = stats.get("pages", 0) + 1
         value = page.get("value")
@@ -286,14 +313,21 @@ def _fetch_policy(
 ) -> TablePolicy:
     """Read the workspace, its tables and its saved functions from ARM into a policy.
 
-    ``stats`` receives the number of list pages read (see :func:`_get_all`).
+    ``stats`` receives the number of list pages read (see :func:`_get_all`). No request starts
+    after :data:`FETCH_DEADLINE_SECONDS`; the fetch then fails with ``QueryError``.
     """
+    deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     base = f"{ARM_BASE_URL}{resource_id}"
     with _arm_client(credential) as client:
-        workspace = _get_json(client, f"{base}?api-version={WORKSPACE_API_VERSION}")
-        tables = _get_all(client, f"{base}/tables?api-version={TABLES_API_VERSION}", stats)
+        workspace = _get_json(client, f"{base}?api-version={WORKSPACE_API_VERSION}", deadline)
+        tables = _get_all(
+            client, f"{base}/tables?api-version={TABLES_API_VERSION}", stats, deadline
+        )
         searches = _get_all(
-            client, f"{base}/savedSearches?api-version={SAVED_SEARCHES_API_VERSION}", stats
+            client,
+            f"{base}/savedSearches?api-version={SAVED_SEARCHES_API_VERSION}",
+            stats,
+            deadline,
         )
 
     customer_id = _props(workspace, "workspace").get("customerId")
@@ -333,9 +367,16 @@ def _fetch_policy(
 
 # --- Cache -------------------------------------------------------------------------------------
 
-_cache: dict[tuple[str, str | None], tuple[float, TablePolicy]] = {}
+# Keys are (resource ID, tenant, signed-in account hash): a different account may lack read access.
+_PolicyKey = tuple[str, str | None, str | None]
+_cache: dict[_PolicyKey, tuple[float, TablePolicy]] = {}
 _lock = threading.Lock()  # guards _cache, _key_locks and _generation
-_key_locks: dict[tuple[str, str | None], threading.Lock] = {}  # one fetch at a time per workspace
+_key_locks: dict[_PolicyKey, threading.Lock] = {}  # one fetch at a time per workspace and account
+# Recent fetch failures per workspace: (monotonic time, error type, message, cause). Callers
+# queued behind a failed fetch re-raise it for FAILURE_TTL_SECONDS instead of repeating the
+# fetch. Credential and sign-in failures are not kept (see _is_auth_failure).
+_failures: dict[_PolicyKey, tuple[float, type[QueryError], str, BaseException | None]] = {}
+_AUTH_STATUS = (401, 403)
 _generation = 0  # bumped by clear_policy_cache so a fetch in flight is not stored after it
 
 
@@ -345,7 +386,32 @@ def clear_policy_cache() -> None:
     with _lock:
         logger.debug("Clearing %d cached table policy(ies)", len(_cache))
         _cache.clear()
+        _failures.clear()
         _generation += 1
+
+
+def _is_auth_failure(exc: BaseException) -> bool:
+    """Whether ``exc`` is a credential or sign-in failure (HTTP 401, 403) that a re-login fixes."""
+    return isinstance(exc, CredentialUnavailableError | ClientAuthenticationError) or (
+        getattr(exc, "status_code", None) in _AUTH_STATUS
+    )
+
+
+def _prune_failures(now: float) -> None:
+    """Drop the expired remembered failures and the idle fetch locks of keys with no entry left.
+
+    Call with ``_lock`` held.
+    """
+    for key in [k for k, failure in _failures.items() if now - failure[0] >= FAILURE_TTL_SECONDS]:
+        del _failures[key]
+        lock = _key_locks.get(key)
+        if lock is not None and key not in _cache and not lock.locked():
+            del _key_locks[key]
+
+
+def _account_unchanged(account: str | None) -> bool:
+    """Whether the signed-in account is still the known ``account`` (so a fetch may be stored)."""
+    return account is not None and account_key() == account
 
 
 def get_policy(
@@ -356,8 +422,16 @@ def get_policy(
 ) -> TablePolicy:
     """Return the verified table policy for a workspace, cached for five minutes.
 
-    The cache is keyed by resource ID (case-insensitive) and tenant, and expires after
-    :data:`CACHE_TTL_SECONDS` because table plans can change. The workspace's ``customerId`` is
+    The cache is keyed by resource ID (case-insensitive), tenant and the signed-in Azure CLI
+    account (see :func:`account_key`), because another account may lack read access. If the
+    account is unknown the cache is neither read nor written, so every call fetches. An entry
+    expires after :data:`CACHE_TTL_SECONDS`, counted from the start of the fetch. A table moved
+    from Analytics to Basic can therefore still be treated as Analytics for up to that long
+    (``clear_cache()`` drops it at once). A failed fetch is remembered for
+    :data:`FAILURE_TTL_SECONDS`, so queued callers fail fast with the same error (its message
+    says it was remembered, and it chains the original error), except a credential or sign-in
+    failure (``CredentialUnavailableError``, ``ClientAuthenticationError``, HTTP 401 or 403),
+    which is not, so a new ``az login`` is tried at once. The workspace's ``customerId`` is
     compared with ``workspace_id`` on every call, cached or not.
 
     Args:
@@ -376,22 +450,31 @@ def get_policy(
         QueryError: The tiers could not be verified (network, authorisation or parse error).
             The query must not be sent. A network failure raises ``QueryConnectionError``.
     """
-    key = (resource_id.lower(), tenant_id)
+    account = account_key()
+    key = (resource_id.lower(), tenant_id, account)
     workspace = mask_name(resource_id.rsplit("/", 1)[-1])  # not the subscription or group
     with _lock:
         key_lock = _key_locks.setdefault(key, threading.Lock())
     # Only callers for the same workspace wait for a fetch; _lock is never held across it.
     with key_lock:
         with _lock:
-            cached = _cache.get(key)
+            cached = _cache.get(key) if account is not None else None
+            failed = _failures.get(key) if account is not None else None
             generation = _generation
         if cached is not None and time.monotonic() - cached[0] < CACHE_TTL_SECONDS:
             logger.debug("Reusing cached table policy for workspace %s", workspace)
             policy = cached[1]
+        elif failed is not None and time.monotonic() - failed[0] < FAILURE_TTL_SECONDS:
+            logger.debug("Reusing recent table policy failure for workspace %s", workspace)
+            raise failed[1](
+                f"{failed[2]} (This error was remembered from a failed lookup less than "
+                f"{FAILURE_TTL_SECONDS:g} s ago; clear_cache() retries at once.)"
+            ) from failed[3]
         else:
             logger.info("Reading table plans and functions for workspace %s", workspace)
             logger.debug("Reading table plans from ARM resource_id=%s", resource_id)
             stats = {"pages": 0}
+            fetched = time.monotonic()
             try:
                 with dependency_call(logger, "ARM table policy fetch", workspace=workspace) as call:
                     policy = _fetch_policy(resource_id, credential, stats)
@@ -423,12 +506,21 @@ def get_policy(
                 )
                 if not known:
                     mark_failure_logged(failure)
+                with _lock:
+                    now = time.monotonic()
+                    _prune_failures(now)
+                    if (
+                        generation == _generation
+                        and _account_unchanged(account)
+                        and not _is_auth_failure(exc)
+                    ):
+                        _failures[key] = (now, type(failure), str(failure), exc)
                 raise failure from exc
-            fetched = time.monotonic()
-            policy = replace(policy, fetched_at=fetched)
+            unchanged = _account_unchanged(account)
+            policy = replace(policy, fetched_at=fetched, account=account if unchanged else None)
             with _lock:
-                if generation == _generation:  # not cleared while fetching
-                    _cache[key] = (fetched, policy)
+                if generation == _generation and unchanged:
+                    _cache[key] = (fetched, policy)  # not cleared or re-signed-in while fetching
     if workspace_id is not None and policy.customer_id.lower() != workspace_id.lower():
         raise ConfigurationError(
             f"$SENTINEL_WORKSPACE_ID ({mask_id(workspace_id)}) does not match the workspace "
@@ -508,8 +600,8 @@ class _BatchCheck:
 
     kql: str
     head: re.Pattern[str]
-    # workspace -> monotonic time its table policy was fetched when the guard last passed
-    passed: dict[tuple[str, str, str | None], float] = field(default_factory=dict)
+    # (workspace, account) -> monotonic time its table policy was fetched when the guard last passed
+    passed: dict[tuple, float] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def is_window(self, kql: str) -> bool:
@@ -548,9 +640,14 @@ def batch_check(kql: str, head: re.Pattern[str]) -> Iterator[None]:
         _batch.reset(token)
 
 
-def _batch_key(resource_id: str, workspace_id: str | None, tenant_id: str | None) -> tuple:
-    """The workspace a batch's check holds for (case-insensitive, like :func:`get_policy`)."""
-    return (resource_id.lower(), workspace_id and workspace_id.lower(), tenant_id)
+def _batch_key(
+    resource_id: str, workspace_id: str | None, tenant_id: str | None, account: str | None
+) -> tuple:
+    """The workspace and account a batch's check holds for (like :func:`get_policy`'s key).
+
+    The account is None when it is unknown, and then no pass is recorded or found.
+    """
+    return (resource_id.lower(), workspace_id and workspace_id.lower(), tenant_id, account)
 
 
 def batch_checked(
@@ -566,7 +663,9 @@ def batch_checked(
     scope = _batch.get()
     if scope is None or not scope.is_window(kql):
         return False
-    key = _batch_key(resource_id, workspace_id, tenant_id)
+    key = _batch_key(resource_id, workspace_id, tenant_id, account_key())
+    if key[-1] is None:
+        return False
     with scope.lock:
         since = scope.passed.get(key)
         if since is not None and not 0 <= time.monotonic() - since < CACHE_TTL_SECONDS:
@@ -592,15 +691,20 @@ def note_batch_checked(
     for text that is not one of the batch's windows. The pass is dated from when ``policy`` was
     fetched (``policy.fetched_at``, now if it carries none), not from the shared cache, so a
     concurrent refresh or ``clear_cache()`` cannot extend it: it never outlives the policy it
-    was checked against by more than :data:`CACHE_TTL_SECONDS` in total.
+    was checked against by more than :data:`CACHE_TTL_SECONDS` in total. The pass is recorded
+    for ``policy.account``, the account read before the check, never for the one signed in when
+    the check ended; with no such account nothing is recorded.
     """
     scope = _batch.get()
-    if scope is not None and scope.is_window(kql):
+    if scope is None or not scope.is_window(kql):
+        return
+    key = _batch_key(resource_id, workspace_id, tenant_id, policy.account)
+    if key[-1] is not None:
         now = time.monotonic()
         stamp = policy.fetched_at
         fetched = min(now, stamp) if isinstance(stamp, float) else now
         with scope.lock:
-            scope.passed[_batch_key(resource_id, workspace_id, tenant_id)] = fetched
+            scope.passed[key] = fetched
 
 
 def retention_notice(
