@@ -805,6 +805,7 @@ class _Analyzer:
         # parameters or an alias of a function, "" for anything else.
         self.lets: list[tuple[int, int, str, str, list[tuple[str, bool]] | None]] = []
         self.noncall: set[int] = set()  # identifiers before "(" that are not function calls
+        self.call_opens: set[int] = set()  # "(" of function calls (see `open_bracket`)
         self.plugins: set[int] = set()  # evaluate plugin names (checked against ALLOWED_PLUGINS)
         self.pattern: set[int] = set()  # "(" of graph-match patterns: not sub-queries
         self.has_body = False
@@ -905,6 +906,17 @@ class _Analyzer:
             raise _reject(
                 f"cannot tell what data source {t.text!r} is; the query cannot be analysed safely."
             )
+
+    def check_operand(self, j: int) -> None:
+        """Rule (c) for an operand: the first name inside any leading "(" is the source.
+
+        ``union withsource=hash((U))`` looks like a call of ``hash`` but is a parameter and the
+        operand ``(U)``, so the bracket rule, which exempts a lone name in a scalar position,
+        is not relied on here.
+        """
+        while self.p(j, "("):
+            j += 1
+        self.check_source(j)
 
     def check_call(self, i: int, t: Token) -> None:
         """Every ``name(`` must be a built-in KQL function, a keyword or a `let` function.
@@ -1107,6 +1119,7 @@ class _Analyzer:
                 kind = "nostmt"
             elif self.is_bound(prev.text) or not prev.is_kw(*_TABULAR_ARG_CALLS, *_PAREN_KEYWORDS):
                 kind = "call"
+                self.call_opens.add(i)
         # every group has its own scope, so a `let` inside it is not visible after the closer
         self.scopes.append(set())
         self.sigs.append({})
@@ -1190,7 +1203,8 @@ class _Analyzer:
                 return False
             callee = self.tok(opener - 1)
             builtin = (
-                callee is not None
+                opener in self.call_opens
+                and callee is not None
                 and callee.kind == "id"
                 and not callee.quoted
                 and is_builtin_call(callee.text)
@@ -1232,7 +1246,7 @@ class _Analyzer:
     @staticmethod
     def reserved(name: Token) -> None:
         """Refuse to bind a name that the tokenizer reads as a literal (see _LITERAL_WORDS)."""
-        if name.low in _LITERAL_WORDS:
+        if name.text in _LITERAL_WORDS:
             raise _reject(
                 f"{name.text!r} cannot be used as the name of a `let` or a parameter: it is read "
                 "as a literal, so the query cannot be analysed safely."
@@ -1358,7 +1372,7 @@ class _Analyzer:
                 raise _reject(self._wildcard(""))
             if t.is_p("("):
                 close = self.match(j)
-                self.check_source(j + 1)
+                self.check_operand(j + 1)
                 depth = 0
                 for k in range(j, close):
                     depth += self.t[k].is_p("(", "[", "{") - self.t[k].is_p(")", "]", "}")
@@ -1399,7 +1413,7 @@ class _Analyzer:
         if t is None:
             raise _reject(f"`{self.t[i].text}` has no operand.")
         if t.is_p("("):
-            self.check_source(j + 1)
+            self.check_operand(j + 1)
         elif t.kind == "id":
             self.check_source(j)
         else:
@@ -1422,7 +1436,7 @@ class _Analyzer:
             )
         self.plugins.add(j)
         if plugin.text in _LOOKUP_PLUGINS and self.p(j + 1, "("):
-            self.check_source(j + 2)
+            self.check_operand(j + 2)
 
     def do_invoke(self, i: int) -> None:
         target = self.tok(i + 1)
@@ -1487,6 +1501,8 @@ class _Analyzer:
 
     def check_branch_start(self, j: int) -> None:
         """The first token of a sub-query without its own source: an operator or a table."""
+        while self.p(j, "("):  # `partition by c ((U))`: see check_operand
+            j += 1
         t = self.tok(j)
         if t is None or t.is_p(")", "}"):
             return
@@ -1583,10 +1599,9 @@ class _Analyzer:
             return
         start = withs[0] + 1
         for m in [*[x for x in spots if x > withs[0] and self.t[x].is_p(",")], end]:
-            first = self.tok(start)
-            if first is None or start >= m:
+            if self.tok(start) is None or start >= m:
                 raise _reject("cannot parse `make-graph`: expected `<table> on <column>`.")
-            self.check_source(start + 1 if first.is_p("(") else start)
+            self.check_operand(start)
             start = m + 1
 
     def do_graph_match(self, k: int) -> None:

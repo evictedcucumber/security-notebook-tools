@@ -78,7 +78,8 @@ even as a `let` value; a single string in square brackets that is an array eleme
 parentheses in a scalar expression (`extend r = (Bytes) / 2`, `where (IsAdmin)`), which counts
 as the bare name; and a column passed to a scalar parameter of a `let` function
 (`let norm = (s:string) { tolower(s) }; T | extend u = norm(UserPrincipalName)`).
-`let f = view (x:int) { ... }` works like a function `let`, and its body is checked.
+`let f = view (x:int) { ... }` works like a function `let`, and its body is checked. A nested
+`(` ends a `dynamic(...)` literal, so `['T']` in `dynamic([(['T'] | count)])` is a table name.
 
 **How it works.** Basic, Auxiliary and Sentinel data lake tables bill per GB scanned, and the Log
 Analytics query API cannot refuse them, so a Sentinel query may only read tables on the **Analytics** plan
@@ -133,12 +134,13 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      whose name is a KQL keyword or operator, or any part of a hyphenated operator (`take`,
      `project`, `keep`, `kv`, `away` ...). Scalar and tabular `let`s may use such names
      (`let limit = 10`);
-   - a `let` or a parameter named `dynamic`, `datetime` or `guid`, which could make a literal
-     read as a call; and a call of a `view` that is not written `view (...) { ... }`;
+   - a `let` or a parameter named `dynamic`, `datetime` or `guid` (lower case), which could make
+     a literal read as a call; and a call of a `view` that is not written `view (...) { ... }`;
    - a tabular source that is not a `let`-bound name or an Analytics table. Sources are the
      start of every statement (other than `let`, `set`, `declare`, `alias`, `pattern`,
-     `restrict`), the value of `let x =`, `union`/`join`/`lookup` operands, the first name
-     inside `(` or `{` when followed by `|`, `)` or `}` (subqueries, `materialize()`,
+     `restrict`), the value of `let x =`, `union`/`join`/`lookup` operands (the first name inside
+     any number of leading `(`), the first name inside `(` or `{` when followed by `|`, `)`,
+     `}` or `;` (subqueries, function bodies, `materialize()`,
      `toscalar()`, `view()`, `x in (T)`), every element that starts with a name in an `in`,
      `!in`, `in~`, `!in~`, `has_any` or `has_all` list (so a column reference there, as in
      `x in (colA, "b")`, is rejected unless `let`-bound), sub-queries of `partition`, `fork`,
@@ -159,8 +161,9 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
    - text it cannot analyse with certainty (unterminated strings, control characters or line
      separators anywhere, non-ASCII characters outside strings and comments, a name glued to a
      number such as `10AuxT`, unbalanced brackets, no query body, a `datetime(...)` or
-     `guid(...)` that is not a literal and whose contents hold a quote, backtick, `~`, `;`,
-     `|`, `//` or a line break, which could hide code from the guard).
+     `guid(...)` that is not a literal and whose contents, other than a single plain string or a
+     name, hold a quote, backtick, `~`, `;`, `|`, `//` or a line break, which could hide code
+     from the guard).
 
 
 **Azure Resource Graph.** `arg("").<table>` is allowed as a table source everywhere a source is

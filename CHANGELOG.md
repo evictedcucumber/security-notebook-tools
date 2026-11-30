@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Breaking
+
+- The KQL tokenizer, for both targets, refuses a `datetime(...)` or `guid(...)` that is not a
+  literal and whose contents, other than a single plain string or a name, contain a quote,
+  backtick, `~`, `;`, `|`, `//` or a line break (`datetime(\n2024-01-01\n)`,
+  `datetime(2024-01-01 // c\n)`), since such a body could hide code from the cost guard. It
+  raises `ConfigurationError`; these used to be accepted.
+- The Sentinel cost guard refuses a `let` or function parameter named `dynamic`, `datetime` or
+  `guid` (lower case), which could otherwise make a literal read as a call.
+
 ### Fixed
 
 - The Sentinel cost guard no longer rejects a single string in square brackets that is an array
@@ -25,12 +35,6 @@
 
 - The Sentinel cost guard now checks the first statement of a `let` function body that ends in
   `;` (`let f = () { Unknown; }; f()`), which it used to skip.
-- The KQL tokenizer refuses a `datetime(...)` or `guid(...)` that is not a literal and whose
-  contents are neither a name nor a single string but contain a quote, backtick, `~`, `;`, `|`,
-  `//` or a line break, since such a body could hide code from the cost guard. Valid KQL never
-  has one.
-- The Sentinel cost guard refuses a `let` or function parameter named `dynamic`, `datetime` or
-  `guid`, which could otherwise make a literal read as a call.
 
 ### Docs
 

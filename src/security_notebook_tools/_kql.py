@@ -49,14 +49,16 @@ _GUID_BODY = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
 # must match in full and ")". No blanks, comments or nesting inside; anything else falls back to
 # the ordinary scan.
 _LITERAL_CALL = rf"(?:datetime[ \t]*\({_DATETIME_BODY}\)|guid[ \t]*\({_GUID_BODY}\))"
+# The string literals: verbatim, then quoted, each with the optional obfuscation prefix.
+_STRING = (
+    r"[hH]?@\"(?:[^\"\r\n]|\"\")*\"|[hH]?@'(?:[^'\r\n]|'')*'"
+    r"|[hH]?\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|[hH]?'(?:\\[^\r\n]|[^'\\\r\n])*'"
+)
 # What ``_refuse_hiding_literal`` looks at: the text between ``datetime`` or ``guid`` and the first
 # ``)`` after it, a plain string literal (which the scan reads correctly), and the characters
 # that make a body able to hide code.
 _CALL_BODY = re.compile(r"[ \t\r\n]*\(([^)]*)")
-_SIMPLE_STRING = re.compile(
-    r"\s*[hH]?(?:@\"(?:[^\"\r\n]|\"\")*\"|@'(?:[^'\r\n]|'')*'"
-    r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')\s*"
-)
+_SIMPLE_STRING = re.compile(rf"\s*(?:{_STRING})\s*")
 _HIDING = re.compile(r"[\"'`~;|\r\n]|//")
 # Words after which ``['x']`` is a name or an operand (a column, a table, a function) and never
 # an index: operators, clause words and keywords. Case-sensitive, like the service.
@@ -75,8 +77,7 @@ _TOKEN = re.compile(
     r"(?P<ws>[ \t\r\n]+)"
     r"|(?P<comment>//[^\r\n]*)"
     r"|(?P<ml>(?s:```.*?```|~~~.*?~~~))"
-    r"|(?P<str>[hH]?@\"(?:[^\"\r\n]|\"\")*\"|[hH]?@'(?:[^'\r\n]|'')*'"
-    r"|[hH]?\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|[hH]?'(?:\\[^\r\n]|[^'\\\r\n])*')"
+    rf"|(?P<str>{_STRING})"
     r"|(?P<bad>@?[\"']|@[hH][\"']|```|~~~)"
     rf"|(?P<lit>{_LITERAL_CALL})"
     r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
@@ -423,13 +424,29 @@ def tokenize(kql: str) -> list[Token]:
             i += 3
         else:
             if tok.is_p("(", "[", "{"):
-                opens_literal = tok.is_p("(") and bool(tokens) and tokens[-1].is_kw("dynamic")
-                in_dynamic.append(opens_literal or bool(in_dynamic and in_dynamic[-1]))
+                # A "(" ends the literal, so a name inside a call or sub-query within it
+                # (`dynamic([toscalar(['T'] | count)])`) is still a name.
+                inherited = tok.is_p("[", "{") and bool(in_dynamic and in_dynamic[-1])
+                in_dynamic.append(inherited or (tok.is_p("(") and _is_dynamic_literal(tokens)))
             elif tok.is_p(")", "]", "}") and in_dynamic:
                 in_dynamic.pop()
             tokens.append(tok)
             i += 1
     return tokens
+
+
+def _is_dynamic_literal(tokens: list[Token]) -> bool:
+    """True if ``tokens`` end with the word ``dynamic`` that opens a literal, not a name.
+
+    A ``dynamic`` after a dot (``x.dynamic``) or as the value of a ``union`` / ``join`` /
+    ``lookup`` parameter (``withsource=dynamic``) is an ordinary name.
+    """
+    return (
+        bool(tokens)
+        and tokens[-1].is_kw("dynamic")
+        and not (len(tokens) > 1 and tokens[-2].is_p("."))
+        and not _after_operator_params(tokens)
+    )
 
 
 def _indexes(tokens: list[Token], in_dynamic: bool) -> bool:
@@ -472,8 +489,6 @@ def _after_operator_params(tokens: list[Token]) -> bool:
         if before.kind not in ("id", "num", "str"):
             return False
         j = k - 1  # the value of an earlier parameter
-        if j >= 1 and tokens[j - 1].is_p("-", "+"):
-            j -= 1
     return False
 
 

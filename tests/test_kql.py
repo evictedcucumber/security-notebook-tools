@@ -63,6 +63,14 @@ def test_escaped_identifiers():
         "T | extend b = dynamic(1) | union ['A']",
         "T | extend b = dynamic(1 | union ['A'])",
         "x.['A']",
+        # a "(" ends the dynamic literal, so a name inside it is still a name
+        "print dynamic([toscalar(['A'] | count)])",
+        "print dynamic([(['A'] | count)])",
+        "print dynamic([1, (['A'])])",
+        "union withsource=dynamic ((['A']))",
+        "union withsource=dynamic (['A'])",
+        "T | join kind=inner hint.remote=dynamic (['A']) on x",
+        "T | extend a = x.dynamic(['A'])",
     ],
 )
 def test_a_string_in_brackets_is_a_name_wherever_a_name_can_stand(text):
