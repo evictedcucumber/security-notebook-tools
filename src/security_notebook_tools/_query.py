@@ -799,7 +799,9 @@ def exec_query(
     ``let`` variable assigned from one of those. Comments and string literals are ignored.
     This is a heuristic: a filter it cannot see, such as one inside a stored function or saved
     query, is not detected, so the 1-day default is applied on top of it. Pass ``timespan``
-    explicitly in that case.
+    explicitly in that case. The filter may be anywhere, even in one ``let`` statement or a
+    ``join`` subquery: it counts for the whole query, so the other tables it reads are not
+    bounded by the 1-day default. Filter every table the query reads, or pass ``timespan``.
 
     Caching: results are kept in memory for up to 32 distinct queries (the least recently used
     is dropped) and 512 MiB in total, keyed by target, connection settings, exact KQL text,

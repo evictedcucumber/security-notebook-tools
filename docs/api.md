@@ -141,6 +141,13 @@ This is a heuristic. A filter it cannot see, such as one inside a stored functio
 query, is not detected, so the 1-day default is applied on top of it. Pass `timespan`
 explicitly in that case.
 
+The filter can be anywhere in the query, including in a `let` statement or a `join` or `union`
+subquery, and it switches the default off for the whole query. In
+`let recent = SigninLogs | where TimeGenerated > ago(7d); AuditLogs | join recent on Id`, no
+API time range is sent, so `AuditLogs` is read over its whole retention. Filter every table the
+query reads, or pass `timespan`. The default is not applied in that case either, because it would
+silently cut a longer lookback in a `let` (such as `ago(14d)`) to one day.
+
 ### Returns
 
 The first result table as a `pandas.DataFrame`, or an empty DataFrame if the query returned no
@@ -490,7 +497,9 @@ boundary row once. This is checked on both targets before any query is sent: bot
 must appear (outside comments and strings) as conditions of a `where`, not under `or`, inside a
 function call such as `not(...)` or in another operator such as `extend`, and any other comparison of `BatchStart` or
 `BatchEnd` (`>`, `<=`, `==`, `!=`, `between`, or the wrong variable) is rejected, as is defining
-either name yourself. Other uses, such as `extend WindowStart = BatchStart`, are fine. On Sentinel
+either name yourself. Other uses, such as `extend WindowStart = BatchStart`, are fine. The check
+needs the two comparisons only once, so when the query reads several tables (in `let` statements,
+a `join` or a `union`), filter each of them; on ADX nothing else bounds the tables you don't. On Sentinel
 each window is also sent as the API time range, so the 1-day default and the "set in query" rules
 of `exec_query` do not apply. The Sentinel cost guard applies to every window. The windows differ
 only in `BatchStart` and `BatchEnd`, so it checks the query, and reads the table plans, once for

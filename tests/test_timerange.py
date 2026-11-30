@@ -22,6 +22,8 @@ from security_notebook_tools._timerange import (
         "SigninLogs | where UserPrincipalName == 'a' and TimeGenerated > ago(1d)",
         "T | join (U | where TimeGenerated > ago(1d)) on Id",
         "let lookback = ago(2d);\nAuditLogs | where ActivityDateTime > lookback",
+        # A filter in one let counts for the whole query, as in the portal (see docs/api.md).
+        "let recent = SigninLogs | where TimeGenerated > ago(7d);\nAuditLogs | join recent on Id",
     ],
 )
 def test_detects_time_filter(kql):

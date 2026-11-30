@@ -99,6 +99,9 @@ def has_time_filter(kql: str) -> bool:
 
     ``let`` variables assigned from a time function (``let start = ago(1d);``) count too.
     This is a text heuristic: filters inside stored functions or saved queries are not seen.
+    A filter anywhere counts, even one in a ``let`` or ``join`` subquery that bounds only one
+    of the tables read, as in the portal; applying the one-day default instead would silently
+    cut a longer lookback set in such a subquery.
     """
     # Comments and string literals are removed so text like `where Msg == "TimeGenerated"`
     # doesn't count as a time filter.

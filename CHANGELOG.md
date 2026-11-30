@@ -30,6 +30,13 @@
 - The Sentinel cost guard refuses a `let` or function parameter named `dynamic`, `datetime` or
   `guid`, which could otherwise make a literal read as a call.
 
+### Docs
+
+- The time-range rules now say that a time filter anywhere in the query, including one in a
+  `let` statement or a `join` subquery, counts as "set in query" for the whole query, so other
+  tables it reads are not bounded by the 1-day default. The `exec_query` docs say why, and the
+  `exec_batch_query` docs say to filter every table on `BatchStart` and `BatchEnd`.
+
 ## 13.1.0 - 2026-11-30
 
 ### Added
