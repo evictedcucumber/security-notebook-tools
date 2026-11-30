@@ -11,19 +11,20 @@ Version 12.1.0. MIT licence.
 ## Layout
 
 - `src/security_notebook_tools/`: the package. Every module is private (`_query.py`, `_batch.py`,
-  `_pivot.py`, `_merge.py`, `_log.py`, `_config.py`, `_timerange.py`, `_sentinel.py`, `_adx.py`,
-  `_auth.py`, `_exceptions.py`, `_errors.py`, `_kql.py`, `_tablepolicy.py`, `_format.py`,
-  `_render.py`, `_profile.py`, `_profile_render.py`).
+  `_agg.py`, `_pivot.py`, `_merge.py`, `_log.py`, `_config.py`, `_timerange.py`, `_sentinel.py`,
+  `_adx.py`, `_auth.py`, `_exceptions.py`, `_errors.py`, `_kql.py`, `_tablepolicy.py`, `_format.py`,
+  `_render.py`, `_profile.py`, `_profile_render.py`, `_compare.py`, `_error_display.py`).
 - `_kql.py` (tokenizer) and `_tablepolicy.py` (ARM table-plan check) are the cost guard: Sentinel
   queries may only read Analytics-plan tables. They fail closed; treat any loosening as a
   security change and add a regression test for every bypass.
 - Public API is only what `__init__.py` lists in `__all__`: `exec_query`, `exec_query_file`,
-  `exec_batch_query`, `format_dataframe`, `format_dataframe_by`, `render_dataframe`,
-  `pivot_dataframe`, `merge_dataframe`, `clear_cache` (plus `__version__`).
+  `exec_query_runs`, `exec_batch_query`, `compare_performance`, `format_dataframe`,
+  `format_dataframe_by`, `render_dataframe`, `pivot_dataframe`, `merge_dataframe`, `clear_cache`
+  (plus `__version__`).
   `tests/test_query.py::test_public_surface` pins it; changing the API means
   updating that test deliberately.
-- `tests/`: pytest. `docs/`: `api.md`, `notebook-setup.md`. `.vscode/`, `.env.example`: workspace
-  config for this repo.
+- `tests/`: pytest. `docs/`: `api.md`, `logging.md`, `cost-guard.md`, `notebook-setup.md`.
+  `.vscode/`, `.env.example`: workspace config for this repo.
 
 ## Commands
 
@@ -62,7 +63,8 @@ Flakes only see git-tracked files; `git add` new files before relying on `nix de
 ## Keeping docs in sync
 
 When the public API changes, update in the same change: `README.md`, `docs/api.md`,
-the `__init__.py` module docstring, and `CHANGELOG.md`. Do not commit unless asked.
+the `__init__.py` module docstring, and `CHANGELOG.md`. Do not commit unless asked; the release
+commit before a merge into `main` is part of a merge you were asked for (see Versioning).
 
 ## Versioning
 
@@ -86,6 +88,7 @@ the same commit (`chore(release): bump version to X.Y.Z`):
 - `src/security_notebook_tools/__init__.py` (`__version__`)
 - `README.md` and `docs/notebook-setup.md` (install pin `@vX.Y.Z`)
 - `docs/api.md` (`__version__` examples) and the `Version` line in this file
+  (`tests/test_version.py` enforces the copies)
 
 A merge into `main` is a release: when merging a branch whose `Unreleased` section has entries,
 add the release commit to that branch first, without asking. Feature-branch commits never bump.
