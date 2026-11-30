@@ -23,6 +23,8 @@
 
 ### Security
 
+- The Sentinel cost guard now checks the first statement of a `let` function body that ends in
+  `;` (`let f = () { Unknown; }; f()`), which it used to skip.
 - The KQL tokenizer refuses a `datetime(...)` or `guid(...)` that is not a literal and whose
   contents are neither a name nor a single string but contain a quote, backtick, `~`, `;`, `|`,
   `//` or a line break, since such a body could hide code from the cost guard. Valid KQL never

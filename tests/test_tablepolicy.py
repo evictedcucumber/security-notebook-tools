@@ -666,6 +666,8 @@ ALLOWED = [
     # a parameterised view
     "let f = view (x:int) { SigninLogs | take x }; f(3)",
     "let v = view () { SigninLogs }; v | take 1",
+    "let f = () { SigninLogs; }; f()",
+    "let f = () { SigninLogs ; AuditLogs }; f()",
     "let v = view () { SigninLogs }; v() | take 1",
     "let f = view (x:int) { let g = view (y:int) { SigninLogs | take y }; g(x) }; f(1)",
     # a long query with all of these
@@ -1220,6 +1222,11 @@ REJECTED = [
     ("let datetime = 1; SigninLogs", "'datetime'"),
     ("let guid = 1; SigninLogs", "'guid'"),
     ("let f = (dynamic:(*)) { dynamic | count }; f(SigninLogs)", "'dynamic'"),
+    # a statement ends with `;` as well as `|`: the first one in a body is checked too
+    ("let f = () { Unknown; }; f()", "Unknown"),
+    ("let f = () { Aux_CL; }; f()", "Aux_CL"),
+    ("let f = () { Aux_CL ; SigninLogs }; f()", "Aux_CL"),
+    ("let f = () { let a = 1; Aux_CL; SigninLogs }; f()", "Aux_CL"),
     # a group with a pipe is a sub-query, however deep the lone name is
     ("SigninLogs | extend r = ((Unknown) | count)", "Unknown"),
     ("SigninLogs | where ((Unknown) | count) > 0", "Unknown"),

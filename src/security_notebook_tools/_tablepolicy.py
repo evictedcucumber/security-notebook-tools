@@ -1124,7 +1124,7 @@ class _Analyzer:
             return
         if second is None:
             return
-        follows = ("|",) if kind == "call" else ("|", ")", "}")
+        follows = ("|",) if kind == "call" else ("|", ")", "}", ";")
         if second.is_p(*follows):
             if kind == "group" and second.is_p(")") and self.scalar_group(i):
                 return  # `(Bytes) / 2`: a column; a restricted name was rejected by its own rule
