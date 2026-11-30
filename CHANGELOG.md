@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The Sentinel cost guard no longer rejects a single string in square brackets that is an array
+  element in `dynamic(...)`, a `datatable` row or an index (`dynamic(["C:\\Windows"])`,
+  `datatable(a:string)[""]`). In name positions (`union T, ['My Table']`) it is still an
+  escaped name and is checked. ADX accepts these forms too.
+- The Sentinel cost guard no longer rejects a lone name in parentheses in a scalar expression
+  (`extend r = (Bytes) / 2`, `where (IsAdmin)`). After `in`, `has_any` and the like, in
+  `toscalar()`/`materialize()`, as a `let` value and as an operand it is still checked as a table.
+- The Sentinel cost guard no longer rejects a column passed to a scalar parameter of a `let`
+  function (`let norm = (s:string) { tolower(s) }; T | extend u = norm(UserPrincipalName)`).
+  Tabular parameters still need a `let`-bound name or an Analytics table.
+- The Sentinel cost guard no longer rejects `h"..."`, `h'...'` and `h@"..."` obfuscated strings
+  as a `let` value (`let key = h"secret"`).
+- The Sentinel cost guard no longer rejects a call to a parameterised view
+  (`let f = view (x:int) { ... }; f(3)`); it is treated like a function `let` and its body is
+  checked. A view not written `view (...) { ... }` and an alias of a function still cannot be
+  called.
+
+### Security
+
+- The KQL tokenizer refuses a `datetime(...)` or `guid(...)` that is not a literal and whose
+  contents are neither a name nor a single string but contain a quote, backtick, `~`, `;`, `|`,
+  `//` or a line break, since such a body could hide code from the cost guard. Valid KQL never
+  has one.
+- The Sentinel cost guard refuses a `let` or function parameter named `dynamic`, `datetime` or
+  `guid`, which could otherwise make a literal read as a call.
+
 ## 13.1.0 - 2026-11-30
 
 ### Added

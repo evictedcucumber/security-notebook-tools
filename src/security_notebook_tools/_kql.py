@@ -29,9 +29,9 @@ BATCH_PREFIX_RE = re.compile(rf"let BatchStart = {_STAMP}; let BatchEnd = {_STAM
 # instead of using backslash escapes; multi-line strings (``` ... ``` and ~~~ ... ~~~) have no
 # escapes at all. Plain quoted strings may not span lines. ``bad`` matches an opening quote that
 # no string alternative could close, and ``@h"`` (an ordering of the obfuscated-string prefix
-# whose escape rules are unclear). The ``h`` prefix of ``h"..."`` is read as an identifier
-# followed by an ordinary string, which is equivalent for scanning. A number takes only a valid
-# literal suffix (``1d``, ``10min``, ``0x1F``, ``1e3``); ``tokenize`` refuses an identifier
+# whose escape rules are unclear). An ``h`` or ``H`` glued to the opening quote (``h"..."``,
+# ``h@"..."``) is the obfuscated-string prefix and is part of the string. A number takes only a
+# valid literal suffix (``1d``, ``10min``, ``0x1F``, ``1e3``); ``tokenize`` refuses an identifier
 # glued to a number (``10AuxT``), because the service might read it differently. The one
 # exception is ``lit``, a ``datetime(...)`` or ``guid(...)`` call with a strict unquoted body
 # (``_LITERAL_CALL``); it is tried before ``ident``.
@@ -49,12 +49,34 @@ _GUID_BODY = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
 # must match in full and ")". No blanks, comments or nesting inside; anything else falls back to
 # the ordinary scan.
 _LITERAL_CALL = rf"(?:datetime[ \t]*\({_DATETIME_BODY}\)|guid[ \t]*\({_GUID_BODY}\))"
+# What ``_refuse_hiding_literal`` looks at: the text between ``datetime`` or ``guid`` and the first
+# ``)`` after it, a plain string literal (which the scan reads correctly), and the characters
+# that make a body able to hide code.
+_CALL_BODY = re.compile(r"[ \t\r\n]*\(([^)]*)")
+_SIMPLE_STRING = re.compile(
+    r"\s*[hH]?(?:@\"(?:[^\"\r\n]|\"\")*\"|@'(?:[^'\r\n]|'')*'"
+    r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')\s*"
+)
+_HIDING = re.compile(r"[\"'`~;|\r\n]|//")
+# Words after which ``['x']`` is a name or an operand (a column, a table, a function) and never
+# an index: operators, clause words and keywords. Case-sensitive, like the service.
+_NAME_WORDS = frozenset(
+    """
+    where filter project away keep rename reorder extend summarize by distinct take limit top
+    nested hitters sort order asc desc join lookup union on with as in has_any has_all let set
+    declare alias pattern restrict print datatable range evaluate invoke mv expand apply
+    mvexpand mvapply parse kv make series graph match shortest paths mark components render
+    sample serialize partition fork facet scan reduce consume count getschema materialize
+    toscalar view of to from step and or not then else between contains has startswith endswith
+    matches regex
+    """.split()  # noqa: SIM905 (a word list is easier to maintain than many quoted strings)
+)
 _TOKEN = re.compile(
     r"(?P<ws>[ \t\r\n]+)"
     r"|(?P<comment>//[^\r\n]*)"
     r"|(?P<ml>(?s:```.*?```|~~~.*?~~~))"
-    r"|(?P<str>@\"(?:[^\"\r\n]|\"\")*\"|@'(?:[^'\r\n]|'')*'"
-    r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
+    r"|(?P<str>[hH]?@\"(?:[^\"\r\n]|\"\")*\"|[hH]?@'(?:[^'\r\n]|'')*'"
+    r"|[hH]?\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|[hH]?'(?:\\[^\r\n]|[^'\\\r\n])*')"
     r"|(?P<bad>@?[\"']|@[hH][\"']|```|~~~)"
     rf"|(?P<lit>{_LITERAL_CALL})"
     r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
@@ -286,8 +308,32 @@ def _scan(kql: str, *, strict: bool) -> Iterator[tuple[str, str]]:
                 f"The KQL contains an unterminated string literal at offset {pos}, so it cannot "
                 "be analysed safely (quoted strings may not span lines). The query was not sent."
             )
-        yield kind, match.group()
-        pos = match.end()
+        text = match.group()
+        if strict and kind == "ident" and text in ("datetime", "guid"):
+            _refuse_hiding_literal(kql, pos + len(text), text)
+        yield kind, text
+        pos += len(text)
+
+
+def _refuse_hiding_literal(kql: str, pos: int, word: str) -> None:
+    """Refuse a ``datetime(...)`` / ``guid(...)`` whose body could hide code from the scan.
+
+    The call is not a literal of the exact shape of ``_LITERAL_CALL``, so it is scanned as code.
+    That is harmless unless the body, up to the first ``)``, opens something the service might
+    read differently: a string or comment (``datetime(1 ```)``), a statement end or a pipe. A
+    plain string (``datetime("2024-01-01")``) is fine, and so is a body with none of these
+    (``datetime(x)``).
+    """
+    match = _CALL_BODY.match(kql, pos)
+    if match is None:
+        return
+    body = match.group(1)
+    if _SIMPLE_STRING.fullmatch(body) or not _HIDING.search(body):
+        return
+    raise ConfigurationError(
+        f"The KQL contains a `{word}(...)` whose contents cannot be analysed safely (offset "
+        f"{pos}). The query was not sent."
+    )
 
 
 def strip_noise(kql: str) -> str:
@@ -303,7 +349,9 @@ def tokenize(kql: str) -> list[Token]:
 
     String literals become ``"str"`` tokens holding their inner text. A string literal that is
     the only thing between ``[`` and ``]`` is an escaped identifier (``['My Table']``) and is
-    returned as a quoted ``"id"`` token instead. ``datetime(2026-01-01T00:00:00Z)`` and
+    returned as a quoted ``"id"`` token instead, unless the brackets are clearly not a name (see
+    :func:`_indexes`): ``Props['key']``, ``datatable(a:string)['x']``, ``dynamic(['x'])``.
+    ``datetime(2026-01-01T00:00:00Z)`` and
     ``guid(74be27de-1e4e-49d9-b579-fe0b331d3642)`` (a strictly matching unquoted body, see
     ``_LITERAL_CALL``) give the tokens of ``datetime("2026-01-01T00:00:00Z")``: the name, ``(``,
     a ``"str"`` token and ``)``.
@@ -343,7 +391,8 @@ def tokenize(kql: str) -> list[Token]:
         elif kind == "ml":
             raw.append(Token("str", text[3:-3], raw=text, spaced=gap))
         elif kind == "str":
-            literal = text[2:-1] if text[0] == "@" else text[1:-1]
+            body = text[1:] if text[0] in "hH" else text  # without the obfuscation prefix
+            literal = body[2:-1] if body[0] == "@" else body[1:-1]
             raw.append(Token("str", literal, raw=text, spaced=gap))
         elif kind == "ident":
             raw.append(Token("id", text, spaced=gap))
@@ -353,10 +402,17 @@ def tokenize(kql: str) -> list[Token]:
             raw.append(Token("p", text, spaced=gap))
         gap = False
     tokens: list[Token] = []
+    in_dynamic: list[bool] = []  # one flag per open bracket: inside a dynamic(...) literal?
     i = 0
     while i < len(raw):
         tok = raw[i]
-        if tok.is_p("[") and i + 2 < len(raw) and raw[i + 1].kind == "str" and raw[i + 2].is_p("]"):
+        if (
+            tok.is_p("[")
+            and i + 2 < len(raw)
+            and raw[i + 1].kind == "str"
+            and raw[i + 2].is_p("]")
+            and not _indexes(tokens, bool(in_dynamic and in_dynamic[-1]))
+        ):
             name = raw[i + 1].text
             if not name or any(c in name for c in "\\\"'`~\n"):
                 raise ConfigurationError(
@@ -366,9 +422,59 @@ def tokenize(kql: str) -> list[Token]:
             tokens.append(Token("id", name, quoted=True, spaced=tok.spaced))
             i += 3
         else:
+            if tok.is_p("(", "[", "{"):
+                opens_literal = tok.is_p("(") and bool(tokens) and tokens[-1].is_kw("dynamic")
+                in_dynamic.append(opens_literal or bool(in_dynamic and in_dynamic[-1]))
+            elif tok.is_p(")", "]", "}") and in_dynamic:
+                in_dynamic.pop()
             tokens.append(tok)
             i += 1
     return tokens
+
+
+def _indexes(tokens: list[Token], in_dynamic: bool) -> bool:
+    """True if a bracketed string after ``tokens`` is a value, not an escaped name.
+
+    ``[...]`` holding one string is an escaped name (``['My Table']``) wherever a name can
+    stand, and a value in three places: an element of a ``dynamic(...)`` literal (right after
+    ``( [ , :``), an index after a value (``Props['key']``, ``f(x)['key']``, ``x['a']['b']``,
+    ``"abc"['k']``) and the row of a ``datatable(...)['x']``. Anything unsure stays a name, which
+    is checked as one. After a word from :data:`_NAME_WORDS`, or after the parameters of
+    ``union`` / ``join`` / ``lookup`` (``kind=inner ['T']``), the brackets are a name or an
+    operand; after any other word they index a column or variable. A table operand that is
+    mistaken for an index is still refused: the Sentinel guard rejects a bare ``[`` where an
+    operand must stand, and :func:`forbidden_construct` finds a call through it.
+    """
+    prev = tokens[-1] if tokens else None
+    if prev is None:
+        return False
+    if in_dynamic:
+        return prev.is_p("(", "[", ",", ":")
+    if prev.kind == "str" or prev.is_p(")", "]"):
+        return True
+    if prev.kind != "id":
+        return False
+    return prev.quoted or not (prev.text in _NAME_WORDS or _after_operator_params(tokens))
+
+
+def _after_operator_params(tokens: list[Token]) -> bool:
+    """True if ``tokens`` end with ``union|join|lookup`` and ``name = value`` parameters."""
+    j = len(tokens) - 1  # the last parameter's value
+    while j >= 2 and tokens[j - 1].is_p("=") and tokens[j - 2].kind == "id":
+        k = j - 2
+        while k >= 2 and tokens[k - 1].is_p(".") and tokens[k - 2].kind == "id":
+            k -= 2  # hint.remote
+        if k == 0:
+            return False
+        before = tokens[k - 1]
+        if before.is_kw("union", "join", "lookup"):
+            return True
+        if before.kind not in ("id", "num", "str"):
+            return False
+        j = k - 1  # the value of an earlier parameter
+        if j >= 1 and tokens[j - 1].is_p("-", "+"):
+            j -= 1
+    return False
 
 
 def skip_params(tokens: list[Token], j: int) -> tuple[int, set[int]]:
@@ -434,6 +540,14 @@ def forbidden_construct(tokens: list[Token], *, adx: bool) -> str | None:
     """
     calls = ADX_CALLS if adx else SENTINEL_CALLS
     for i, tok in enumerate(tokens):
+        if (
+            tok.is_p("[")
+            and i + 3 < len(tokens)
+            and tokens[i + 1].kind == "str"
+            and tokens[i + 2].is_p("]")
+            and tokens[i + 3].is_p("(")
+        ):  # an escaped name that `tokenize` kept as a string, called
+            return f"a call through the escaped name ['{tokens[i + 1].text}']"
         if tok.kind != "id":
             continue
         followed_by_paren = i + 1 < len(tokens) and tokens[i + 1].is_p("(")

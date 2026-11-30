@@ -72,7 +72,13 @@ and ordinary `evaluate` plugins such as `bag_unpack`, `pivot` and `narrow`. Name
 only inside string literals or comments are ignored.
 
 Unquoted `datetime(2026-01-01T00:00:00Z)` and `guid(...)` literals are accepted and analysed like
-the quoted forms.
+the quoted forms. Also read as literals, not names: `h"..."`, `h'...'` and `h@"..."` strings,
+even as a `let` value; a single string in square brackets that is an array element in
+`dynamic(["C:\\Windows"])`, a `datatable` row or an index (`Props['key']`); a lone name in
+parentheses in a scalar expression (`extend r = (Bytes) / 2`, `where (IsAdmin)`), which counts
+as the bare name; and a column passed to a scalar parameter of a `let` function
+(`let norm = (s:string) { tolower(s) }; T | extend u = norm(UserPrincipalName)`).
+`let f = view (x:int) { ... }` works like a function `let`, and its body is checked.
 
 **How it works.** Basic, Auxiliary and Sentinel data lake tables bill per GB scanned, and the Log
 Analytics query API cannot refuse them, so a Sentinel query may only read tables on the **Analytics** plan
@@ -118,13 +124,17 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      function and not a function defined with `let f = (...) { ... }` that is in scope.** This
      rejects saved functions and the built-in Sentinel parsers (`_Im_*`, `_ASim_*`, which are
      not saved searches) and `_GetWatchlist()`. The target of `invoke` must be a `let`
-     function; a lone name passed to one must be `let`-bound or an Analytics table. A call to a
-     name bound by `let`, a parameter or `as` is rejected unless that name is a `let` function,
+     function; a lone name passed to a tabular parameter of one must be `let`-bound or an
+     Analytics table (a column may be passed to a scalar parameter such as `(s:string)`, unless
+     the call uses named arguments, has too many or too few arguments, or the function was
+     redefined or shadowed). A call to a name bound by `let`, a parameter or `as` is rejected unless that name is a `let` function,
      even if it is also a built-in name (`let min = 1; print min(2, 3)`);
    - a function defined with `let` (a `(...) { ... }` lambda, a `view`, or an alias of one)
      whose name is a KQL keyword or operator, or any part of a hyphenated operator (`take`,
      `project`, `keep`, `kv`, `away` ...). Scalar and tabular `let`s may use such names
      (`let limit = 10`);
+   - a `let` or a parameter named `dynamic`, `datetime` or `guid`, which could make a literal
+     read as a call; and a call of a `view` that is not written `view (...) { ... }`;
    - a tabular source that is not a `let`-bound name or an Analytics table. Sources are the
      start of every statement (other than `let`, `set`, `declare`, `alias`, `pattern`,
      `restrict`), the value of `let x =`, `union`/`join`/`lookup` operands, the first name
@@ -133,7 +143,13 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      `!in`, `in~`, `!in~`, `has_any` or `has_all` list (so a column reference there, as in
      `x in (colA, "b")`, is rejected unless `let`-bound), sub-queries of `partition`, `fork`,
      `facet` and `mv-apply`, the `with` tables of `make-graph`, and a lone name at the start of
-     an argument to a `let` function (`f(t=Name)`). A `let` name is visible after its statement
+     an argument to a tabular parameter of a `let` function (`f(t=Name)`). A lone name in
+     parentheses elsewhere is the bare name only where it certainly is a scalar (`where (a)`,
+     `x == (a)`, `extend r = (a) / 2`, an argument of a built-in function); otherwise, as a
+     statement or `let` start, an operand, after `toscalar`/`materialize`/`view`, or wherever
+     the guard cannot be sure, it is checked as a table. A single string in square brackets
+     in a name position (`union T, ['My Table']`, `join kind=inner ['T']`, a statement start)
+     is an escaped name and is checked as one. A `let` name is visible after its statement
      and only inside the brackets it was defined in, parameters only inside their body, and only
      the `| as name` operator binds a name, visible within its statement. A hyphenated operator
      must be written without spaces (`project-keep`): `project - keep(...)` is `project`
@@ -142,7 +158,9 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      spelling exactly (`signinlogs` is rejected with a hint to use `SigninLogs`);
    - text it cannot analyse with certainty (unterminated strings, control characters or line
      separators anywhere, non-ASCII characters outside strings and comments, a name glued to a
-     number such as `10AuxT`, unbalanced brackets, no query body).
+     number such as `10AuxT`, unbalanced brackets, no query body, a `datetime(...)` or
+     `guid(...)` that is not a literal and whose contents hold a quote, backtick, `~`, `;`,
+     `|`, `//` or a line break, which could hide code from the guard).
 
 
 **Azure Resource Graph.** `arg("").<table>` is allowed as a table source everywhere a source is
@@ -163,7 +181,9 @@ results are capped at 1,000 rows, and a `join` with a Log Analytics table needs
 
 Limits: this is a guard, not a guarantee. It is a tokenizer-based text check, not a KQL parser.
 It can reject harmless KQL (a column named like a non-Analytics table or a saved function; a
-column named `search`, `find`, `join`, `lookup` or `union`; `x in (SomeColumn)`; a scalar
+column named `search`, `find`, `join`, `lookup` or `union`; `x in (SomeColumn)` (use
+`x in (dynamic([...]))` or a `let`-bound name); a column or key spelled as an escaped name in a
+name position; a column passed to a tabular parameter of a `let` function; a scalar
 function missing from the built-in list; a tabular operator not on the allowlist; a table name in the wrong case; ASIM parsers and `_GetWatchlist()`), and could miss a
 construct it does not know of: a table created or moved to another plan during the 5-minute
 cache, a name used only as an argument of an ordinary built-in call, graph-match patterns (not modelled as sources), or a difference between its

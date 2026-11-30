@@ -774,11 +774,15 @@ def exec_query(
     built-in or defined in the query (saved functions, parsers, ``_GetWatchlist()``), unknown
     tabular operators, ``search``, ``find``, ``table()``, ``workspace()``, ``cluster()``,
     ``external_table()``, ``externaldata``, data-reading ``evaluate`` plugins, and KQL it cannot
-    analyse with certainty. Only ``arg("")`` of Azure Resource Graph is allowed. If the table
-    plans cannot be read, the query is not sent (it fails closed). The check is a conservative
-    text analysis, a guard and not a guarantee: use an identity limited to Analytics tables for a
-    server-enforced limit. The full rules are in the "Cost guard" section of the README and
-    docs/api.md.
+    analyse with certainty. ISO ``datetime(...)``, ``guid(...)``, ``h"..."`` strings and
+    one-string brackets in ``dynamic(["x"])``, a ``datatable`` row or an index (``Props['key']``)
+    are read as literals; a lone name in parentheses in a scalar expression (``(Bytes) / 2``),
+    a column passed to a scalar parameter of a ``let`` function and a ``let f = view (x:int)
+    { ... }`` are accepted, while ``x in (SomeColumn)`` and an escaped name ``['x']`` where a
+    table can stand are still checked as tables. Only ``arg("")`` of Azure Resource Graph is
+    allowed. If the table plans cannot be read, the query is not sent (it fails closed). The check
+    is a conservative text analysis, a guard and not a guarantee: use an identity limited to
+    Analytics tables for a server-enforced limit. The full rules are in docs/cost-guard.md.
 
     Time range (Sentinel only) works like the Log Analytics portal's time picker:
 

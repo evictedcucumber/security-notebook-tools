@@ -34,7 +34,7 @@ def test_strings_hide_their_content():
         'print h"obfuscated"',
     ]:
         assert [t.text for t in kql.tokenize(text)][0] == "print", text
-        assert all(t.kind != "id" or t.text in ("print", "h") for t in kql.tokenize(text)), text
+        assert all(t.kind != "id" or t.text == "print" for t in kql.tokenize(text)), text
 
 
 def test_verbatim_backslash_does_not_swallow_following_code():
@@ -43,9 +43,117 @@ def test_verbatim_backslash_does_not_swallow_following_code():
 
 
 def test_escaped_identifiers():
-    tokens = kql.tokenize("['My Table'] | project [\"A b\"], x['key']")
+    tokens = kql.tokenize('[\'My Table\'] | project ["A b"], x["key"]')
     quoted = [t.text for t in tokens if t.quoted]
-    assert quoted == ["My Table", "A b", "key"]
+    assert quoted == ["My Table", "A b"]
+    assert ("str", "key") in _texts("x['key']")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "['A'] | take 1",
+        "T | project ['A']",
+        "T | where ['A'] == 1",
+        "union ['A']",
+        "union T, ['A']",
+        "T | join (['A'] | take 1) on x",
+        "let x = ['A']; x",
+        "T | extend ['A'] = 1",
+        "T | extend b = dynamic(1) | union ['A']",
+        "T | extend b = dynamic(1 | union ['A'])",
+        "x.['A']",
+    ],
+)
+def test_a_string_in_brackets_is_a_name_wherever_a_name_can_stand(text):
+    tokens = kql.tokenize(text)
+    assert [t.text for t in tokens if t.quoted] == ["A"]
+    assert not [t for t in tokens if t.kind == "str"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "T | join kind=inner ['A'] on x",
+        "T | join kind=inner hint.remote=left ['A'] on x",
+        "T | join hint.num_partitions=5 hint.remote=left ['A'] on x",
+        "T | lookup kind=leftouter ['A'] on x",
+        "union kind=outer ['A']",
+        "union withsource=S ['A']",
+        "union isfuzzy=true withsource=S ['A'], ['B']",
+        "T | union kind=outer ['A']",
+    ],
+)
+def test_a_name_after_the_parameters_of_a_source_operator_is_a_name(text):
+    assert "A" in [t.text for t in kql.tokenize(text) if t.quoted]
+
+
+@pytest.mark.parametrize(
+    "text", ["T | extend a = p['A']", "T | where a == p['A']", "T | extend kind = p['A']"]
+)
+def test_a_name_after_a_column_assignment_is_an_index(text):
+    assert not [t for t in kql.tokenize(text) if t.quoted]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x['A']",
+        "x ['A']",
+        "x['b']['A']",
+        "x.y['A']",
+        "f(x)['A']",
+        "dynamic(1)['A']",
+        "datatable(a:string)['A']",
+        "datatable(a:string)['']",
+        "dynamic(['A'])",
+        "dynamic([['A'], ['B']])",
+        "dynamic({'k': ['A']})",
+        "dynamic(['C:\\Windows'])",
+        "dynamic([''])",
+        "T | extend b = tostring(p['A'])",
+    ],
+)
+def test_a_string_in_brackets_is_a_value_after_a_value_or_in_a_dynamic_literal(text):
+    tokens = kql.tokenize(text)
+    assert not [t for t in tokens if t.quoted]
+    assert [t for t in tokens if t.kind == "str"]
+
+
+def test_a_string_in_brackets_still_needs_a_safe_name():
+    for text in ["T | where ['a\\b'] == 1", "T | where [''] == 1", "union T, ['']"]:
+        with pytest.raises(ConfigurationError, match="escaped name"):
+            kql.tokenize(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "body"),
+    [
+        ('h"obfuscated"', "obfuscated"),
+        ("H'obfuscated'", "obfuscated"),
+        ('h@"C:\\"', "C:\\"),
+        ("h@'it''s'", "it''s"),
+        ('h"a\\"b"', 'a\\"b'),
+    ],
+)
+def test_obfuscated_strings_are_one_string_token(text, body):
+    (token,) = kql.tokenize(text)
+    assert (token.kind, token.text, token.raw) == ("str", body, text)
+
+
+def test_a_prefix_letter_is_only_a_prefix_when_glued_to_the_quote():
+    assert _texts('h "x"') == [("id", "h"), ("str", "x")]
+    assert _texts('hh"x"') == [("id", "hh"), ("str", "x")]
+    assert _texts('xh"x"') == [("id", "xh"), ("str", "x")]
+    assert _texts("5h 'x'") == [("num", "5h"), ("str", "x")]
+    for text in ['@h"x"', 'h"open', "h@'open"]:
+        with pytest.raises(ConfigurationError, match="unterminated"):
+            kql.tokenize(text)
+
+
+def test_an_obfuscated_string_does_not_swallow_the_code_after_it():
+    for text in ['print h@"C:\\"; Aux_CL | take 1; print h@"x"', 'print h"a\\"b"; Aux_CL']:
+        assert "Aux_CL" in [t.text for t in kql.tokenize(text)]
 
 
 @pytest.mark.parametrize(
@@ -221,7 +329,6 @@ def test_unquoted_literal_may_have_blanks_before_the_parenthesis_only():
         "datetime((2026-01-01T00:00:00Z))",  # nested parentheses
         "datetime( 2026-01-01T00:00:00Z)",  # blanks inside
         "datetime(2026-01-01T00:00:00Z )",
-        "datetime(\n2026-01-01T00:00:00Z)",
         "datetime(/*c*/2026-01-01T00:00:00Z)",
         "datetime(2026-01-01Z)",  # a zone needs a time
         "datetime(2026-01-01T00:00:00+0100)",
@@ -251,6 +358,62 @@ def test_unquoted_literal_may_have_blanks_before_the_parenthesis_only():
 def test_unquoted_literal_that_does_not_match_in_full_is_refused(text):
     with pytest.raises(ConfigurationError, match="ambiguous number literal"):
         kql.tokenize(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "T | where a == datetime(2024-01-01 //) | take 1\n) | join AuxT on a",
+        "T | where a == datetime(2024-01-01 | x)",
+        "T | where a == datetime(2024-01-01 'x')",
+        "T | where a == datetime(2024-01-01;x)",
+        "datetime(\n2026-01-01T00:00:00Z)",
+        "print datetime(1 ```);\nAux_CL | take 1;\nprint 1 //```)",
+        "print datetime (1 ```);\nAux_CL | take 1;\nprint 1 //```)",
+        "print guid(1 ~~~);\nAux_CL | take 1;\nprint 1 //~~~)",
+        "print datetime(1\n)",
+        "print guid(x\n| y)",
+    ],
+)
+def test_a_literal_like_body_that_could_hide_code_is_refused(text):
+    with pytest.raises(ConfigurationError, match="cannot be analysed safely"):
+        kql.tokenize(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'datetime("2024-01-01T00:00:00Z")',
+        "datetime('2024;01|01')",
+        'datetime(@"2024")',
+        "guid('74be27de-1e4e-49d9-b579-fe0b331d3642')",
+        "datetime(x)",
+        "datetime (AuxT)",
+    ],
+)
+def test_a_plain_string_or_name_in_a_literal_call_is_scanned_as_code(text):
+    kql.tokenize(text)
+    kql.strip_noise(text)
+
+
+def test_a_call_through_a_name_is_found_even_when_the_brackets_read_as_an_index():
+    for text in [
+        "T | union kind=outer ['cluster']('c').database('d').T",
+        "T | extend a = x['cluster']('c')",
+        "T | extend a = dynamic(['cluster']('c'))",
+    ]:
+        tokens = kql.tokenize(text)
+        assert "escaped name" in (kql.forbidden_construct(tokens, adx=True) or ""), text
+        with pytest.raises(ConfigurationError, match="per GB scanned"):
+            kql.reject_adx_constructs(text)
+    assert "escaped name" in kql.forbidden_construct(
+        kql.tokenize("T | join kind=inner ['table']('x') on a"), adx=False
+    )
+    for ok in [
+        "T | extend a = Props['cluster'], b = dynamic(['cluster'])",
+        "datatable(a:string)['cluster'] | where b > datetime(2024-01-01T00:00:00Z)",
+    ]:
+        kql.reject_adx_constructs(ok)
 
 
 def test_keywords_are_case_sensitive_for_allowing():

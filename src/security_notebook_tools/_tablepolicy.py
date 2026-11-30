@@ -153,6 +153,25 @@ _JOIN_KINDS = frozenset(
 )
 # Functions whose parenthesised argument may be a table: its first identifier is checked.
 _TABULAR_ARG_CALLS = frozenset({"materialize", "toscalar", "view"})
+# Words after which "(" opens a scalar expression (``where (a)``, ``by (a)``), never a sub-query.
+_SCALAR_WORDS = frozenset(
+    {
+        "where", "filter", "and", "or", "not", "extend", "project", "summarize", "by", "take",
+        "limit", "top", "sort", "order", "distinct", "of",
+    }
+)  # fmt: skip
+# Operators whose ``name = (expr)`` assigns a scalar expression.
+_ASSIGNING_OPERATORS = frozenset({"extend", "project", "summarize"})
+# Words the tokenizer reads as literals (``dynamic([...])``, ``datetime(...)``): a name like that
+# could make the tokenizer misread the call, so nothing may be bound to one.
+_LITERAL_WORDS = frozenset({"dynamic", "datetime", "guid"})
+# Parameter types of a `let` function that take a scalar value, not a table.
+_SCALAR_TYPES = frozenset(
+    """
+    bool boolean date datetime decimal double dynamic guid int int64 long real string time
+    timespan uniqueid
+    """.split()  # noqa: SIM905 (a word list is easier to maintain than many quoted strings)
+)
 # ``evaluate`` plugins whose first argument is a lookup table.
 _LOOKUP_PLUGINS = frozenset({"ipv4_lookup", "ipv6_lookup", "geo_polygon_lookup", "geo_line_lookup"})
 
@@ -548,9 +567,14 @@ def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
     * any tabular data source that is not a ``let``-bound name or an Analytics table: the start
       of each statement, the right-hand side of ``let``, ``union`` / ``join`` / ``lookup``
       operands, the first name inside ``(`` or ``{`` when followed by ``|``, ``)`` or ``}``
-      (subqueries, ``materialize()``, ``toscalar()``, ``view()``) and ``evaluate`` lookup tables;
-    * a ``let`` function named like a keyword or operator (``let take = (...) { ... }``), and a
-      call of a ``view`` or of an alias of a function;
+      (subqueries, ``materialize()``, ``toscalar()``, ``view()``) and ``evaluate`` lookup tables.
+      A lone name in parentheses is exempt only where it certainly is a scalar (``where (a)``,
+      ``x == (a)``, ``extend r = (a) / 2``, an argument of a built-in function), and an argument
+      of a `let` function only for a parameter declared with a scalar type; a restricted name
+      is rejected in either case by the identifier rule above;
+    * a ``let`` function named like a keyword or operator (``let take = (...) { ... }``), a
+      ``let`` or parameter named ``dynamic``, ``datetime`` or ``guid``, and a call of a ``view``
+      that is not written ``view (...) { ... }`` or of an alias of a function;
     * a name bound by a ``let`` inside ``( )`` or ``[ ]`` and used after the bracket closes, or
       bound by ``as`` anywhere but the ``| as name`` operator;
     * text that cannot be tokenized with certainty, unbalanced brackets, an empty query, or a
@@ -768,13 +792,18 @@ class _Analyzer:
         # `[ ]` groups and `{ }` bodies (innermost last). A name is visible in its own scope and
         # the ones inside it, so a `let` inside `( )` is not seen after the `)`. A function
         # defined with `let f = (...) { ... }` also adds the marker "f(": only those can be called.
-        # A name bound to a `view` or to an alias of a function gets "f!" and cannot be called.
+        # A name bound to a `view` without parameters or to an alias of a function gets "f!" and
+        # cannot be called.
         self.scopes: list[set[str]] = [set()]
+        # The parameters of the functions bound in each scope (parallel to `scopes`): name ->
+        # [(kind, has a default)], kind being "scalar", "table" or "other".
+        self.sigs: list[dict[str, list[tuple[str, bool]]]] = [{}]
         self.as_names: list[tuple[int, str]] = []  # (bracket depth, name) from `| as name`
         self.stack: list[tuple[str, str]] = []  # open brackets: (char, kind)
-        # `let` statements awaiting their `;`: (bracket depth, scope, name, marker). The marker is
-        # "(" for a function, "!" for a view or an alias of a function, "" for anything else.
-        self.lets: list[tuple[int, int, str, str]] = []
+        # `let` statements awaiting their `;`: (bracket depth, scope, name, marker, parameters). The
+        # marker is "(" for a function (then the parameters are known), "!" for a view without
+        # parameters or an alias of a function, "" for anything else.
+        self.lets: list[tuple[int, int, str, str, list[tuple[str, bool]] | None]] = []
         self.noncall: set[int] = set()  # identifiers before "(" that are not function calls
         self.plugins: set[int] = set()  # evaluate plugin names (checked against ALLOWED_PLUGINS)
         self.pattern: set[int] = set()  # "(" of graph-match patterns: not sub-queries
@@ -924,11 +953,36 @@ class _Analyzer:
         """Arguments of a `let` function: a leading name must be let-bound or an Analytics table.
 
         For every top-level argument, an optional ``name =`` is skipped and then an identifier
-        that is not a call is checked as a table source, whatever follows it.
+        that is not a call is checked as a table source, whatever follows it. The one exception
+        is an argument for a parameter declared with a scalar type (``s:string``): it is a
+        value, never a table, so a column may stand there. That needs a certain mapping from
+        arguments to parameters: the function is a `let` function with a known signature, no
+        argument is named, and there are no more arguments than parameters (those left out need a
+        default). After ``invoke`` the piped table takes the first parameter. Otherwise, and for
+        parameters of a table or unknown type, every argument is checked. A restricted name is
+        rejected anywhere regardless (see :meth:`forbidden_name`).
         """
-        open_i = i + 1
+        ranges = self.split_commas(i + 1)
+        named = [
+            self.t[a].kind == "id" and self.p(a + 1, "=") and not self.p(a + 2, "=")
+            for a, _ in ranges
+        ]
+        kinds = None if any(named) else self.argument_kinds(i, len(ranges))
+        for n, (a, b) in enumerate(ranges):
+            j = a + 2 if named[n] else a
+            arg = self.tok(j)
+            is_name = j < b and arg is not None and arg.kind == "id"
+            if kinds is not None and kinds[n] == "scalar" and not self.piped(a, b):
+                continue
+            if is_name and not self.p(j + 1, "(") and not arg.is_kw(*_LITERALS):
+                self.check_source(j)
+
+    def split_commas(self, open_i: int) -> list[tuple[int, int]]:
+        """Token ranges ``[a, b)`` of the top-level items of the ``(`` at ``open_i``."""
         close = self.match(open_i)
-        start, depth = open_i + 1, 0
+        if close == open_i + 1:
+            return []
+        out, start, depth = [], open_i + 1, 0
         for k in range(open_i + 1, close + 1):
             tk = self.t[k]
             if tk.is_p("(", "[", "{"):
@@ -936,15 +990,59 @@ class _Analyzer:
             elif tk.is_p(")", "]", "}"):
                 depth -= 1
             if (depth == 0 and tk.is_p(",")) or k == close:
-                j = start
-                named = self.tok(j) is not None and self.t[j].kind == "id"
-                if named and self.p(j + 1, "=") and not self.p(j + 2, "="):
-                    j += 2
-                arg = self.tok(j)
-                is_name = j < k and arg is not None and arg.kind == "id"
-                if is_name and not self.p(j + 1, "(") and not arg.is_kw(*_LITERALS):
-                    self.check_source(j)
+                out.append((start, k))
                 start = k + 1
+        return out
+
+    def piped(self, a: int, b: int) -> bool:
+        """True if tokens ``[a, b)`` hold a pipe outside brackets (a tabular expression)."""
+        return any(self.t[m].is_p("|") for m in self.depth0(a, b))
+
+    def argument_kinds(self, i: int, count: int) -> list[str] | None:
+        """The parameter kinds that ``count`` arguments of the call at ``i`` map to, or None."""
+        params = self.function_params(self.t[i].text)
+        if params is None:
+            return None
+        prev = self.tok(i - 1)
+        if prev is not None and prev.is_p("."):  # a member, not the function
+            return None
+        skip = 1 if prev is not None and prev.is_kw("invoke") else 0
+        if skip + count > len(params) or not all(d for _, d in params[skip + count :]):
+            return None
+        return [kind for kind, _ in params[skip : skip + count]]
+
+    def function_params(self, name: str) -> list[tuple[str, bool]] | None:
+        """The parameters of the `let` function ``name`` in scope, or None if not certain."""
+        for scope, sigs in zip(reversed(self.scopes), reversed(self.sigs), strict=True):
+            if name + "(" in scope:
+                return sigs.get(name)
+            if name in scope:  # shadowed by a name that is not a function
+                return None
+        return None
+
+    def signature(self, open_i: int) -> list[tuple[str, bool]]:
+        """The parameters of the function whose ``(`` is at ``open_i``: (kind, has a default).
+
+        A parameter is ``name:type`` or ``name:(schema)``, optionally ``= default``. The kind is
+        "scalar" for a scalar type, "table" for a schema and "other" for anything else.
+        """
+        return [self.parameter(a, b) for a, b in self.split_commas(open_i)]
+
+    def parameter(self, a: int, b: int) -> tuple[str, bool]:
+        """Classify the parameter in tokens ``[a, b)`` (see :meth:`signature`)."""
+        default = any(self.t[m].is_p("=") for m in self.depth0(a, b))
+        name, colon, typ = self.tok(a), self.tok(a + 1), self.tok(a + 2)
+        if name is None or name.kind != "id" or colon is None or not colon.is_p(":") or typ is None:
+            return "other", default
+        if typ.is_p("("):
+            kind, end = "table", self.match(a + 2) + 1
+        elif typ.kind == "id" and not typ.quoted and typ.text in _SCALAR_TYPES:
+            kind, end = "scalar", a + 3
+        else:
+            return "other", default
+        if end == b or (self.p(end, "=") and end + 1 < b):
+            return kind, default
+        return "other", default  # something else after the type: not understood
 
     def statement_start(self, j: int, *, top: bool) -> None:
         t = self.tok(j)
@@ -991,11 +1089,14 @@ class _Analyzer:
     def commit_lets(self) -> None:
         """Bind the names of `let` statements that end here (at this bracket depth or deeper)."""
         depth = len(self.stack)
-        for d, scope, name, marker in self.lets:
+        for d, scope, name, marker, params in self.lets:
             if d >= depth:
                 self.scopes[scope].add(name)
+                self.sigs[scope].pop(name, None)
                 if marker:
                     self.scopes[scope].add(name + marker)
+                if params is not None:
+                    self.sigs[scope][name] = params
         self.lets = [x for x in self.lets if x[0] < depth]
 
     def open_bracket(self, i: int, t: Token) -> None:
@@ -1008,6 +1109,7 @@ class _Analyzer:
                 kind = "call"
         # every group has its own scope, so a `let` inside it is not visible after the closer
         self.scopes.append(set())
+        self.sigs.append({})
         if t.text == "{" and prev is not None and prev.is_p(")"):
             self.bind_params(self.matching_open(i - 1), i - 1)
         self.stack.append((t.text, kind))
@@ -1024,6 +1126,8 @@ class _Analyzer:
             return
         follows = ("|",) if kind == "call" else ("|", ")", "}")
         if second.is_p(*follows):
+            if kind == "group" and second.is_p(")") and self.scalar_group(i):
+                return  # `(Bytes) / 2`: a column; a restricted name was rejected by its own rule
             self.check_source(i + 1)
 
     def is_list_operand(self, i: int) -> bool:
@@ -1052,6 +1156,88 @@ class _Analyzer:
             )
         self.check_bare_arguments(i - 1)
 
+    def scalar_group(self, i: int) -> bool:
+        """True if the ``(`` at ``i`` certainly opens a scalar expression, not a sub-query.
+
+        That is the case after a comparison or arithmetic operator (``a == (b)``, ``a + (b)``),
+        after a word that takes a scalar (``where (a)``, ``and (a)``, ``by (a)``), after the ``=``
+        of a column assigned in ``extend``, ``project`` or ``summarize``, and as an argument of a
+        built-in function or inside another scalar group. Everything else is treated as a
+        possible sub-query: statement and `let` starts, ``union`` / ``join`` / ``lookup``
+        operands, ``in`` / ``!in`` / ``in~`` / ``!in~`` / ``has_any`` / ``has_all``,
+        ``toscalar`` / ``materialize`` / ``view``, arguments of `let` functions and any word or
+        punctuation not named here.
+        """
+        prev = self.tok(i - 1)
+        before = self.tok(i - 2)
+        if prev is None or self.p(self.match(i) + 1, "("):  # `(f)(x)` might be a call
+            return False
+        if prev.kind == "id":
+            return not prev.quoted and prev.text in _SCALAR_WORDS and not self.is_bound(prev.text)
+        if prev.is_p("+", "-", "*", "/", "%", "<", ">"):
+            return True
+        if prev.is_p("="):  # `==`, `!=`, `<=`, `>=`, or the `=` of an assignment
+            if before is not None and before.is_p("=", "!", "<", ">"):
+                return True
+            return self.clause_operator(i - 1) in _ASSIGNING_OPERATORS
+        if prev.is_p("~"):  # `=~` and `!~`, but not `in~`
+            return before is not None and before.is_p("=", "!")
+        if prev.is_p(",", "("):
+            opener = self.enclosing_open(i)
+            if opener is None or not self.p(opener, "("):
+                return False
+            if self.piped(opener + 1, self.match(opener)):  # `((a) | count)`: a sub-query
+                return False
+            callee = self.tok(opener - 1)
+            builtin = (
+                callee is not None
+                and callee.kind == "id"
+                and not callee.quoted
+                and is_builtin_call(callee.text)
+                and not self.is_function(callee.text)
+            )
+            return builtin or self.scalar_group(opener)
+        return False
+
+    def clause_operator(self, i: int) -> str | None:
+        """The operator after the last pipe before token ``i`` at the same depth, if certain."""
+        depth = 0
+        for j in range(i - 1, -1, -1):
+            tk = self.t[j]
+            if tk.is_p(")", "]", "}"):
+                depth += 1
+            elif tk.is_p("(", "[", "{"):
+                if depth == 0:
+                    return None
+                depth -= 1
+            elif depth == 0 and tk.is_p("|"):
+                op = self.tok(j + 1)
+                return op.text if op is not None and op.kind == "id" and not op.quoted else None
+            elif depth == 0 and tk.is_p(";"):
+                return None
+        return None
+
+    def enclosing_open(self, i: int) -> int | None:
+        """Index of the bracket that is open at token ``i``, or None at the top level."""
+        depth = 0
+        for j in range(i - 1, -1, -1):
+            if self.t[j].is_p(")", "]", "}"):
+                depth += 1
+            elif self.t[j].is_p("(", "[", "{"):
+                if depth == 0:
+                    return j
+                depth -= 1
+        return None
+
+    @staticmethod
+    def reserved(name: Token) -> None:
+        """Refuse to bind a name that the tokenizer reads as a literal (see _LITERAL_WORDS)."""
+        if name.low in _LITERAL_WORDS:
+            raise _reject(
+                f"{name.text!r} cannot be used as the name of a `let` or a parameter: it is read "
+                "as a literal, so the query cannot be analysed safely."
+            )
+
     def matching_open(self, close: int) -> int:
         depth = 0
         for j in range(close, -1, -1):
@@ -1072,6 +1258,7 @@ class _Analyzer:
             elif self.t[j].is_p(")", "]", "}"):
                 depth -= 1
             elif depth == 1 and self.t[j].kind == "id" and self.p(j + 1, ":"):
+                self.reserved(self.t[j])
                 self.scopes[-1].add(self.t[j].text)
 
     def close_bracket(self, t: Token) -> None:
@@ -1082,6 +1269,7 @@ class _Analyzer:
         depth = len(self.stack)
         self.as_names = [x for x in self.as_names if x[0] <= depth]
         self.scopes.pop()  # the names `let` bound inside the group go with it
+        self.sigs.pop()
         self.lets = [x for x in self.lets if x[1] < len(self.scopes)]
 
     # -- keywords --
@@ -1113,13 +1301,16 @@ class _Analyzer:
         name, eq = self.tok(i + 1), self.tok(i + 2)
         if name is None or name.kind != "id" or eq is None or not eq.is_p("="):
             raise _reject("a `let` statement could not be parsed.")
+        self.reserved(name)
         j = i + 3
         t = self.tok(j)
         if t is None:
             raise _reject("a `let` statement has no value.")
         marker = ""
-        if t.is_p("(") and self.p(self.match(j) + 1, "{"):
-            marker = "("
+        params = None
+        open_i = j + 1 if t.is_kw("view") and self.p(j + 1, "(") else j  # `view (x:int) { ... }`
+        if self.p(open_i, "(") and self.p(self.match(open_i) + 1, "{"):
+            marker, params = "(", self.signature(open_i)
         elif t.is_kw("view") or (
             t.kind == "id"
             and not self.p(j + 1, "(")
@@ -1131,7 +1322,7 @@ class _Analyzer:
                 f"the function `{name.text}` is named like a KQL keyword or operator, which could "
                 f"hide what its calls read ({_REASON}). Rename the function."
             )
-        self.lets.append((len(self.stack), len(self.scopes) - 1, name.text, marker))
+        self.lets.append((len(self.stack), len(self.scopes) - 1, name.text, marker, params))
         if t.kind == "id" and self.p(j + 1, "("):
             return  # a call: checked as one when the main loop reaches it
         if t.is_kw(*_LITERALS):
