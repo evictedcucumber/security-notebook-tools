@@ -1,84 +1,42 @@
 r"""Always-on, redacted file logging for the package.
 
-All modules log to children of the ``security_notebook_tools`` logger (``.auth``, ``.config``,
-``.sentinel``, ``.adx``, ``.timerange``, ``.tablepolicy``, ``.query``, ``.batch``, ``.format`` and
-``.pivot``). Every record at INFO and above is appended to ``notebooks.log`` in the project root and
-nothing is printed to the notebook cell, unless a call is made with ``debug=True`` (see below). The
-project root is the first directory, walking up from the current working directory, that contains
-``.git`` or ``pyproject.toml``; the walk never goes above the user's home directory, and if there is
-no marker the working directory itself is used. The path is resolved on every record (the root is
-cached per working directory), so ``os.chdir`` in a notebook is respected, and the file is only
-created when the first record is written, with mode 0600. It is opened without following symbolic
-links and records are dropped unless it is a regular file owned by the current user with a single
-link. Add ``notebooks.log`` to ``.gitignore``.
-
-The same handler is attached to the ``azure`` logger namespace (``azure.core``,
-``azure.identity``, ``azure.monitor`` ...) but only passes WARNING and above from there, so the
-SDKs' warnings and errors reach the file and their request/response chatter does not. Their
-logger levels are not changed. The Kusto SDK (``azure.kusto``) does not log.
-
-The package logger does not propagate to the root logger (DEBUG records carry unredacted
-detail, so a ``logging.basicConfig`` handler or a log shipper must not receive them). To route
-the package's records elsewhere, attach your own handler to the ``security_notebook_tools``
-logger; it then sees every record, DEBUG included, unredacted. Control characters (ESC and other
-C0/C1 controls, DEL) and bidirectional override characters are written to the file as visible
-escapes such as ``\x1b`` and ``\u202e`` (tab is kept). An existing ``notebooks.log`` with
-group or other permission bits is set to 0600.
-
-Each line is ``<UTC RFC 3339 timestamp> <LEVEL> <logger> [<notebook>]: <message>``, for
-example::
-
-    2026-10-23T14:03:12.345Z INFO security_notebook_tools.sentinel [hunt.ipynb]: Running ...
-
-The notebook is the file name (no directory) of the notebook the kernel runs, so lines from
-several notebooks sharing one ``notebooks.log`` can be told apart (see :func:`notebook_name`).
-When it is unknown (a plain script or console, or a front end that does not say) the
-`` [<notebook>]`` part is left out.
-
-Levels, the same in every module:
-
-* DEBUG: internal detail, such as reusing a cached client, credential or table policy and the
-  start of each dependency call. Never written to the file.
-* INFO: an operation starting or completing: a public function's entry and result summary (rows
-  and columns, duration), a result cache hit, miss or bypass, a client or credential created,
-  each dependency call completing with its duration, the cost guard passing, the table policy
-  fetched, ``clear_cache``.
-* WARNING: recoverable or refused: a dependency call that failed (exception type and redacted
-  message, no traceback), each batch retry, partial results, and a call rejected by argument
-  validation or the cost guard (``ConfigurationError``).
-* ERROR: the operation failed and an exception reaches the user. Logged once per failed public
-  call, at the public boundary (:func:`security_notebook_tools._errors.public_call`). An error
-  nobody anticipated is logged once, with its traceback, by ``unexpected``; the boundary then
-  stays silent.
-
-Nothing sensitive is written. Call sites log fingerprints instead of KQL text (a prefix of a
-keyed HMAC-SHA256 with a per-process random key, and the length, :func:`fingerprint`), mask
-names that come from the environment (:func:`mask_name`, :func:`mask_id`), never log result
-values, environment variable values, HTTP headers, bodies or query strings, credentials,
-tokens, request properties or the notebook's namespace (only the notebook's file name is
-read from it, see :func:`notebook_name`), describe a ``timespan`` by its
-duration or dates only (:func:`describe_timespan`), pass fields through :func:`format_fields`
-(which writes only plain values and ``<TypeName>`` for anything else), and log SDK exception
-messages only through :func:`redact_exception_text` (best effort: quoted text, known secret
-shapes and identifiers are removed). Line breaks in a message are escaped. As a
-backstop the file formatter runs :func:`redact` over every line, traceback included, and renders
-tracebacks itself: each frame is a file, line and function name without source text, and each
-exception message is shortened and stripped of quoted strings.
-
-Failures to open or write the file are ignored so logging never breaks a query.
-
-Debug output (``debug=True``): ``exec_query``, ``exec_batch_query``, ``format_dataframe``
-and ``pivot_dataframe`` open a debug scope for the duration of the call (see
-:func:`debug_scope`). While it is active, every package record at DEBUG and above is also
-printed to that notebook cell's output, unredacted (same line format as the file), whichever
-function or thread logs it: nested public calls inherit the scope and the batch's worker
-threads run in a copy of the caller's context. The scope lives in a ``contextvars.ContextVar``,
-so a concurrent call (another thread, another task) that did not ask for it prints nothing.
-The package logger itself is at DEBUG so the records exist; the file handler stays at INFO, so
-debug records never reach ``notebooks.log``, and the cell handler only passes records while a
-scope is active. It writes to the ``sys.stdout`` the scope captured on entry (Jupyter points it
-at the running cell) and only ever receives the package's own records, never the ``azure``
-loggers'. Nothing is printed outside such a scope.
+* Every package logger is a child of ``security_notebook_tools``. Records at INFO and above are
+  appended to ``notebooks.log`` in the project root; nothing is printed to the cell unless a call
+  is made with ``debug=True`` (see :func:`debug_scope`). The package logger does not propagate to
+  the root logger; attach your own handler to it to receive every record, DEBUG included,
+  unredacted.
+* The project root is the nearest directory, from the working directory up, holding ``.git`` or
+  ``pyproject.toml``. The walk stops at the home directory; outside home it stops at the first
+  directory the current user does not own. With no marker the working directory is used. The path
+  is resolved on every record, so ``os.chdir`` is respected.
+* The file is created lazily with mode 0600 (a looser existing mode is tightened), opened without
+  following symbolic links, and written only if it is a regular file owned by the current user
+  with a single link. If it is deleted or replaced it is reopened; if it cannot be opened a
+  ``RuntimeWarning`` is issued once per path and records are dropped, so logging never breaks a
+  query. Characters that cannot be encoded as UTF-8 are written as escapes.
+* The file keeps only the current UTC day: before a record is written, a file last modified on an
+  earlier UTC date is truncated in place (no backup, no rename, no new file), through the already
+  validated descriptor. Notebook kernels sharing the file may truncate at the same moment, so a few
+  records written around midnight UTC can be lost. Add ``notebooks.log`` to ``.gitignore``.
+* The same handler is attached to the ``azure`` loggers but passes only WARNING and above from
+  them, with quoted text removed as for exception messages.
+* Each line is ``<UTC RFC 3339 timestamp> <LEVEL> <logger> [<notebook>]: <message>``; the
+  notebook part is left out when unknown (see :func:`notebook_name`). Control characters, zero
+  width and bidirectional formatting characters are written as visible escapes (``\x1b``,
+  ``\u202e``; tab is kept) and line breaks in a message are escaped.
+* Levels: DEBUG is internal detail and never written to the file; INFO is an operation starting
+  or completing; WARNING is recoverable or refused (failed dependency call, retry, partial
+  result, rejected arguments); ERROR is a failed public call, logged once at the public boundary
+  (:func:`security_notebook_tools._errors.public_call`).
+* Nothing sensitive is written: call sites log fingerprints instead of KQL text, mask names from
+  the environment, and never log result values, environment variable values, headers, bodies,
+  credentials or the notebook's namespace. SDK messages go through
+  :func:`redact_exception_text`, and as a backstop the file formatter runs :func:`redact` over
+  every line and renders tracebacks without source text.
+* ``debug=True`` opens a :func:`debug_scope`: while it is active, the package's DEBUG-and-above
+  records are also printed, unredacted, to that cell, including those of worker threads started
+  with :func:`in_current_context`. Concurrent calls without it print nothing, and debug records
+  never reach the file.
 """
 
 from __future__ import annotations
@@ -97,8 +55,9 @@ import sys
 import threading
 import time
 import traceback
+import warnings
 from collections.abc import Iterator, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
 
@@ -133,16 +92,13 @@ _SAS = re.compile(r"\bSharedAccessSignature\s+\S+", re.IGNORECASE)
 _URL_USERINFO = re.compile(rf"(?P<scheme>\b{_SCHEME})[^/\s@'\"<>]+@")
 _URL_QUERY = re.compile(rf"(?P<base>\b{_SCHEME}[^\s?#'\"<>]*)[?#](?!<redacted>)[^\s'\"]*")
 _BARE_QUERY = re.compile(r"(?<=[\w/.\]-])\?(?=[\w.%\[\]-]+=)(?!<redacted>)[^\s'\"]*")
-# A key is a word (any prefix, any case, camelCase too) ending in one of these, or exactly "code".
-_KEY_SUFFIXES = (
-    "token|secret|password|passwd|pwd|api[_-]?key|credential|sig|signature|"
-    "accountkey|sharedaccesskey|sharedaccesssignature|key"
-)
 _STRONG_SUFFIXES = (
     "token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key",
     "credential", "sig", "signature", "accountkey", "sharedaccesskey", "sharedaccesssignature",
     "secretkey", "privatekey", "accesskey",
 )  # fmt: skip
+# A key is a word (any prefix, any case, camelCase too) ending in one of these, or exactly "code".
+_KEY_SUFFIXES = "|".join(re.escape(suffix) for suffix in (*_STRONG_SUFFIXES, "key"))
 _KEY_VALUE = re.compile(
     rf"(?<![A-Za-z0-9])(?P<key>[A-Za-z0-9_.-]{{0,30}}?(?:{_KEY_SUFFIXES})|code)"
     r"""(?P<q1>["']?)\s*(?P<sep>[:=]|%3[Dd])\s*"""
@@ -319,7 +275,10 @@ def redact_exception_text(exc: BaseException | str, limit: int = _EXCEPTION_TEXT
     Returns:
         The sanitised text, possibly empty.
     """
-    text = str(exc)
+    try:
+        text = str(exc)
+    except Exception:
+        text = "<unprintable>"
     if len(text) > _MAX_INPUT:
         text = text[:_MAX_INPUT] + "…"
     flat = " ".join(redact(_strip_quoted(text)).split())
@@ -430,7 +389,7 @@ def format_fields(fields: Mapping[str, Any]) -> str:
         for key, value in fields.items():
             if value is None:
                 continue
-            if isinstance(value, list | tuple) and not isinstance(value, SafeText):
+            if isinstance(value, list | tuple):
                 shown = [_simple(item, quote=True) for item in value[:_MAX_LIST]]
                 if len(value) > _MAX_LIST:
                     shown.append("…")
@@ -636,6 +595,14 @@ def _home() -> Path | None:
         return None
 
 
+def _owned(directory: Path) -> bool:
+    getuid = getattr(os, "getuid", None)
+    try:
+        return getuid is None or directory.stat().st_uid == getuid()
+    except OSError:
+        return False
+
+
 _root_cache: dict[str, Path] = {}
 
 
@@ -643,9 +610,11 @@ def project_root(start: Path | None = None) -> Path:
     """Find the project root for ``start`` (default: the current working directory).
 
     The search never goes above the user's home directory: if ``start`` is inside it, the walk
-    stops at home (which is checked too), and if no marker is found by then ``start`` itself
-    is used. Without ``start`` the answer is cached per working directory string, so a record
-    does not touch the file system again.
+    stops at home (which is checked too). Outside home it stops at the first directory the
+    current user does not own, so a marker planted in a shared directory such as ``/tmp`` is
+    ignored. If no marker is found by then ``start`` itself is used. Without ``start`` the
+    answer is cached per working directory string, so a record does not touch the file system
+    again.
 
     Args:
         start: Directory to start from.
@@ -663,7 +632,10 @@ def project_root(start: Path | None = None) -> Path:
         return root
     start = start.resolve()
     home = _home()
+    inside_home = home is not None and (start == home or home in start.parents)
     for directory in (start, *start.parents):
+        if not inside_home and directory != start and not _owned(directory):
+            break
         if any((directory / marker).exists() for marker in _ROOT_MARKERS):
             return directory
         if directory == home:
@@ -685,6 +657,8 @@ def _open_log(path: Path) -> IO[str]:
     """
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOCTTY", 0)  # a terminal device must not become our controlling tty
+    flags |= getattr(os, "O_NONBLOCK", 0)  # a FIFO without a reader must fail, not block
     fd = os.open(path, flags, 0o600)
     try:
         info = os.fstat(fd)
@@ -695,7 +669,8 @@ def _open_log(path: Path) -> IO[str]:
             raise OSError("not owned by the current user, or hard-linked")
         if info.st_mode & 0o077 and hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)  # an existing file with a looser mode is tightened
-        return os.fdopen(fd, "a", encoding="utf-8")
+        os.set_blocking(fd, True)
+        return os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace")
     except BaseException:
         os.close(fd)
         raise
@@ -780,11 +755,13 @@ def notebook_name() -> str | None:
     return None
 
 
-_CONTROL_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+_CONTROL_CHARS = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+)
 
 
-def _escape_controls(text: str) -> str:
-    r"""Replace control and bidi-override characters with visible escapes (``\x1b``, ``\u202e``).
+def escape_controls(text: str) -> str:
+    r"""Replace control, zero-width and bidi characters with visible escapes (``\x1b``, ``\u202e``).
 
     Tab is kept. Line feeds are handled by the caller, which splits and escapes them.
     """
@@ -798,11 +775,15 @@ class _UtcFormatter(logging.Formatter):
 
     converter = time.gmtime
 
-    def formatMessage(self, record: logging.LogRecord) -> str:  # noqa: N802 - logging hook
+    def formatMessage(self, record: logging.LogRecord) -> str:
         """Format the line, filling in `` [<notebook>]`` (empty when it is unknown)."""
         name = notebook_name()
         setattr(record, _NOTEBOOK_ATTR, f" [{name}]" if name else "")
         return super().formatMessage(record)
+
+
+def _is_package_record(record: logging.LogRecord) -> bool:
+    return record.name == PACKAGE_LOGGER or record.name.startswith(PACKAGE_LOGGER + ".")
 
 
 class _RedactingFormatter(_UtcFormatter):
@@ -813,11 +794,11 @@ class _RedactingFormatter(_UtcFormatter):
     each line of the result goes through :func:`redact` on its own.
     """
 
-    def formatMessage(self, record: logging.LogRecord) -> str:  # noqa: N802 - logging hook
+    def formatMessage(self, record: logging.LogRecord) -> str:
         """Format the line and escape carriage returns and line feeds in it."""
         return super().formatMessage(record).replace("\r", "\\r").replace("\n", "\\n")
 
-    def formatException(self, ei: Any) -> str:  # noqa: N802 - the logging.Formatter hook
+    def formatException(self, ei: Any) -> str:
         """Render the traceback with each exception message sanitised and shortened."""
         try:
             return "".join(_render_exception(ei[1], set())).rstrip("\n")
@@ -833,7 +814,13 @@ class _RedactingFormatter(_UtcFormatter):
             text = super().format(record)
         finally:
             record.exc_text = cached
-        return "\n".join(_escape_controls(redact(line)) for line in text.split("\n"))
+        if not _is_package_record(record):
+            text = _strip_quoted(text)  # SDK text may echo KQL or values in quotes
+        return "\n".join(escape_controls(redact(line)) for line in text.split("\n"))
+
+
+def _utc_today() -> date:
+    return datetime.now(UTC).date()
 
 
 class _ProjectFileHandler(logging.Handler):
@@ -849,29 +836,63 @@ class _ProjectFileHandler(logging.Handler):
         self.setFormatter(_RedactingFormatter(LOG_FORMAT, DATE_FORMAT))
         self._stream: IO[str] | None = None
         self._path: Path | None = None
+        self._identity: tuple[int, int] | None = None
+        self._warned: set[Path] = set()
 
     def filter(self, record: logging.LogRecord) -> bool:  # type: ignore[override]
         """Pass package records at the handler level, third-party ones from WARNING up."""
         if not super().filter(record):
             return False
-        own = record.name == PACKAGE_LOGGER or record.name.startswith(PACKAGE_LOGGER + ".")
-        return own or record.levelno >= logging.WARNING
+        return _is_package_record(record) or record.levelno >= logging.WARNING
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Append one formatted record, silently dropping it if the file is unusable."""
+        """Append one formatted record; if the file is unusable, warn once and drop it."""
+        path = None
         try:
             path = log_file_path()
-            if self._stream is None or path != self._path:
+            if self._stream is None or path != self._path or self._replaced(path):
                 self._close_stream()
                 self._stream = _open_log(path)
                 self._path = path
+                info = os.fstat(self._stream.fileno())
+                self._identity = (info.st_dev, info.st_ino)
+            self._rotate_if_stale()
             self._stream.write(self.format(record) + "\n")
             self._stream.flush()
-        except Exception:
+        except Exception as exc:
             self._close_stream()
+            self._warn_once(path, exc)
+
+    def _rotate_if_stale(self) -> None:
+        """Truncate the open file if it was last modified on an earlier UTC date."""
+        assert self._stream is not None
+        fd = self._stream.fileno()
+        info = os.fstat(fd)
+        if info.st_size and datetime.fromtimestamp(info.st_mtime, UTC).date() < _utc_today():
+            os.ftruncate(fd, 0)
+
+    def _replaced(self, path: Path) -> bool:
+        """Whether ``path`` no longer names the file we have open (deleted or rotated)."""
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return True
+        return (info.st_dev, info.st_ino) != self._identity
+
+    def _warn_once(self, path: Path | None, exc: Exception) -> None:
+        if path is None or path in self._warned:
+            return
+        self._warned.add(path)
+        with contextlib.suppress(Exception):
+            warnings.warn(
+                f"security_notebook_tools cannot write its log file {escape_controls(str(path))}: "
+                f"{type(exc).__name__}; records are dropped",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def _close_stream(self) -> None:
-        stream, self._stream, self._path = self._stream, None, None
+        stream, self._stream, self._path, self._identity = self._stream, None, None, None
         if stream is not None:
             with contextlib.suppress(Exception):
                 stream.close()

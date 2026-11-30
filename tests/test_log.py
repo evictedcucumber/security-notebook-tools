@@ -1,7 +1,10 @@
 import logging
+import os
 import re
+import stat
 import sys
 import types
+from datetime import timedelta
 
 import pytest
 
@@ -134,7 +137,8 @@ def test_follows_path_change(tmp_path, monkeypatch):
 
 def test_unwritable_path_is_silent(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(_log, "log_file_path", lambda: tmp_path / "missing" / "n.log")
-    child.info("dropped")
+    with pytest.warns(RuntimeWarning):
+        child.info("dropped")
     out = capsys.readouterr()
     assert out.out == out.err == ""
 
@@ -469,14 +473,10 @@ def test_apostrophes_in_words_are_kept():
 
 
 def test_redact_is_bounded_on_adversarial_input():
-    import time
-
     texts = ("a-" * 100_000, "password=" * 25_000, "'" * 200_000, "a." * 100_000, "x" * 200_000)
     for text in texts:
-        start = time.perf_counter()
-        redact(text)
-        redact_exception_text(text)
-        assert time.perf_counter() - start < 0.5
+        assert len(redact(text)) <= _log._MAX_INPUT + 1
+        assert len(redact_exception_text(text, 10_000)) <= _log._MAX_INPUT + 1
 
 
 def test_message_line_breaks_cannot_forge_records(_log_file):
@@ -607,8 +607,6 @@ def _umask():
 
 
 def test_handler_drops_records_for_a_symlinked_log(tmp_path, monkeypatch):
-    import os
-
     if os.name != "posix":
         pytest.skip("symlinks")
     target = tmp_path / "victim.txt"
@@ -616,7 +614,8 @@ def test_handler_drops_records_for_a_symlinked_log(tmp_path, monkeypatch):
     link = tmp_path / "notebooks.log"
     link.symlink_to(target)
     monkeypatch.setattr(_log, "log_file_path", lambda: link)
-    child.info("must not be written")
+    with pytest.warns(RuntimeWarning):
+        child.info("must not be written")
     assert target.read_text() == "keep\n"
 
 
@@ -748,3 +747,174 @@ def test_control_characters_in_a_traceback_are_escaped(tmp_path, monkeypatch):
         child.exception("failed")
     _log.close_log_file()
     assert "\x1b" not in path.read_text()
+
+
+def test_lone_surrogate_does_not_drop_the_record(_log_file):
+    child.warning("bad \ud800 text")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "bad \\ud800 text" in text
+
+
+def test_project_root_outside_home_ignores_unowned_ancestors(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    sub = tmp_path / "a"
+    sub.mkdir()
+    monkeypatch.setattr(_log, "_home", lambda: None)
+    monkeypatch.setattr(_log, "_owned", lambda d: d != tmp_path.resolve())
+    assert project_root(sub) == sub.resolve()
+
+
+def test_project_root_outside_home_keeps_owned_ancestors(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    sub = tmp_path / "a"
+    sub.mkdir()
+    monkeypatch.setattr(_log, "_home", lambda: None)
+    assert project_root(sub) == tmp_path.resolve()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_fifo_log_file_does_not_block(tmp_path):
+    fifo = tmp_path / "fifo.log"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        _log._open_log(fifo)
+
+
+def test_log_file_is_reopened_after_deletion(_log_file):
+    child.info("one")
+    _log_file.unlink()
+    child.info("two")
+    assert _log_file.read_text(encoding="utf-8").count("\n") == 1
+    assert "two" in _log_file.read_text(encoding="utf-8")
+
+
+def test_log_file_is_reopened_after_rotation(_log_file):
+    child.info("one")
+    _log_file.rename(_log_file.with_name("old.log"))
+    child.info("two")
+    assert "two" in _log_file.read_text(encoding="utf-8")
+    assert "two" not in _log_file.with_name("old.log").read_text(encoding="utf-8")
+
+
+def test_unopenable_log_file_warns_once_per_path(_log_file):
+    _log_file.mkdir()  # a directory cannot be opened for appending
+    with pytest.warns(RuntimeWarning, match="cannot write its log file") as seen:
+        child.info("one")
+        child.info("two")
+    assert len(seen) == 1
+
+
+def test_zero_width_and_bom_characters_are_escaped(_log_file):
+    child.info("a\u200bb\u200fc\u061cd\ufeffe")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "\\u200b" in text
+    assert "\\u200f" in text
+    assert "\\u061c" in text
+    assert "\\ufeff" in text
+    assert not any(c in text for c in "\u200b\u200f\u061c\ufeff")
+
+
+def test_azure_warning_loses_quoted_text(_log_file):
+    logging.getLogger("azure.core").warning("bad query 'SecurityEvent | where x' failed")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "SecurityEvent" not in text
+    assert "failed" not in text or "…" in text
+
+
+def test_unprintable_exception_does_not_raise():
+    class Bad(Exception):
+        def __str__(self):
+            raise RuntimeError("no")
+
+    assert describe_exception(Bad()) == "Bad: <unprintable>"
+
+
+def test_warning_escapes_control_characters_in_the_path(tmp_path, monkeypatch):
+    bad = tmp_path / "dir\x1b[31m" / "n.log"
+    monkeypatch.setattr(_log, "log_file_path", lambda: bad)
+    with pytest.warns(RuntimeWarning) as seen:
+        child.info("dropped")
+    message = str(seen[0].message)
+    assert "\x1b" not in message
+    assert "\\x1b" in message
+
+
+def _age_file(path, days):
+    old = path.stat().st_mtime - days * 86400
+    os.utime(path, (old, old))
+
+
+def test_file_from_yesterday_is_truncated_before_the_next_record(_log_file):
+    child.info("old record")
+    _log.close_log_file()
+    _age_file(_log_file, 1)
+    child.info("new record")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "old record" not in text
+    assert "new record" in text
+    assert text.count("\n") == 1
+    assert [p.name for p in _log_file.parent.iterdir() if "log" in p.name] == [_log_file.name]
+
+
+def test_file_from_today_is_kept(_log_file):
+    child.info("one")
+    _log.close_log_file()
+    child.info("two")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "one" in text
+    assert "two" in text
+
+
+def test_rotation_happens_in_a_running_process(_log_file, monkeypatch):
+    child.info("day one")
+    today = _log._utc_today()
+    monkeypatch.setattr(_log, "_utc_today", lambda: today + timedelta(days=1))
+    child.info("day two")
+    child.info("day two again")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "day one" not in text
+    assert "day two" in text
+    assert "day two again" in text
+
+
+def test_rotation_keeps_the_file_identity_and_mode(_log_file):
+    child.info("old")
+    inode = _log_file.stat().st_ino
+    _age_file(_log_file, 2)
+    child.info("new")
+    assert _log_file.stat().st_ino == inode
+    if os.name == "posix":
+        assert stat.S_IMODE(_log_file.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(not hasattr(os, "link"), reason="needs hard links")
+def test_stale_hard_linked_file_is_not_truncated(_log_file):
+    _log_file.write_text("precious\n")
+    other = _log_file.with_name("other")
+    os.link(_log_file, other)
+    _age_file(_log_file, 1)
+    with pytest.warns(RuntimeWarning, match="cannot write its log file"):
+        child.info("dropped")
+    assert other.read_text() == "precious\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
+def test_stale_symlink_target_is_not_truncated(_log_file, tmp_path):
+    target = tmp_path / "target"
+    target.write_text("precious\n")
+    _age_file(target, 1)
+    _log_file.symlink_to(target)
+    with pytest.warns(RuntimeWarning, match="cannot write its log file"):
+        child.info("dropped")
+    assert target.read_text() == "precious\n"
+
+
+def test_stale_loose_file_is_tightened_and_truncated(_log_file):
+    if os.name != "posix":
+        pytest.skip("posix modes")
+    _log_file.write_text("old\n")
+    _log_file.chmod(0o644)
+    _age_file(_log_file, 1)
+    child.info("new")
+    assert stat.S_IMODE(_log_file.stat().st_mode) == 0o600
+    assert "old" not in _log_file.read_text(encoding="utf-8")

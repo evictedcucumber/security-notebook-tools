@@ -512,7 +512,7 @@ def test_public_call_survives_fields_that_cannot_be_printed(caplog):
     assert getattr(_errors._public, "depth", 0) == 0
 
 
-def test_package_records_do_not_reach_root_handlers_by_default():
+def test_package_records_do_not_reach_root_handlers_by_default(tmp_path):
     import subprocess
     import sys
 
@@ -524,7 +524,12 @@ def test_package_records_do_not_reach_root_handlers_by_default():
         "l.debug('RAW KQL'); l.info('INFO KQL'); l.error('ERR KQL')"
     )
     done = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+        cwd=tmp_path,
     )
     assert done.stdout.strip() == "False"
     assert "KQL" not in done.stderr
