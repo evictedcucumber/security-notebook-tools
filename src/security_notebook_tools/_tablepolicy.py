@@ -24,13 +24,12 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import hashlib
 import json
 import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -60,6 +59,7 @@ from ._kql import (
     ALLOWED_PLUGINS,
     BLOCKED_PLUGINS,
     Token,
+    _scan,
     arg_source_end,
     forbidden_construct,
     is_builtin_call,
@@ -181,21 +181,14 @@ _LOOKUP_PLUGINS = frozenset({"ipv4_lookup", "ipv6_lookup", "geo_polygon_lookup",
 # check runs, so a range up to this much past the retention is not worth a warning.
 RETENTION_GRACE = timedelta(days=1)
 
-# Alias -> (functionParameters, sha256 of query), from Azure/Azure-Sentinel ASIM/dev/ASimTester/:
-# ASimSchemaTester.json @ f60d353cd25bbb3f8991dcd7f4cf6e396a71d5ba, ASimDataTester.json @
-# c536c799c27eaa3e407d561ef774e4172ed1556c.
-_PINNED_FUNCTIONS = {
-    "ASimSchemaTester": (
-        "T:(ColumnName:string,ColumnType:string),selected_schema:string=''",
-        "e2edab0dfb7c21a9fbff77e1474edfbcb3e370b430a1154ea61d9f0372aed40e",
-    ),
-    "ASimDataTester": (
-        "T:(*),selected_schema:string=''",
-        "d067db63c0881762020ab0354efa64f0edb93cad82d903f6803b9ad688ffbe0e",
-    ),
-}
-_PINNED_LOWER = frozenset(alias.lower() for alias in _PINNED_FUNCTIONS)
-_REDEPLOY_URL = "https://aka.ms/ASimTestingTools"
+# The ASIM testing tools (https://aka.ms/ASimTestingTools), as lower-case alias -> alias. A saved
+# function with one of these names may be invoked once its body is shown to read only its input.
+_TESTERS = {alias.lower(): alias for alias in ("ASimSchemaTester", "ASimDataTester")}
+# The `let` that wraps a tester body for analysis; a body that names it is not verified.
+_TESTER_LET = "_tester_body"
+# The only URLs a tester body may read with `externaldata` (the final slash ends the host).
+_TESTER_URLS = ("https://raw.githubusercontent.com/", "https://www.iana.org/")
+_CLOSERS = {"(": ")", "[": "]", "{": "}"}
 
 
 @dataclass(frozen=True)
@@ -206,9 +199,11 @@ class TablePolicy:
         customer_id: The workspace GUID (``customerId``) reported by Azure Resource Manager.
         tables: Lower-case table name -> ``(name, plan)``. A missing plan is ``""``.
         functions: Lower-case saved-function alias -> alias.
-        verified_functions: Aliases of the saved functions in :data:`_PINNED_FUNCTIONS` whose
-            saved search has exactly the published alias, parameters and body (an alias listed
-            twice must match every time). Only these may be invoked, as ``| invoke Alias()``.
+        verified_functions: Aliases of the ASIM tester saved functions (:data:`_TESTERS`) spelled
+            exactly so whose parameters and body pass the guard's analysis (see
+            :func:`_check_tester`); an alias listed twice must pass every time. Only these may be
+            invoked, as ``| invoke Alias()``.
+        tester_errors: Alias -> why a saved ASIM tester function was not verified.
         retention: Lower-case table name -> ``(retentionInDays, totalRetentionInDays)``: the days
             kept in Analytics and in total. Either is ``None`` when ARM did not report an integer.
             Used only for a warning; it never takes part in the cost guard.
@@ -223,6 +218,7 @@ class TablePolicy:
     tables: dict[str, tuple[str, str]] = field(default_factory=dict)
     functions: dict[str, str] = field(default_factory=dict)
     verified_functions: frozenset[str] = frozenset()
+    tester_errors: dict[str, str] = field(default_factory=dict)
     retention: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
     fetched_at: float | None = field(default=None, compare=False)
     account: str | None = field(default=None, compare=False)
@@ -233,21 +229,191 @@ def _days(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def _matches_pin(alias: str, props: dict[str, Any]) -> bool:
-    """True if the saved search has exactly the pinned parameters and body of ``alias``."""
-    pin = _PINNED_FUNCTIONS.get(alias)
-    query = props.get("query")
-    return (
-        pin is not None
-        and props.get("functionParameters") == pin[0]
-        and isinstance(query, str)
-        and hashlib.sha256(query.encode(errors="surrogatepass")).hexdigest() == pin[1]
-    )
-
-
 def _is_analytics(plan: str) -> bool:
     """True for the Analytics plan (compared case-insensitively); anything else is forbidden."""
     return plan.lower() == _ANALYTICS
+
+
+# --- ASIM tester functions ---------------------------------------------------------------------
+# A saved function named like one of the ASIM testers may be invoked only if its own body, read
+# the way the service reads it, passes the same guard as a query. ARM supplies the parameters and
+# the body, so they are untrusted: they must not be able to change how the other is read.
+
+
+def _balanced(tokens: list[Token]) -> bool:
+    """True if every bracket token is closed by its own kind, in order."""
+    open_brackets: list[str] = []
+    for tok in tokens:
+        if tok.is_p(*_CLOSERS):
+            open_brackets.append(_CLOSERS[tok.text])
+        elif tok.is_p(*_CLOSERS.values()) and (
+            not open_brackets or open_brackets.pop() != tok.text
+        ):
+            return False
+    return not open_brackets
+
+
+def _flat_group(tokens: list[Token], i: int, allowed: Callable[[Token], bool]) -> int | None:
+    """Index of the ``)`` closing the ``(`` at ``i`` if only ``allowed`` tokens lie between."""
+    if i >= len(tokens) or not tokens[i].is_p("("):
+        return None
+    for j in range(i + 1, len(tokens)):
+        if tokens[j].is_p(")"):
+            return j
+        if not allowed(tokens[j]):
+            return None
+    return None
+
+
+def _is_schema_token(tok: Token) -> bool:
+    return tok.kind == "id" or tok.is_p(":", ",")
+
+
+def _is_property_token(tok: Token) -> bool:
+    return tok.kind in ("id", "num", "str") or tok.is_p("=", ",")
+
+
+def _published_externaldata(tokens: list[Token], i: int) -> int | None:
+    """End (exclusive) of ``externaldata (schema) [url, ...] [with (props)]`` at ``i``, or None.
+
+    Only that exact shape is accepted: a flat schema, one or more plain string URLs (no
+    concatenation, call or name) that start with one of :data:`_TESTER_URLS`, flat properties.
+    """
+    schema_end = _flat_group(tokens, i + 1, _is_schema_token)
+    if schema_end is None:
+        return None
+    j = schema_end + 1
+    if j >= len(tokens) or not tokens[j].is_p("["):
+        return None
+    while True:
+        j += 1
+        if (
+            j >= len(tokens)
+            or tokens[j].kind != "str"
+            or not tokens[j].text.startswith(_TESTER_URLS)
+        ):
+            return None
+        j += 1
+        if j >= len(tokens) or not tokens[j].is_p(","):
+            break
+    if j >= len(tokens) or not tokens[j].is_p("]"):
+        return None
+    j += 1
+    if j < len(tokens) and tokens[j].is_kw("with"):
+        props_end = _flat_group(tokens, j + 1, _is_property_token)
+        return None if props_end is None else props_end + 1
+    return j
+
+
+def _without_published_externaldata(tokens: list[Token]) -> list[Token]:
+    """Replace each allowed ``externaldata`` with an empty ``datatable`` of the same schema.
+
+    Raises:
+        ConfigurationError: An ``externaldata`` has another shape or reads another URL.
+    """
+    out: list[Token] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.kind != "id" or tok.quoted or tok.low != "externaldata":
+            out.append(tok)
+            i += 1
+            continue
+        end = _published_externaldata(tokens, i)
+        if end is None:
+            raise _reject(
+                "`externaldata` is only accepted as `externaldata (columns) [urls] with (...)` "
+                f"reading {' or '.join(_TESTER_URLS)}"
+            )
+        schema_end = _flat_group(tokens, i + 1, _is_schema_token)
+        out += [Token("id", "datatable"), *tokens[i + 1 : schema_end + 1]]
+        out += [Token("p", "["), Token("p", "]")]
+        i = end
+    return out
+
+
+def _shape(tokens: list[Token]) -> list[tuple[str, str, bool, str]]:
+    """The tokens without their whitespace flag, for comparing two tokenizations."""
+    return [(t.kind, t.text, t.quoted, t.raw) for t in tokens]
+
+
+def _check_tester(params: object, body: object, policy: TablePolicy) -> None:
+    """Raise unless a saved function's parameters and body pass the guard on their own.
+
+    The text analysed is ``let f = (params) { body };`` followed by a call of ``f``, which must
+    be read exactly as the service reads the real function. So the parameters and the body are
+    tokenized alone first and must each be balanced (the parameters without ``{ } ; |``,
+    comments or defaults other than one string or number literal), and
+    the wrapper must tokenize to exactly those tokens: no string, comment or bracket can cross
+    from one part into the next. ``externaldata`` is accepted only as described in
+    :func:`_published_externaldata`; everything else is the normal guard, with no tester
+    verified, so a body that reads a restricted table or calls a saved function fails.
+
+    Raises:
+        ConfigurationError: The function is not verified. The message says why.
+    """
+    if not isinstance(params, str) or not isinstance(body, str):
+        raise _reject("its parameters or body are missing or are not text.")
+    param_tokens, body_tokens = tokenize(params), tokenize(body)
+    if (
+        any(t.is_p("{", "}", ";", "|") for t in param_tokens)
+        or not _balanced(param_tokens)
+        or not _balanced(body_tokens)
+    ):
+        raise _reject("its parameters or body have unbalanced brackets or a stray `{ } ; |`.")
+    if any(kind == "comment" for kind, _ in _scan(params, strict=True)) or any(
+        t.is_p("=")
+        and not (
+            k + 1 < len(param_tokens)
+            and param_tokens[k + 1].kind in ("str", "num")
+            and (k + 2 == len(param_tokens) or param_tokens[k + 2].is_p(","))
+        )
+        for k, t in enumerate(param_tokens)
+    ):
+        raise _reject(
+            "its parameters have a comment or a default that is not one string or number literal."
+        )
+    names = {t.low for t in (*param_tokens, *body_tokens) if t.kind == "id"}
+    if _TESTER_LET in names or _TESTER_LET in policy.tables or _TESTER_LET in policy.functions:
+        raise _reject(f"its parameters or body use the reserved name `{_TESTER_LET}`.")
+    head, mid, tail = f"let {_TESTER_LET} = (", ") {", f"}};\nprint 1 | invoke {_TESTER_LET}()"
+    wrapper = tokenize(f"{head}{params}\n{mid}\n{body}\n{tail}")
+    expected = [*tokenize(head), *param_tokens, *tokenize(mid), *body_tokens, *tokenize(tail)]
+    if _shape(wrapper) != _shape(expected):
+        raise _reject("its parameters and body are not read the same way inside the function.")
+    _run_guard(_without_published_externaldata(wrapper), policy)
+
+
+def _short_reason(exc: ConfigurationError) -> str:
+    """The text of a guard rejection without its ``Cost guard:`` prefix and ``not sent`` suffix."""
+    return str(exc).removeprefix("Cost guard: ").removesuffix(f" {_NOT_SENT}")
+
+
+def _verify_testers(policy: TablePolicy, searches: dict[str, list[dict[str, Any]]]) -> TablePolicy:
+    """Return ``policy`` with the ASIM tester saved functions verified or explained.
+
+    ``searches`` maps the lower-case alias of each saved ASIM tester function to every saved
+    search listed under it. A function is verified only if all of them are spelled exactly like
+    the tester and pass :func:`_check_tester`. The body and parameters are never logged.
+    """
+    verified: set[str] = set()
+    errors: dict[str, str] = {}
+    for low, copies in searches.items():
+        alias = policy.functions[low]
+        try:
+            for props in copies:
+                if props["functionAlias"] != _TESTERS[low]:
+                    raise _reject(f"the name must be spelled exactly {_TESTERS[low]!r}.")
+                _check_tester(props.get("functionParameters"), props.get("query"), policy)
+            verified.add(alias)
+        except ConfigurationError as exc:
+            errors[alias] = _short_reason(exc)
+        except Exception as exc:  # fail closed: a function that cannot be analysed is unverified
+            errors[alias] = "its body could not be analysed."
+            logger.warning("ASIM tester analysis failed (%s)", type(exc).__name__)
+        if alias not in verified:
+            logger.info("Saved function %s is not a verified ASIM tester", _TESTERS[low])
+    return replace(policy, verified_functions=frozenset(verified), tester_errors=errors)
 
 
 # --- Fetching ----------------------------------------------------------------------------------
@@ -407,23 +573,19 @@ def _fetch_policy(
         raise QueryError("the workspace reports no tables")
 
     functions: dict[str, str] = {}
-    matching: set[str] = set()
-    other: set[str] = set()
+    testers: dict[str, list[dict[str, Any]]] = {}
     for item in searches:
         props = _props(item, "saved search")
         alias = props.get("functionAlias")
         if isinstance(alias, str) and alias:
             functions[alias.lower()] = alias
-            (matching if _matches_pin(alias, props) else other).add(alias.lower())
-    verified = frozenset(functions[low] for low in matching - other)
+            if alias.lower() in _TESTERS:
+                testers.setdefault(alias.lower(), []).append(props)
 
-    return TablePolicy(
-        customer_id=customer_id,
-        tables=table_map,
-        functions=functions,
-        verified_functions=verified,
-        retention=retention,
+    policy = TablePolicy(
+        customer_id=customer_id, tables=table_map, functions=functions, retention=retention
     )
+    return _verify_testers(policy, testers)
 
 
 # --- Cache -------------------------------------------------------------------------------------
@@ -607,7 +769,7 @@ def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
     * any identifier anywhere that is the name of a table not on the Analytics plan or of a saved
       function, except the target of ``| invoke ASimSchemaTester(...)`` or
       ``| invoke ASimDataTester(...)`` (no argument or one string) when the saved function
-      matches the published one exactly (see :data:`_PINNED_FUNCTIONS`);
+      passes the same analysis itself (see :func:`_check_tester`);
     * any tabular data source that is not a ``let``-bound name or an Analytics table: the start
       of each statement, the right-hand side of ``let``, ``union`` / ``join`` / ``lookup``
       operands, the first name inside ``(`` or ``{`` when followed by ``|``, ``)`` or ``}``
@@ -634,6 +796,17 @@ def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
         ConfigurationError: The query is rejected. It is not sent.
     """
     tokens = tokenize(kql)
+    _run_guard(tokens, policy)
+    # Names come from the policy (the workspace's schema), never from the query text.
+    names = sorted(policy.tables[low][0] for low in _tables_read(tokens, policy))
+    shown = ", ".join(names[:_LOGGED_TABLES]) + (
+        f" and {len(names) - _LOGGED_TABLES} more" if len(names) > _LOGGED_TABLES else ""
+    )
+    logger.info("Cost guard passed: the query reads Analytics tables [%s]", shown)
+
+
+def _run_guard(tokens: list[Token], policy: TablePolicy) -> None:
+    """Raise ConfigurationError unless ``tokens`` pass the forbidden-construct and name rules."""
     found = forbidden_construct(tokens, adx=False)
     if found:
         raise _reject(
@@ -641,12 +814,6 @@ def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
             f"tables or other services, and {_REASON}."
         )
     _Analyzer(tokens, policy).run()
-    # Names come from the policy (the workspace's schema), never from the query text.
-    names = sorted(policy.tables[low][0] for low in _tables_read(tokens, policy))
-    shown = ", ".join(names[:_LOGGED_TABLES]) + (
-        f" and {len(names) - _LOGGED_TABLES} more" if len(names) > _LOGGED_TABLES else ""
-    )
-    logger.info("Cost guard passed: the query reads Analytics tables [%s]", shown)
 
 
 def _tables_read(tokens: list[Token], policy: TablePolicy) -> set[str]:
@@ -923,16 +1090,13 @@ class _Analyzer:
         )
 
     def check_unverified(self, t: Token) -> None:
-        """Reject a saved function named like a pinned one that is not the published version."""
+        """Explain why a saved ASIM tester function named by ``t`` cannot be invoked."""
         alias = self.policy.functions.get(t.low)
-        if (
-            alias is not None
-            and t.low in _PINNED_LOWER
-            and alias not in self.policy.verified_functions
-        ):
+        reason = self.policy.tester_errors.get(alias) if alias else None
+        if reason is not None:
             raise _reject(
-                f"{alias!r} is a saved function that does not match the version Microsoft "
-                f"publishes, so it is blocked. Redeploy it from {_REDEPLOY_URL}."
+                f"{alias!r} is a saved function that reads data the cost guard cannot verify: "
+                f"{reason}"
             )
 
     def has_marker(self, name: str, marker: str) -> bool:

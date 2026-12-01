@@ -1,5 +1,4 @@
 import errno
-import hashlib
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -1333,10 +1332,14 @@ def test_rejected(policy, kql, fragment):
     assert fragment.lower() in str(info.value).lower()
 
 
-# --- ASIM tester functions: invokable only while the saved function is the published one -------
+# --- ASIM tester functions: invokable once their own body passes the guard ---------------------
 
 DATA = Path(__file__).parent / "data"
 TESTERS = ["ASimSchemaTester", "ASimDataTester"]
+PUBLISHED_PARAMS = {
+    "ASimSchemaTester": "T:(ColumnName:string,ColumnType:string),selected_schema:string=''",
+    "ASimDataTester": "T:(*),selected_schema:string=''",
+}
 
 
 def _body(alias):
@@ -1347,10 +1350,18 @@ def _saved(alias, **override):
     """The saved search properties of the published function ``alias``, with overrides."""
     props = {
         "functionAlias": alias,
-        "functionParameters": tp._PINNED_FUNCTIONS[alias][0],
+        "functionParameters": PUBLISHED_PARAMS[alias],
         "query": _body(alias),
     }
     return props | override
+
+
+def _data_tester(query, params="T:(*)", **override):
+    return {
+        "functionAlias": "ASimDataTester",
+        "functionParameters": params,
+        "query": query,
+    } | override
 
 
 def _tester_policy(*searches):
@@ -1364,69 +1375,302 @@ def testers():
     return _tester_policy(*(_saved(alias) for alias in TESTERS))
 
 
+def test_published_functions_are_verified(testers):
+    assert testers.verified_functions == set(TESTERS)
+    assert testers.tester_errors == {}
+
+
 @pytest.mark.parametrize("alias", TESTERS)
-def test_pinned_hash_matches_the_fixture(alias):
-    assert hashlib.sha256(_body(alias).encode()).hexdigest() == tp._PINNED_FUNCTIONS[alias][1]
+def test_reformatted_published_bodies_are_verified(alias):
+    body = (
+        _body(alias)
+        .replace("\n", "\n\n  // a comment\n\t")
+        .replace("| project-rename", "\n\t|  project-rename")
+    )
+    policy = _tester_policy(_saved(alias, query=body + "  // trailing comment"))
+    assert policy.verified_functions == {alias}
 
 
 @pytest.mark.parametrize(
-    "kql",
+    "params",
     [
-        "SigninLogs | getschema | invoke ASimSchemaTester('Dns')",
-        "SigninLogs | take 10 | invoke ASimDataTester('Dns')",
-        "SigninLogs | take 10 | invoke ASimDataTester()",
-        'SigninLogs | invoke ASimDataTester("Dns") | take 1',
-        "SigninLogs | invoke ASimDataTester(); AuditLogs | take 1",
-        "let n = 1; SigninLogs | take n | invoke ASimDataTester()",
+        "T : ( * ) , selected_schema : string = ''",
+        'T:(*),\n  selected_schema:string=""',
+        "T:(*), n:int=5",
+        "T:(*)",
+        "",
     ],
 )
-def test_verified_tester_can_be_invoked(testers, kql):
-    check_sentinel_query(kql, testers)
+def test_differently_spelled_parameters_are_verified(params):
+    policy = _tester_policy(_data_tester("print 1", params))
+    assert policy.verified_functions == {"ASimDataTester"}
 
 
-def test_only_exactly_matching_functions_are_verified():
-    policy = _tester_policy(
-        _saved("ASimDataTester"),
-        _saved("ASimSchemaTester"),
-        _saved("ASimSchemaTester"),  # an identical duplicate is still the published function
-        {"functionAlias": "MyFunc", "query": "print 1"},
-    )
-    assert policy.verified_functions == {"ASimDataTester", "ASimSchemaTester"}
+@pytest.mark.parametrize("alias", TESTERS)
+def test_an_edited_body_that_reads_only_its_input_is_verified(alias):
+    policy = _tester_policy(_saved(alias, query=_body(alias) + "\n| where Result != '' | take 5"))
+    assert policy.verified_functions == {alias}
 
 
-_GOOD = _saved("ASimDataTester")
+@pytest.mark.parametrize(
+    "body",
+    [
+        "T | where x == 1 | take 5",
+        "let n = 3; T | take n",
+        "T // ends in a comment",
+        "SigninLogs | take 1",  # another Analytics table is fine under the normal rules
+    ],
+)
+def test_other_bodies_that_pass_the_guard_are_verified(body):
+    assert _tester_policy(_data_tester(body)).verified_functions == {"ASimDataTester"}
+
+
+_URL_RAW = "https://raw.githubusercontent.com/Azure/Azure-Sentinel/master/x.csv"
+_URL_IANA = "https://www.iana.org/assignments/x.csv"
+
+
+def _external(urls, props=' with (format="csv", IgnoreFirstRecord=true)', schema="(a: string)"):
+    return f"let d = materialize(externaldata {schema} [{urls}]{props}); T | take 1"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _external(f'@"{_URL_RAW}"'),
+        _external(f"'{_URL_IANA}'"),
+        _external(f'h@"{_URL_IANA}"'),
+        _external(f'"{_URL_RAW}", @"{_URL_IANA}"'),
+        _external(f'"{_URL_RAW}"', props=""),
+        f'T | join kind=inner (externaldata (a: string) ["{_URL_RAW}"]) on a',
+    ],
+)
+def test_externaldata_from_the_two_hosts_is_verified(body):
+    assert _tester_policy(_data_tester(body)).verified_functions == {"ASimDataTester"}
+
+
 _QUERY = "SigninLogs | invoke ASimDataTester()"
+_BAD_URLS = [
+    "https://raw.githubusercontent.com.evil.com/x.csv",
+    "http://raw.githubusercontent.com/x.csv",
+    "https://raw.githubusercontent.com@evil.com/x.csv",
+    "https://evil.com/https://raw.githubusercontent.com/x.csv",
+    "https://www.iana.org.evil.com/x.csv",
+    "https://acct.blob.core.windows.net/c/b.csv?sv=2022-11-02&sig=abc",
+]
 _UNVERIFIED = [
-    ("body differs by one byte", _saved("ASimDataTester", query=_body("ASimDataTester") + "\n")),
-    ("one character changed", _saved("ASimDataTester", query="X" + _body("ASimDataTester")[1:])),
-    ("parameters differ", _saved("ASimDataTester", functionParameters="T:(*)")),
-    ("no parameters", {k: v for k, v in _GOOD.items() if k != "functionParameters"}),
-    ("no body", {k: v for k, v in _GOOD.items() if k != "query"}),
-    ("alias case differs", _saved("ASimDataTester", functionAlias="asimdatatester")),
+    ("Aux_CL", _data_tester("Aux_CL | take 1"), "Auxiliary plan"),
+    ("Aux_CL as a later statement", _data_tester("T | take 1; Aux_CL"), "Auxiliary plan"),
+    ("Aux_CL in a join", _data_tester("T | join (Aux_CL) on x"), "Auxiliary plan"),
+    ("saved function", _data_tester("MyFunc() | take 1"), "MyFunc"),
+    ("parser", _data_tester("_Im_Dns() | take 1"), "_Im_Dns"),
+    ("other tester", _data_tester("T | invoke ASimSchemaTester()"), "ASimSchemaTester"),
+    ("itself", _data_tester("T | invoke ASimDataTester()"), "ASimDataTester"),
+    ("escaped table name", _data_tester("['Aux_CL'] | take 1"), "Auxiliary plan"),
+    ("view of Aux_CL", _data_tester("view () { Aux_CL }"), "Auxiliary plan"),
+    ("table in a parameter default", _data_tester("T", "T:(*), s:string=Aux_CL"), "default"),
+    ("function in a parameter default", _data_tester("T", "T:(*), s:string=MyFunc()"), "default"),
+    ("parser in a parameter default", _data_tester("T", "T:(*), s:string=_Im_Dns"), "default"),
+    ("expression default", _data_tester("T", "T:(*), n:int=1+1"), "default"),
+    ("empty default", _data_tester("T", "T:(*), s:string="), "default"),
+    ("comment in the parameters", _data_tester("T", "T:(*) // c"), "comment"),
+    (
+        "comment in the parameters hiding the body's first line",
+        _data_tester('T | where "a" != ```\n) { Aux_CL | where "a" != ```\n // ```', "T:(*) //"),
+        "comment",
+    ),
+    ("http_request plugin", _data_tester("T | evaluate http_request('x')"), "http_request"),
+    ("search", _data_tester("search 'x'"), "search"),
+    ("union *", _data_tester("T | union *"), "union"),
+    ("unknown name", _data_tester("Unknown | take 1"), "Unknown"),
+    ("workspace()", _data_tester("workspace('w').T"), "workspace"),
+    ("the wrapper's name", _data_tester("_tester_body(T)"), "_tester_body"),
+    ("the wrapper's name, any case", _data_tester("T | invoke _Tester_Body()"), "_tester_body"),
+    (
+        "the wrapper's name in the parameters",
+        _data_tester("T", "T:(*), _tester_body:string"),
+        "_tester_body",
+    ),
+    # Parameters and body that would read differently once joined.
+    (
+        "unterminated string in parameters",
+        _data_tester('") { T }; Aux_CL //', 'T:(*), s:string="'),
+        "unterminated",
+    ),
+    (
+        "unterminated quote in parameters",
+        _data_tester("T | take 1", "T:(*), s:string='"),
+        "unterminated",
+    ),
+    (
+        "closing brace in the body",
+        _data_tester("T }; Aux_CL | take 1; let x = () {T"),
+        "unbalanced",
+    ),
+    ("opening brace in the body", _data_tester("T | take 1; let x = () {"), "unbalanced"),
+    ("extra bracket in the body", _data_tester("T | where x in (1))"), "unbalanced"),
+    ("brackets crossing in the body", _data_tester("T | where x in (1]"), "unbalanced"),
+    ("brace in the parameters", _data_tester("T", "T:(*), s:dynamic={}"), "unbalanced"),
+    ("closing bracket in the parameters", _data_tester("T", "T:(*))"), "unbalanced"),
+    ("semicolon in the parameters", _data_tester("T", "T:(*); let x = 1"), "unbalanced"),
+    ("pipe in the parameters", _data_tester("T", "T:(*) | take 1"), "unbalanced"),
+    ("multi-line string in the body", _data_tester("print ```a"), "unterminated"),
+    # Not text, or missing.
+    (
+        "no parameters",
+        {k: v for k, v in _saved("ASimDataTester").items() if k != "functionParameters"},
+        "not text",
+    ),
+    ("parameters not text", _data_tester("T", ["T:(*)"]), "not text"),
+    ("no body", {k: v for k, v in _saved("ASimDataTester").items() if k != "query"}, "not text"),
+    ("body not text", _data_tester(5), "not text"),
+    ("body null", _data_tester(None), "not text"),
+    ("body not valid unicode", _data_tester("\ud800"), "unexpected character"),
+    (
+        "alias case differs",
+        _saved("ASimDataTester", functionAlias="asimdatatester"),
+        "spelled exactly",
+    ),
+    (
+        "alias in upper case",
+        _saved("ASimDataTester", functionAlias="ASIMDATATESTER"),
+        "spelled exactly",
+    ),
+    # externaldata outside the published shape.
+    *[
+        (f"externaldata from {url}", _data_tester(_external(f'@"{url}"')), "externaldata")
+        for url in _BAD_URLS
+    ],
+    (
+        "externaldata, strcat URL",
+        _data_tester(_external(f'strcat("{_URL_RAW[:30]}", "x")')),
+        "externaldata",
+    ),
+    (
+        "externaldata, concatenated strings",
+        _data_tester(_external(f'"{_URL_RAW}" "x"')),
+        "externaldata",
+    ),
+    ("externaldata, name as URL", _data_tester(_external("u")), "externaldata"),
+    (
+        "externaldata, one URL bad",
+        _data_tester(_external(f'"{_URL_RAW}", "http://evil.com/"')),
+        "externaldata",
+    ),
+    ("externaldata, no URL", _data_tester(_external("")), "externaldata"),
+    ("externaldata, trailing comma", _data_tester(_external(f'"{_URL_RAW}",')), "externaldata"),
+    (
+        "externaldata, no schema",
+        _data_tester(f'externaldata ["{_URL_RAW}"] | take 1'),
+        "externaldata",
+    ),
+    (
+        "externaldata, call in the schema",
+        _data_tester(_external(f'"{_URL_RAW}"', schema="(a: dynamic(1))")),
+        "externaldata",
+    ),
+    (
+        "externaldata, nested properties",
+        _data_tester(_external(f'"{_URL_RAW}"', props=" with (f=(Aux_CL))")),
+        "externaldata",
+    ),
+    (
+        "externaldata, with and no properties",
+        _data_tester(_external(f'"{_URL_RAW}"', props=" with")),
+        "externaldata",
+    ),
+    (
+        "externaldata, escaped escape",
+        _data_tester(_external('"\\u0068ttps://www.iana.org/x"')),
+        "externaldata",
+    ),
+    (
+        "externaldata, not first",
+        _data_tester(
+            f'T | extend x = externaldata (a:string) ["{_URL_RAW}"] | where externaldata == 1'
+        ),
+        "externaldata",
+    ),
 ]
 
 
-@pytest.mark.parametrize(("why", "saved"), _UNVERIFIED, ids=[w for w, _ in _UNVERIFIED])
-def test_a_saved_function_that_differs_is_rejected(why, saved):
-    with pytest.raises(ConfigurationError, match="aka.ms/ASimTestingTools"):
-        check_sentinel_query(_QUERY, _tester_policy(saved))
-
-
-def test_a_body_that_is_not_valid_unicode_is_just_unverified():
-    policy = _tester_policy(_saved("ASimDataTester", query="\ud800"))
-    assert policy.verified_functions == set()
-
-
-def test_a_duplicate_with_a_different_body_unverifies_the_alias():
-    policy = _tester_policy(_GOOD, _saved("ASimDataTester", query="Aux_CL"))
-    with pytest.raises(ConfigurationError, match="aka.ms/ASimTestingTools"):
+@pytest.mark.parametrize(
+    ("saved", "fragment"),
+    [(saved, fragment) for _, saved, fragment in _UNVERIFIED],
+    ids=[why for why, _, _ in _UNVERIFIED],
+)
+def test_an_unverifiable_tester_is_rejected_with_the_reason(saved, fragment):
+    policy = _tester_policy(saved, {"functionAlias": "MyFunc"})
+    assert policy.verified_functions == frozenset()
+    with pytest.raises(ConfigurationError) as info:
         check_sentinel_query(_QUERY, policy)
+    message = str(info.value)
+    assert "saved function that reads data the cost guard cannot verify" in message
+    assert fragment.lower() in message.lower()
+    assert message.count("The query was not sent.") == 1
+    assert message.lower().startswith("cost guard: 'asimdatatester'")
 
 
-def test_a_duplicate_with_another_case_unverifies_the_alias():
-    policy = _tester_policy(_GOOD, _saved("ASimDataTester", functionAlias="ASIMDataTester"))
-    with pytest.raises(ConfigurationError, match="aka.ms/ASimTestingTools"):
-        check_sentinel_query(_QUERY, policy)
+def test_the_reason_is_kept_per_alias():
+    policy = _tester_policy(_saved("ASimSchemaTester"), _data_tester("Aux_CL"))
+    assert policy.verified_functions == {"ASimSchemaTester"}
+    assert set(policy.tester_errors) == {"ASimDataTester"}
+    check_sentinel_query("SigninLogs | invoke ASimSchemaTester()", policy)
+
+
+@pytest.mark.parametrize(
+    "copy",
+    [
+        _data_tester("Aux_CL"),
+        _data_tester("T", "T:(*)) {"),
+        _saved("ASimDataTester", functionAlias="ASIMDataTester"),
+    ],
+)
+def test_a_duplicate_that_fails_unverifies_the_alias(copy):
+    for searches in ([_saved("ASimDataTester"), copy], [copy, _saved("ASimDataTester")]):
+        policy = _tester_policy(*searches)
+        assert policy.verified_functions == frozenset()
+        with pytest.raises(ConfigurationError, match="cannot verify"):
+            check_sentinel_query(_QUERY, policy)
+
+
+def test_identical_duplicates_are_verified():
+    policy = _tester_policy(_saved("ASimDataTester"), _saved("ASimDataTester"))
+    assert policy.verified_functions == {"ASimDataTester"}
+
+
+def test_a_wrapper_that_tokenizes_differently_from_its_parts_is_unverified():
+    real = tp.tokenize
+
+    def tokenize(text):
+        tokens = real(text)
+        return [*tokens, tp.Token("id", "x")] if text.startswith("let _tester_body") else tokens
+
+    with mock.patch.object(tp, "tokenize", tokenize):
+        policy = _tester_policy(_data_tester("T | take 1"))
+    assert policy.verified_functions == frozenset()
+    assert "not read the same way" in policy.tester_errors["ASimDataTester"]
+
+
+def test_a_failure_to_analyse_is_unverified_not_an_error():
+    with mock.patch.object(tp, "_run_guard", side_effect=IndexError):
+        policy = _tester_policy(_saved("ASimDataTester"))
+    assert policy.verified_functions == frozenset()
+    assert "could not be analysed" in policy.tester_errors["ASimDataTester"]
+
+
+def test_the_body_is_not_logged(caplog):
+    secret = "SECRET_TABLE_xyz"
+    with caplog.at_level(logging.DEBUG):
+        _tester_policy(_data_tester(f"{secret} | take 1", "T:(*), secret_param:string"))
+    assert secret not in caplog.text
+    assert "secret_param" not in caplog.text
+
+
+@pytest.mark.parametrize("url", [_URL_RAW, _URL_IANA])
+def test_externaldata_is_still_rejected_in_a_query(testers, url):
+    kql = f'SigninLogs | join (externaldata (a: string) [@"{url}"] with (format="csv")) on a'
+    with pytest.raises(ConfigurationError, match="externaldata"):
+        check_sentinel_query(kql, testers)
 
 
 def test_a_tester_missing_from_the_saved_functions_is_rejected():

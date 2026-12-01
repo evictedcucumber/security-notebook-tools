@@ -133,12 +133,14 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      `let`, a parameter or `as` is rejected unless that name is a `let` function, even if it is also a built-in name (`let min = 1; print min(2, 3)`);
    - an `invoke` of the ASIM tester functions unless it is exactly `| invoke ASimSchemaTester()`
      or `| invoke ASimDataTester()`, each with no argument or one plain string literal. The
-     name must be spelled as shown and not bound by `let`, a parameter or `as`, and the
-     workspace's saved function of that name must have exactly the parameters and body that
-     Microsoft publishes (`Azure/Azure-Sentinel`, `ASIM/dev/ASimTester`; the body is pinned by
-     SHA-256 and reads no workspace table). A saved function that differs, even by one byte, is
-     rejected: redeploy it from <https://aka.ms/ASimTestingTools>. The piped input is checked
-     as usual, and every other use of the name is rejected;
+     name must be spelled as shown and not bound by `let`, a parameter or `as`. The workspace's
+     own saved function of that name, whatever its version, must pass the rules in this list
+     itself, so it may read only its piped input and Analytics tables. Its parameters may have
+     no comments, and each default must be one string or number literal. The one exception is
+     `externaldata (columns) [urls]`, allowed in these bodies only when every URL is a plain
+     string starting `https://raw.githubusercontent.com/` or `https://www.iana.org/`, as the
+     published functions use. A function that fails is rejected with the reason when invoked.
+     The piped input is checked as usual, and every other use of the name is rejected;
    - a function defined with `let` (a `(...) { ... }` lambda, a `view`, or an alias of one)
      whose name is a KQL keyword or operator, or any part of a hyphenated operator (`take`,
      `project`, `keep`, `kv`, `away` ...). Scalar and tabular `let`s may use such names

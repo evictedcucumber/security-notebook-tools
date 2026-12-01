@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The Sentinel cost guard no longer requires the ASIM tester saved functions to match
+  Microsoft's published text. `| invoke ASimSchemaTester()` and `| invoke ASimDataTester()` are
+  accepted when the workspace's own saved function passes the guard's normal rules, so older or
+  edited versions work, and `externaldata` is allowed in them only from
+  `https://raw.githubusercontent.com/` and `https://www.iana.org/`. A function that fails is
+  rejected with the reason.
+
 ## 14.2.0 - 2026-12-01
 
 ### Added
