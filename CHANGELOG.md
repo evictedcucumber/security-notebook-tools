@@ -9,6 +9,13 @@
   but only when the workspace's saved function has exactly the published parameters and body.
   A saved function that differs is still rejected.
 
+## 14.1.1 - 2026-12-01
+
+### Fixed
+
+- In a notebook, an error from a public function shows its card once instead of twice (above
+  and below the error line). IPython renders the error a second time to store it in history.
+
 ## 14.1.0 - 2026-12-01
 
 ### Added

@@ -97,27 +97,36 @@ def _standard_lines(exc: BaseException) -> list[str]:
     return escape_controls("".join(traceback.format_exception(exc))).splitlines()
 
 
-def _html_capable() -> bool:
-    """Whether the running shell is a notebook kernel, which can show an HTML card."""
+def _notebook_shell() -> Any:
+    """The running IPython shell if it is a notebook kernel, which can show an HTML card."""
     if not _in_ipython():
-        return False
+        return None
     shell = sys.modules["IPython"].get_ipython()
-    return type(shell).__name__ == "ZMQInteractiveShell"
+    return shell if type(shell).__name__ == "ZMQInteractiveShell" else None
 
 
 def attach_cell_display(exc: BaseException) -> None:
-    """Make IPython show ``exc`` as the HTML card (idempotent, never raises)."""
+    """Make IPython show ``exc`` as the HTML card (idempotent, never raises).
+
+    IPython calls the hook twice per failed cell (to show the error, then to store it in
+    history), so the card is displayed once per cell execution.
+    """
     with contextlib.suppress(Exception):
         if "_render_traceback_" in vars(exc):
             return
+        shown_in: list[object] = []
 
         def render_traceback(*_: Any) -> list[str]:
             try:
-                if not _html_capable():
+                shell = _notebook_shell()
+                if shell is None:
                     return _standard_lines(exc)
-                from IPython.display import display
+                cell = getattr(shell, "execution_count", None)
+                if shown_in != [cell]:
+                    from IPython.display import display
 
-                display(_Html(error_html(exc)))
+                    display(_Html(error_html(exc)))
+                    shown_in[:] = [cell]
                 lines = escape_controls(str(exc)).splitlines()
                 return [f"{type(exc).__name__}: {lines[0] if lines else ''}"]
             except Exception:
