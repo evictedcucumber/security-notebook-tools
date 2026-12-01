@@ -109,7 +109,8 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      to read only its input;
    - `union` with a wildcard operand (`union *`, `union Sec*`);
    - any identifier, anywhere, equal to a table that is not on the Analytics plan (a missing
-     plan counts as not Analytics) or to a saved function alias;
+     plan counts as not Analytics) or to a saved function alias (the one exception is the
+     target of `| invoke ASimSchemaTester(...)` or `| invoke ASimDataTester(...)`, below);
    - **an operator after a pipe that is not on the allowlist** of tabular operators:
      `where`/`filter`, `project`, `project-away`, `project-keep`, `project-rename`,
      `project-reorder`, `extend`, `summarize`, `count`, `take`/`limit`, `top`, `top-nested`,
@@ -125,11 +126,19 @@ runs client-side before the query is sent, in `exec_query` and in the Sentinel c
      function and not a function defined with `let f = (...) { ... }` that is in scope.** This
      rejects saved functions and the built-in Sentinel parsers (`_Im_*`, `_ASim_*`, which are
      not saved searches) and `_GetWatchlist()`. The target of `invoke` must be a `let`
-     function; a lone name passed to a tabular parameter of one must be `let`-bound or an
-     Analytics table (a column may be passed to a scalar parameter such as `(s:string)`, unless
-     the call uses named arguments, has too many or too few arguments, or the function was
-     redefined or shadowed). A call to a name bound by `let`, a parameter or `as` is rejected unless that name is a `let` function,
-     even if it is also a built-in name (`let min = 1; print min(2, 3)`);
+     function, except the two ASIM testers described below; a lone name passed to a tabular
+     parameter of one must be `let`-bound or an Analytics table (a column may be passed to a
+     scalar parameter such as `(s:string)`, unless the call uses named arguments, has too many
+     or too few arguments, or the function was redefined or shadowed). A call to a name bound by
+     `let`, a parameter or `as` is rejected unless that name is a `let` function, even if it is also a built-in name (`let min = 1; print min(2, 3)`);
+   - an `invoke` of the ASIM tester functions unless it is exactly `| invoke ASimSchemaTester()`
+     or `| invoke ASimDataTester()`, each with no argument or one plain string literal. The
+     name must be spelled as shown and not bound by `let`, a parameter or `as`, and the
+     workspace's saved function of that name must have exactly the parameters and body that
+     Microsoft publishes (`Azure/Azure-Sentinel`, `ASIM/dev/ASimTester`; the body is pinned by
+     SHA-256 and reads no workspace table). A saved function that differs, even by one byte, is
+     rejected: redeploy it from <https://aka.ms/ASimTestingTools>. The piped input is checked
+     as usual, and every other use of the name is rejected;
    - a function defined with `let` (a `(...) { ... }` lambda, a `view`, or an alias of one)
      whose name is a KQL keyword or operator, or any part of a hyphenated operator (`take`,
      `project`, `keep`, `kv`, `away` ...). Scalar and tabular `let`s may use such names

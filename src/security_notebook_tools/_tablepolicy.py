@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 import re
@@ -180,6 +181,22 @@ _LOOKUP_PLUGINS = frozenset({"ipv4_lookup", "ipv6_lookup", "geo_polygon_lookup",
 # check runs, so a range up to this much past the retention is not worth a warning.
 RETENTION_GRACE = timedelta(days=1)
 
+# Alias -> (functionParameters, sha256 of query), from Azure/Azure-Sentinel ASIM/dev/ASimTester/:
+# ASimSchemaTester.json @ f60d353cd25bbb3f8991dcd7f4cf6e396a71d5ba, ASimDataTester.json @
+# c536c799c27eaa3e407d561ef774e4172ed1556c.
+_PINNED_FUNCTIONS = {
+    "ASimSchemaTester": (
+        "T:(ColumnName:string,ColumnType:string),selected_schema:string=''",
+        "e2edab0dfb7c21a9fbff77e1474edfbcb3e370b430a1154ea61d9f0372aed40e",
+    ),
+    "ASimDataTester": (
+        "T:(*),selected_schema:string=''",
+        "d067db63c0881762020ab0354efa64f0edb93cad82d903f6803b9ad688ffbe0e",
+    ),
+}
+_PINNED_LOWER = frozenset(alias.lower() for alias in _PINNED_FUNCTIONS)
+_REDEPLOY_URL = "https://aka.ms/ASimTestingTools"
+
 
 @dataclass(frozen=True)
 class TablePolicy:
@@ -189,6 +206,9 @@ class TablePolicy:
         customer_id: The workspace GUID (``customerId``) reported by Azure Resource Manager.
         tables: Lower-case table name -> ``(name, plan)``. A missing plan is ``""``.
         functions: Lower-case saved-function alias -> alias.
+        verified_functions: Aliases of the saved functions in :data:`_PINNED_FUNCTIONS` whose
+            saved search has exactly the published alias, parameters and body (an alias listed
+            twice must match every time). Only these may be invoked, as ``| invoke Alias()``.
         retention: Lower-case table name -> ``(retentionInDays, totalRetentionInDays)``: the days
             kept in Analytics and in total. Either is ``None`` when ARM did not report an integer.
             Used only for a warning; it never takes part in the cost guard.
@@ -202,6 +222,7 @@ class TablePolicy:
     customer_id: str
     tables: dict[str, tuple[str, str]] = field(default_factory=dict)
     functions: dict[str, str] = field(default_factory=dict)
+    verified_functions: frozenset[str] = frozenset()
     retention: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
     fetched_at: float | None = field(default=None, compare=False)
     account: str | None = field(default=None, compare=False)
@@ -210,6 +231,18 @@ class TablePolicy:
 def _days(value: object) -> int | None:
     """A retention value if it is a positive integer (not a bool), else ``None``."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _matches_pin(alias: str, props: dict[str, Any]) -> bool:
+    """True if the saved search has exactly the pinned parameters and body of ``alias``."""
+    pin = _PINNED_FUNCTIONS.get(alias)
+    query = props.get("query")
+    return (
+        pin is not None
+        and props.get("functionParameters") == pin[0]
+        and isinstance(query, str)
+        and hashlib.sha256(query.encode(errors="surrogatepass")).hexdigest() == pin[1]
+    )
 
 
 def _is_analytics(plan: str) -> bool:
@@ -374,13 +407,22 @@ def _fetch_policy(
         raise QueryError("the workspace reports no tables")
 
     functions: dict[str, str] = {}
+    matching: set[str] = set()
+    other: set[str] = set()
     for item in searches:
-        alias = _props(item, "saved search").get("functionAlias")
+        props = _props(item, "saved search")
+        alias = props.get("functionAlias")
         if isinstance(alias, str) and alias:
             functions[alias.lower()] = alias
+            (matching if _matches_pin(alias, props) else other).add(alias.lower())
+    verified = frozenset(functions[low] for low in matching - other)
 
     return TablePolicy(
-        customer_id=customer_id, tables=table_map, functions=functions, retention=retention
+        customer_id=customer_id,
+        tables=table_map,
+        functions=functions,
+        verified_functions=verified,
+        retention=retention,
     )
 
 
@@ -563,7 +605,9 @@ def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
       ``externaldata`` and ``evaluate`` plugins that read external data;
     * ``union`` with a wildcard operand (``union *``, ``union Sec*``);
     * any identifier anywhere that is the name of a table not on the Analytics plan or of a saved
-      function;
+      function, except the target of ``| invoke ASimSchemaTester(...)`` or
+      ``| invoke ASimDataTester(...)`` (no argument or one string) when the saved function
+      matches the published one exactly (see :data:`_PINNED_FUNCTIONS`);
     * any tabular data source that is not a ``let``-bound name or an Analytics table: the start
       of each statement, the right-hand side of ``let``, ``union`` / ``join`` / ``lookup``
       operands, the first name inside ``(`` or ``{`` when followed by ``|``, ``)`` or ``}``
@@ -807,6 +851,7 @@ class _Analyzer:
         self.noncall: set[int] = set()  # identifiers before "(" that are not function calls
         self.call_opens: set[int] = set()  # "(" of function calls (see `open_bracket`)
         self.plugins: set[int] = set()  # evaluate plugin names (checked against ALLOWED_PLUGINS)
+        self.verified: set[int] = set()  # `invoke` targets that are verified saved functions
         self.pattern: set[int] = set()  # "(" of graph-match patterns: not sub-queries
         self.has_body = False
         # `arg("").Table` expressions (Azure Resource Graph, free): start index -> table index
@@ -853,6 +898,7 @@ class _Analyzer:
                 f"table {entry[0]!r} is on the {plan} plan; only Analytics-plan tables can be "
                 f"queried because {_REASON}."
             )
+        self.check_unverified(t)
         if low in self.policy.functions:
             raise _reject(
                 f"{self.policy.functions[low]!r} is a saved function or parser in this "
@@ -875,6 +921,19 @@ class _Analyzer:
             f"workspace. Unknown names are rejected because they might resolve to data that "
             f"bills per GB scanned ({_REASON})."
         )
+
+    def check_unverified(self, t: Token) -> None:
+        """Reject a saved function named like a pinned one that is not the published version."""
+        alias = self.policy.functions.get(t.low)
+        if (
+            alias is not None
+            and t.low in _PINNED_LOWER
+            and alias not in self.policy.verified_functions
+        ):
+            raise _reject(
+                f"{alias!r} is a saved function that does not match the version Microsoft "
+                f"publishes, so it is blocked. Redeploy it from {_REDEPLOY_URL}."
+            )
 
     def has_marker(self, name: str, marker: str) -> bool:
         """True if ``name + marker`` is recorded in a scope that is still open."""
@@ -1090,6 +1149,8 @@ class _Analyzer:
         self.statement_start(0, top=True)
         for i, t in enumerate(self.t):
             if t.kind == "id":
+                if i in self.verified:  # set by do_invoke, which ran at the earlier `invoke`
+                    continue
                 self.forbidden_name(t)
                 prev = self.tok(i - 1)
                 if self.p(i + 1, "("):
@@ -1465,12 +1526,37 @@ class _Analyzer:
 
     def do_invoke(self, i: int) -> None:
         target = self.tok(i + 1)
+        if self.is_verified_call(i):
+            self.verified.add(i + 1)
+            return
         if target is None or target.kind != "id" or not self.is_function(target.text):
+            if target is not None and target.kind == "id":
+                self.check_unverified(target)
             raise _reject(
                 f"the target of `invoke` ({target.text if target else 'none'}) must be a function "
                 "defined with `let` in this query (other functions can read tables whose plan "
                 f"cannot be verified: {_REASON})."
             )
+
+    def is_verified_call(self, i: int) -> bool:
+        """True for ``| invoke Alias()`` or ``| invoke Alias('text')`` at the ``invoke`` at ``i``.
+
+        ``Alias`` must be a verified saved function (see :attr:`TablePolicy.verified_functions`),
+        written exactly and not bound in the query. Any other argument or form is not accepted.
+        """
+        alias, arg = self.tok(i + 1), self.tok(i + 3)
+        if alias is None or alias.kind != "id" or alias.quoted:
+            return False
+        if alias.text not in self.policy.verified_functions:
+            return False
+        if not (self.p(i - 1, "|") and self.p(i + 2, "(")):
+            return False
+        if alias.low in self.policy.tables or self.is_bound(alias.text):
+            return False
+        close = i + 4 if arg is not None and arg.kind == "str" and arg.raw[:1] in "'\"" else i + 3
+        return self.p(close, ")") and (
+            self.tok(close + 1) is None or self.p(close + 1, "|", ";", ")", "}")
+        )
 
     # -- operators --
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The Sentinel cost guard accepts `| invoke ASimSchemaTester()` and `| invoke ASimDataTester()`
+  (no argument or one string), the ASIM testing tools from <https://aka.ms/ASimTestingTools>,
+  but only when the workspace's saved function has exactly the published parameters and body.
+  A saved function that differs is still rejected.
+
 ## 14.1.0 - 2026-12-01
 
 ### Added

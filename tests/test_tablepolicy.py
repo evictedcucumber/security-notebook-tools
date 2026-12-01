@@ -1,7 +1,9 @@
 import errno
+import hashlib
 import logging
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -47,13 +49,18 @@ def _table_item(name, plan, extra=None):
     return {"name": name, "properties": props}
 
 
-def _arm(tables=TABLES, functions=FUNCTIONS, customer_id=WS, table_pages=None):
-    """A fake ``_get_json``: URL -> payload. ``table_pages`` splits the tables over pages."""
+def _arm(tables=TABLES, functions=FUNCTIONS, customer_id=WS, table_pages=None, searches=None):
+    """A fake ``_get_json``: URL -> payload. ``table_pages`` splits the tables over pages.
+
+    ``searches`` are the properties of the saved searches; it replaces ``functions``.
+    """
     pages = table_pages or [tables]
+    if searches is None:
+        searches = [{"functionAlias": f} for f in functions]
     answers = {
         WORKSPACE_URL: {"properties": {"customerId": customer_id}},
         SEARCHES_URL: {
-            "value": [{"properties": {"functionAlias": f}} for f in functions]
+            "value": [{"properties": props} for props in searches]
             + [{"properties": {"displayName": "plain saved search"}}]
         },
     }
@@ -1324,6 +1331,177 @@ def test_rejected(policy, kql, fragment):
     with pytest.raises(ConfigurationError) as info:
         check_sentinel_query(kql, policy)
     assert fragment.lower() in str(info.value).lower()
+
+
+# --- ASIM tester functions: invokable only while the saved function is the published one -------
+
+DATA = Path(__file__).parent / "data"
+TESTERS = ["ASimSchemaTester", "ASimDataTester"]
+
+
+def _body(alias):
+    return (DATA / f"{alias}.kql").read_bytes().decode()  # bytes: no newline translation
+
+
+def _saved(alias, **override):
+    """The saved search properties of the published function ``alias``, with overrides."""
+    props = {
+        "functionAlias": alias,
+        "functionParameters": tp._PINNED_FUNCTIONS[alias][0],
+        "query": _body(alias),
+    }
+    return props | override
+
+
+def _tester_policy(*searches):
+    fake = _arm(searches=list(searches))
+    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+        return tp.get_policy(RID, WS, mock.Mock())
+
+
+@pytest.fixture
+def testers():
+    return _tester_policy(*(_saved(alias) for alias in TESTERS))
+
+
+@pytest.mark.parametrize("alias", TESTERS)
+def test_pinned_hash_matches_the_fixture(alias):
+    assert hashlib.sha256(_body(alias).encode()).hexdigest() == tp._PINNED_FUNCTIONS[alias][1]
+
+
+@pytest.mark.parametrize(
+    "kql",
+    [
+        "SigninLogs | getschema | invoke ASimSchemaTester('Dns')",
+        "SigninLogs | take 10 | invoke ASimDataTester('Dns')",
+        "SigninLogs | take 10 | invoke ASimDataTester()",
+        'SigninLogs | invoke ASimDataTester("Dns") | take 1',
+        "SigninLogs | invoke ASimDataTester(); AuditLogs | take 1",
+        "let n = 1; SigninLogs | take n | invoke ASimDataTester()",
+    ],
+)
+def test_verified_tester_can_be_invoked(testers, kql):
+    check_sentinel_query(kql, testers)
+
+
+def test_only_exactly_matching_functions_are_verified():
+    policy = _tester_policy(
+        _saved("ASimDataTester"),
+        _saved("ASimSchemaTester"),
+        _saved("ASimSchemaTester"),  # an identical duplicate is still the published function
+        {"functionAlias": "MyFunc", "query": "print 1"},
+    )
+    assert policy.verified_functions == {"ASimDataTester", "ASimSchemaTester"}
+
+
+_GOOD = _saved("ASimDataTester")
+_QUERY = "SigninLogs | invoke ASimDataTester()"
+_UNVERIFIED = [
+    ("body differs by one byte", _saved("ASimDataTester", query=_body("ASimDataTester") + "\n")),
+    ("one character changed", _saved("ASimDataTester", query="X" + _body("ASimDataTester")[1:])),
+    ("parameters differ", _saved("ASimDataTester", functionParameters="T:(*)")),
+    ("no parameters", {k: v for k, v in _GOOD.items() if k != "functionParameters"}),
+    ("no body", {k: v for k, v in _GOOD.items() if k != "query"}),
+    ("alias case differs", _saved("ASimDataTester", functionAlias="asimdatatester")),
+]
+
+
+@pytest.mark.parametrize(("why", "saved"), _UNVERIFIED, ids=[w for w, _ in _UNVERIFIED])
+def test_a_saved_function_that_differs_is_rejected(why, saved):
+    with pytest.raises(ConfigurationError, match="aka.ms/ASimTestingTools"):
+        check_sentinel_query(_QUERY, _tester_policy(saved))
+
+
+def test_a_body_that_is_not_valid_unicode_is_just_unverified():
+    policy = _tester_policy(_saved("ASimDataTester", query="\ud800"))
+    assert policy.verified_functions == set()
+
+
+def test_a_duplicate_with_a_different_body_unverifies_the_alias():
+    policy = _tester_policy(_GOOD, _saved("ASimDataTester", query="Aux_CL"))
+    with pytest.raises(ConfigurationError, match="aka.ms/ASimTestingTools"):
+        check_sentinel_query(_QUERY, policy)
+
+
+def test_a_duplicate_with_another_case_unverifies_the_alias():
+    policy = _tester_policy(_GOOD, _saved("ASimDataTester", functionAlias="ASIMDataTester"))
+    with pytest.raises(ConfigurationError, match="aka.ms/ASimTestingTools"):
+        check_sentinel_query(_QUERY, policy)
+
+
+def test_a_tester_missing_from_the_saved_functions_is_rejected():
+    # Fail closed: only a verified saved function may be invoked, so an absent one is an error.
+    with pytest.raises(ConfigurationError, match="must be a function defined with `let`"):
+        check_sentinel_query(_QUERY, _tester_policy())
+
+
+TESTER_REJECTED = [
+    ("asimdatatester", "SigninLogs | invoke asimdatatester()", "invoke"),
+    ("ASIMDataTester", "SigninLogs | invoke ASIMDataTester('Dns')", "invoke"),
+    ("source position", "ASimDataTester | take 1", "saved function"),
+    ("bare call", "ASimDataTester('Dns')", "saved function"),
+    ("without invoke", "SigninLogs | where x == ASimDataTester()", "saved function"),
+    ("extend", "SigninLogs | extend x = ASimDataTester", "saved function"),
+    ("table argument", "SigninLogs | invoke ASimDataTester(Aux_CL)", "invoke"),
+    ("column argument", "SigninLogs | invoke ASimDataTester(Col)", "invoke"),
+    ("named table", "SigninLogs | invoke ASimDataTester(T=Aux_CL)", "invoke"),
+    ("named string", "SigninLogs | invoke ASimDataTester(selected_schema='Dns')", "invoke"),
+    ("call argument", "SigninLogs | invoke ASimDataTester(strcat('a'))", "invoke"),
+    ("two arguments", "SigninLogs | invoke ASimDataTester('a', 'b')", "invoke"),
+    ("adjacent strings", "SigninLogs | invoke ASimDataTester('a' 'b')", "invoke"),
+    ("number", "SigninLogs | invoke ASimDataTester(1)", "invoke"),
+    ("verbatim string", "SigninLogs | invoke ASimDataTester(@'a')", "invoke"),
+    ("string name", 'SigninLogs | invoke "ASimDataTester"()', "invoke"),
+    ("escaped", "SigninLogs | invoke ['ASimDataTester']()", "escaped name"),
+    ("escaped call", "SigninLogs | invoke ['ASimDataTester']('Dns')", "escaped name"),
+    ("no call", "SigninLogs | invoke ASimDataTester", "invoke"),
+    ("after the call", "SigninLogs | invoke ASimDataTester().x", "invoke"),
+    ("not an operator", "print invoke ASimDataTester()", "invoke"),
+    ("used again", "SigninLogs | invoke ASimDataTester() | join (ASimDataTester) on x", "saved"),
+    (
+        "used again as a call",
+        "SigninLogs | invoke ASimDataTester() | extend y = ASimDataTester()",
+        "saved function",
+    ),
+    (
+        "shadowed by let",
+        "let ASimDataTester = (T:(*)) { Aux_CL }; SigninLogs | invoke ASimDataTester()",
+        "saved function",
+    ),
+    (
+        "shadowed by a parameter",
+        "let g = (ASimDataTester:string) { SigninLogs | invoke ASimDataTester() }; g('x')",
+        "saved function",
+    ),
+    ("shadowed by as", "SigninLogs | as ASimDataTester | invoke ASimDataTester()", "saved"),
+    ("restricted input", "Aux_CL | invoke ASimDataTester()", "Auxiliary plan"),
+    ("restricted input, schema", "Basic_CL | getschema | invoke ASimSchemaTester()", "Basic plan"),
+    ("unknown input", "Unknown | invoke ASimDataTester('Dns')", "Unknown"),
+    ("function input", "MyFunc() | invoke ASimDataTester()", "MyFunc"),
+    ("let function input", "SigninLogs | invoke MyFunc() | invoke ASimDataTester()", "MyFunc"),
+    ("other saved function", "SigninLogs | invoke MyFunc('Dns')", "MyFunc"),
+]
+
+
+@pytest.mark.parametrize(
+    ("kql", "fragment"),
+    [(kql, fragment) for _, kql, fragment in TESTER_REJECTED],
+    ids=[why for why, _, _ in TESTER_REJECTED],
+)
+def test_tester_misuse_is_rejected(kql, fragment):
+    policy = _tester_policy(*(_saved(alias) for alias in TESTERS), {"functionAlias": "MyFunc"})
+    with pytest.raises(ConfigurationError) as info:
+        check_sentinel_query(kql, policy)
+    assert fragment.lower() in str(info.value).lower()
+
+
+@pytest.mark.parametrize("alias", TESTERS)
+def test_a_table_with_the_name_of_a_tester_is_not_invokable(alias):
+    fake = _arm(tables=[*TABLES, (alias, "Analytics")], searches=[_saved(a) for a in TESTERS])
+    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+        policy = tp.get_policy(RID, WS, mock.Mock())
+    with pytest.raises(ConfigurationError):
+        check_sentinel_query(f"SigninLogs | invoke {alias}()", policy)
 
 
 @pytest.mark.parametrize(
