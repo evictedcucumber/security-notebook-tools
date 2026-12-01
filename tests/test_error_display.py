@@ -117,6 +117,21 @@ def test_ipython_path_displays_once_and_returns_one_line(monkeypatch):
     assert "Query failed" in shown[0]._repr_html_()
 
 
+def test_card_displayed_once_per_cell(monkeypatch):
+    shown = []
+    _fake_ipython(monkeypatch, shown)
+    shell = ZMQInteractiveShell()
+    shell.execution_count = 5
+    sys.modules["IPython"].get_ipython = lambda: shell
+    exc = _raised(QueryError("plain"))
+    attach_cell_display(exc)
+    assert exc._render_traceback_() == exc._render_traceback_() == ["QueryError: plain"]
+    assert len(shown) == 1
+    shell.execution_count = 6
+    exc._render_traceback_()
+    assert len(shown) == 2
+
+
 def test_non_ipython_path_returns_traceback_lines(monkeypatch):
     monkeypatch.setattr(display_mod, "_in_ipython", lambda: False)
     exc = _raised(QueryError("plain"))

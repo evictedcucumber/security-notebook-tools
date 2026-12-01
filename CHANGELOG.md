@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- In a notebook, an error from a public function shows its card once instead of twice (above
+  and below the error line). IPython renders the error a second time to store it in history.
+
 ## 14.1.0 - 2026-12-01
 
 ### Added
