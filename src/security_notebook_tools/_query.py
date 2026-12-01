@@ -113,6 +113,18 @@ def _check_kql(kql: object) -> None:
         raise ConfigurationError("kql must not be blank.")
 
 
+def _append_kql(kql: object, append: object) -> object:
+    """Return ``kql`` with ``append`` on a new line after it, or ``kql`` if ``append`` is None."""
+    if append is None:
+        return kql
+    _check_kql(kql)
+    if not isinstance(append, str):
+        raise ConfigurationError(f"append must be a string, got {type(append).__name__}.")
+    if not append.strip():
+        raise ConfigurationError("append must not be blank.")
+    return f"{kql.rstrip()}\n{append.strip()}"
+
+
 def _check_timeout(timeout: object) -> None:
     """Raise ``ConfigurationError`` unless ``timeout`` is a positive ``int`` a timedelta holds."""
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
@@ -740,6 +752,7 @@ def exec_query(
     kql: str,
     timespan: Timespan | None = None,
     *,
+    append: str | None = None,
     target: Target = "sentinel",
     timeout: int = DEFAULT_TIMEOUT,
     cache: bool = True,
@@ -838,6 +851,11 @@ def exec_query(
             ``(start, end)`` tuple of datetimes, or a ``(start, timedelta)`` tuple. See the
             time range rules above. Passing it with ``target="adx"`` raises an error; filter
             on time in the KQL instead.
+        append: KQL to add after ``kql`` for this call, such as ``"| sample 10"``, so a saved
+            query can be reused with an extra step. It goes on a new line after ``kql`` (so a
+            trailing ``//`` comment does not swallow it) and the combined text is what runs:
+            the checks above, the time range rules and the cache key all see it. Default None
+            (nothing added); otherwise a non-blank string.
         target: ``"sentinel"`` (default) or ``"adx"``.
         timeout: Server-side timeout in seconds (default 300); must be a positive
             ``int`` of at most about 292 years (49 days on Windows). Applies to both targets.
@@ -880,7 +898,8 @@ def exec_query(
         long-term retention, which these queries cannot read. Nothing is skipped.
 
     Raises:
-        ConfigurationError: ``kql`` is not a string or is blank, ``timeout`` is not a positive
+        ConfigurationError: ``kql`` or ``append`` is not a string or is blank (``append`` may
+            also be None), ``timeout`` is not a positive
             integer or is above the largest allowed (about 292 years, 49 days on Windows),
             ``cache``, ``raise_on_partial``, ``debug`` or ``profile`` is not a bool, ``target`` is
             unknown, ``timespan`` is not one of the accepted forms (a positive ``timedelta``, or a
@@ -914,6 +933,7 @@ def exec_query(
         >>> df = exec_query("SigninLogs | take 100")  # last 1 day by default
         >>> df = exec_query("SigninLogs | where TimeGenerated > ago(7d)")  # set in query
         >>> df = exec_query("SigninLogs | take 100", timedelta(days=7))  # explicit range
+        >>> df = exec_query("SigninLogs", append="| sample 10")  # 10 sample rows
         >>> df = exec_query("Events | take 100", target="adx", timeout=600)
         >>> tables = exec_query(".show tables", target="adx")  # management command
         >>> # With $ADX_CLUSTER_URI set to a workspace URL:
@@ -935,9 +955,10 @@ def exec_query(
         debug=debug,
         profile=profile,
         kql=fingerprint(kql),
+        append=fingerprint(append),
     ) as call:
         df, tables = _run_query(
-            kql,
+            _append_kql(kql, append),
             timespan,
             target=target,
             timeout=timeout,
@@ -956,6 +977,7 @@ def exec_query_file(
     path: str | os.PathLike[str],
     timespan: Timespan | None = None,
     *,
+    append: str | None = None,
     target: Target = "sentinel",
     timeout: int = DEFAULT_TIMEOUT,
     cache: bool = True,
@@ -975,6 +997,8 @@ def exec_query_file(
             (case-insensitive). A relative path is resolved against the current working
             directory (the notebook's folder in Jupyter).
         timespan: As for ``exec_query``.
+        append: As for ``exec_query``: KQL added after the file's text for this call; the file
+            is not changed.
         target: As for ``exec_query``.
         timeout: As for ``exec_query``.
         cache: As for ``exec_query``.
@@ -983,7 +1007,7 @@ def exec_query_file(
         profile: As for ``exec_query``.
 
     Returns:
-        The DataFrame ``exec_query`` returns for the file's text.
+        The DataFrame ``exec_query`` returns for the file's text (and ``append``).
 
     Raises:
         ConfigurationError: ``path`` is not a ``str`` or ``os.PathLike``, does not end in
@@ -997,6 +1021,7 @@ def exec_query_file(
     Example:
         >>> from security_notebook_tools import exec_query_file
         >>> df = exec_query_file("queries/failed_signins.kql")
+        >>> df = exec_query_file("queries/failed_signins.kql", append="| sample 10")
         >>> df = exec_query_file("queries/events.kql", target="adx")
     """
     with public_call(logger, "exec_query_file", target=target, debug=debug):
@@ -1023,6 +1048,7 @@ def exec_query_file(
         return exec_query(
             kql,
             timespan,
+            append=append,
             target=target,
             timeout=timeout,
             cache=cache,
@@ -1040,6 +1066,7 @@ def exec_query_runs(
     runs: int,
     timespan: Timespan | None = None,
     *,
+    append: str | None = None,
     target: Target = "sentinel",
     timeout: int = DEFAULT_TIMEOUT,
     warmup: int = 2,
@@ -1064,6 +1091,7 @@ def exec_query_runs(
         kql: The KQL query, as for ``exec_query``.
         runs: How many times to run it, an ``int`` from 1 to 100.
         timespan: As for ``exec_query``.
+        append: As for ``exec_query``.
         target: ``"sentinel"`` (default) or ``"adx"``.
         timeout: Server-side timeout in seconds per run (default 300).
         warmup: How many unmeasured runs to do first, an ``int`` from 0 to 100. Default 2.
@@ -1103,7 +1131,9 @@ def exec_query_runs(
         raise_on_partial=raise_on_partial,
         debug=debug,
         kql=fingerprint(kql),
+        append=fingerprint(append),
     ) as call:
+        kql = _append_kql(kql, append)
         if isinstance(runs, bool) or not isinstance(runs, int) or not 1 <= runs <= MAX_RUNS:
             raise ConfigurationError(f"runs must be an int from 1 to {MAX_RUNS}, got {runs!r}.")
         if isinstance(warmup, bool) or not isinstance(warmup, int) or not 0 <= warmup <= MAX_RUNS:

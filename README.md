@@ -134,6 +134,7 @@ df = exec_query("Events | take 100", target="adx")
 df = exec_query(".show tables", target="adx")  # only .show commands are allowed
 
 df = exec_query_file("queries/failed_signins.kql")  # KQL from a .kql file
+df = exec_query_file("queries/failed_signins.kql", append="| sample 10")  # plus extra KQL
 
 # One table per ResultType, each showing its 10 users with the most sign-ins.
 df = exec_query("SigninLogs | summarize n = count() by ResultType, UserPrincipalName")

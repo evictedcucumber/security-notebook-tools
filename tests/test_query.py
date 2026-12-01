@@ -216,6 +216,8 @@ def test_adx_missing_config(adx, monkeypatch):
         ({"kql": 5}, "kql must be a string"),
         ({"kql": None}, "kql must be a string"),
         ({"kql": "  \n"}, "blank"),
+        ({"append": 5}, "append must be a string"),
+        ({"append": "  "}, "append must not be blank"),
         ({"timeout": "60"}, "timeout"),
         ({"timeout": 1.5}, "timeout"),
         ({"timeout": True}, "timeout"),
@@ -3390,3 +3392,117 @@ def test_a_timeout_is_remembered_for_the_account_read_when_the_window_started(
     assert _query.timed_out_before(_query.window_key("sentinel", "T", None, 300)) is None
     azure_profile()
     assert _query.timed_out_before(_query.window_key("sentinel", "T", None, 300)) == 12.0
+
+
+def test_append_goes_on_a_new_line_after_kql(sentinel):
+    cls, _ = sentinel
+    snt.exec_query("T // note\n\n", append=" | sample 10 ")
+    assert cls.return_value.query_tables.call_args.args[0] == "T // note\n| sample 10"
+
+
+def test_append_to_exec_query_file_leaves_the_file_unchanged(sentinel, tmp_path):
+    cls, _ = sentinel
+    file = tmp_path / "q.kql"
+    file.write_text("T // note\n")
+    snt.exec_query_file(file, append="| sample 10")
+    assert cls.return_value.query_tables.call_args.args[0] == "T // note\n| sample 10"
+    assert file.read_text() == "T // note\n"
+
+
+def test_append_is_part_of_the_cache_key(sentinel):
+    cls, _ = sentinel
+    snt.exec_query("T", append="| take 1")
+    snt.exec_query("T", append="| take 2")
+    snt.exec_query("T")
+    assert _sdk_calls(cls) == 3
+    snt.exec_query("T", append="| take 1")
+    assert _sdk_calls(cls) == 3
+
+
+def test_append_without_a_time_filter_keeps_the_default_timespan(sentinel):
+    cls, _ = sentinel
+    snt.exec_query("T", append="| take 1")
+    assert cls.return_value.query_tables.call_args.args[1] == timedelta(days=1)
+
+
+def test_append_with_a_time_filter_sends_no_default_timespan(sentinel):
+    cls, _ = sentinel
+    snt.exec_query("T", append="| where TimeGenerated > ago(1h)")
+    assert cls.return_value.query_tables.call_args.args[1] is None
+
+
+def test_append_is_checked_by_the_cost_guard(monkeypatch):
+    from security_notebook_tools import _sentinel
+
+    monkeypatch.setenv("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111")
+    monkeypatch.setenv("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222")
+    monkeypatch.setenv("SENTINEL_RESOURCE_GROUP", "rg")
+    monkeypatch.setenv("SENTINEL_WORKSPACE_NAME", "sentinel-ws")
+    policy = TablePolicy(
+        customer_id="11111111-1111-1111-1111-111111111111",
+        tables={"signinlogs": ("SigninLogs", "Analytics"), "basic_cl": ("Basic_CL", "Basic")},
+    )
+    with (
+        mock.patch("security_notebook_tools._query.get_credential"),
+        mock.patch.object(_sentinel, "LogsQueryClient") as sdk,
+        mock.patch.object(_sentinel, "get_policy", return_value=policy),
+        pytest.raises(ConfigurationError, match="Basic_CL"),
+    ):
+        snt.exec_query("SigninLogs", append="| union Basic_CL")
+    sdk.return_value.query_workspace.assert_not_called()
+
+
+def test_append_keeps_a_trailing_semicolon(sentinel):
+    cls, _ = sentinel
+    snt.exec_query("let x = 1;", append="| take 1")
+    assert cls.return_value.query_tables.call_args.args[0] == "let x = 1;\n| take 1"
+
+
+def test_exec_query_runs_sends_the_append_on_every_run(sentinel):
+    cls, _ = sentinel
+    snt.exec_query_runs("T", 2, warmup=1, append="| take 1")
+    assert [c.args[0] for c in cls.return_value.query_tables.call_args_list] == ["T\n| take 1"] * 3
+
+
+@pytest.mark.parametrize(
+    ("append", "match"), [(5, "append must be a string"), ("  ", "append must not be blank")]
+)
+def test_exec_query_runs_rejects_a_bad_append(sentinel, append, match):
+    cls, _ = sentinel
+    with pytest.raises(ConfigurationError, match=match):
+        snt.exec_query_runs("T", 2, append=append)
+    cls.return_value.query_tables.assert_not_called()
+
+
+def test_batch_append_ends_every_window_query(sentinel):
+    cls, _ = sentinel
+    snt.exec_batch_query(FILTER, D0, D0 + timedelta(days=2), append=" | sample 10 ")
+    sent = [c.args[0] for c in cls.return_value.query_tables.call_args_list]
+    assert len(sent) == 2
+    assert all(
+        q.startswith("let BatchStart") and q.endswith(f"\n{FILTER}\n| sample 10") for q in sent
+    )
+
+
+def test_batch_window_filter_check_sees_the_append(sentinel):
+    cls, _ = sentinel
+    append = "| where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd"
+    snt.exec_batch_query("T", D0, D0 + timedelta(days=1), append=append)
+    assert cls.return_value.query_tables.call_count == 1
+
+
+def test_batch_rejects_a_bad_append(sentinel):
+    for append in (5, "  "):
+        with pytest.raises(ConfigurationError, match="append must"):
+            snt.exec_batch_query(FILTER, D0, D0 + timedelta(days=1), append=append)
+    sentinel[0].return_value.query_tables.assert_not_called()
+
+
+def test_batch_append_is_part_of_the_cache_key(sentinel):
+    cls, _ = sentinel
+    end = D0 + timedelta(days=1)
+    snt.exec_batch_query(FILTER, D0, end, append="| take 1")
+    snt.exec_batch_query(FILTER, D0, end, append="| take 2")
+    assert cls.return_value.query_tables.call_count == 2
+    snt.exec_batch_query(FILTER, D0, end, append="| take 1")
+    assert cls.return_value.query_tables.call_count == 2

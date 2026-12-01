@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `exec_query`, `exec_query_file`, `exec_query_runs` and `exec_batch_query` take `append`, KQL
+  added after the query for one call (such as `"| sample 10"`), so a saved query can be reused
+  with an extra step. For `exec_batch_query` it applies per window.
+
 ## 14.0.0 - 2026-11-30
 
 ### Breaking

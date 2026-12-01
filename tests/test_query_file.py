@@ -56,6 +56,7 @@ def test_forwards_arguments(tmp_path):
         result = snt.exec_query_file(
             file,
             span,
+            append="| take 1",
             target="adx",
             timeout=60,
             cache=False,
@@ -67,6 +68,7 @@ def test_forwards_arguments(tmp_path):
     eq.assert_called_once_with(
         "T | take 1",
         span,
+        append="| take 1",
         target="adx",
         timeout=60,
         cache=False,
@@ -83,6 +85,7 @@ def test_default_arguments_forwarded(tmp_path):
         snt.exec_query_file(file)
     kwargs = eq.call_args.kwargs
     assert eq.call_args.args == ("T", None)
+    assert kwargs["append"] is None
     assert kwargs["target"] == "sentinel"
     assert kwargs["cache"] is True
     assert kwargs["raise_on_partial"] is False

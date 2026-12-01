@@ -53,6 +53,7 @@ from ._query import (
     DEFAULT_TIMEOUT,
     BatchRun,
     Target,
+    _append_kql,
     _check_bool,
     _check_kql,
     _check_timeout,
@@ -849,6 +850,7 @@ def exec_batch_query(
     start: datetime | timedelta,
     end: datetime | None = None,
     *,
+    append: str | None = None,
     interval: timedelta = timedelta(days=1),
     min_interval: timedelta | None = None,
     target: Target = "sentinel",
@@ -973,6 +975,9 @@ def exec_batch_query(
             aligns the windows to ``interval`` as described above.
         end: The end of the period (exclusive); defaults to now in UTC. A naive datetime is
             taken to be UTC.
+        append: As for ``exec_query``: KQL added after ``kql`` on a new line, and the combined
+            text is what every window runs and every check sees. It applies per window, so
+            ``"| sample 10"`` gives up to 10 rows per window before they are merged.
         interval: The length of each window (default 1 day); must be positive and give at most
             10,000 windows.
         min_interval: Split a window that times out instead of failing. ``None`` (default)
@@ -1052,8 +1057,9 @@ def exec_batch_query(
         ``mean``, ``median``, ``std`` and ``var``, and has no entry otherwise.
 
     Raises:
-        ConfigurationError: ``kql`` is not a string or is blank, ``start`` is not a datetime or
-            timedelta, ``end`` is not a datetime or ``None``, ``interval`` is not a positive
+        ConfigurationError: ``kql`` is not a string or is blank, ``append`` is neither None
+            nor a non-blank string, ``start`` is not a datetime or timedelta, ``end`` is not a
+            datetime or ``None``, ``interval`` is not a positive
             ``timedelta``, ``min_interval`` is not a positive ``timedelta`` or is longer than
             ``interval``, ``timeout`` is not a positive integer, ``cache``, ``raise_on_partial``,
             ``debug`` or ``profile`` is not a bool, ``max_workers`` is not an
@@ -1117,10 +1123,12 @@ def exec_batch_query(
         merge_on=merge_on,
         agg_column=agg_column,
         kql=fingerprint(kql),
+        append=fingerprint(append),
     ) as call:
         started = time.perf_counter()
         now = datetime.now(UTC)
         _check_kql(kql)
+        kql = _append_kql(kql, append)
         validate_window_args(start, end, interval)
         if interval <= timedelta(0):
             raise ConfigurationError(f"interval must be positive, got {interval}.")

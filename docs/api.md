@@ -30,6 +30,7 @@ exec_query(
     kql: str,
     timespan: Timespan | None = None,
     *,
+    append: str | None = None,
     target: Literal["sentinel", "adx"] = "sentinel",
     timeout: int = 300,
     cache: bool = True,
@@ -50,6 +51,7 @@ the Azure CLI, so run `az login` first. Sentinel queries pass the [cost guard](c
 | --- | --- |
 | `kql` | The KQL query, a non-blank string. With `target="adx"`, text starting with `.` (after leading whitespace) is run as a management command, but only a single `.show` command (such as `.show tables`, case-insensitive) is allowed; any other command, a second statement (`;` or another command), or a command after a leading comment raises `ConfigurationError` without contacting the service. Every ADX request is sent read-only (`request_readonly`), and ADX text using `cluster()`, `external_table()`, `externaldata` or a data-reading `evaluate` plugin (`sql_request`, `http_request`, `python`, `r` ...) is rejected, as is text with an unterminated string, control characters or non-ASCII characters outside strings and comments. With `target="sentinel"` or a workspace URL it must pass the cost guard, and on a workspace URL a `.show` command may only be plain words (no pipe). |
 | `timespan` | Sentinel only. A `timedelta` (the period ending now), a `(start, end)` tuple of datetimes, or a `(start, timedelta)` tuple (positive length; a naive datetime is taken to be UTC). Passing it with `target="adx"` raises `ConfigurationError`; filter on time in the KQL instead. |
+| `append` | KQL added after `kql` for this call, such as `"\| sample 10"`, so a saved query can be reused with an extra step. It goes on a new line after `kql` (so a trailing `//` comment does not swallow it), and the combined text is what runs: the checks above, the time range rules and the cache key all see it. Default `None` (nothing added); otherwise a non-blank string, or it raises `ConfigurationError`. |
 | `target` | `"sentinel"` (default) or `"adx"`. |
 | `timeout` | Server-side timeout in seconds (default 300); must be a positive `int` no larger than `MAX_TIMEOUT` (about 292 years; about 49 days on Windows), or it raises `ConfigurationError`. Applies to both targets. |
 | `cache` | If true (default), reuse a cached result for the same query and send nothing; if false, always run it and neither read nor write the cache. See [Caching](#caching). |
@@ -57,7 +59,7 @@ the Azure CLI, so run `az login` first. Sentinel queries pass the [cost guard](c
 | `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs, including the calls it makes (clients, credentials, table policy, the query itself). Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 | `profile` | If true, return the DataFrame as usual and show a "Query profile" summary in the cell output (written to stderr outside IPython). Default false. See [Query profile](#query-profile). |
 
-`target`, `timeout`, `cache`, `raise_on_partial`, `debug` and `profile` are keyword-only.
+`append`, `target`, `timeout`, `cache`, `raise_on_partial`, `debug` and `profile` are keyword-only.
 
 ### Environment variables
 
@@ -306,6 +308,7 @@ df = exec_query("SigninLogs | take 100", timedelta(days=7))  # explicit range
 df = exec_query("SigninLogs | take 100", (datetime(2026, 10, 1), timedelta(hours=6)))
 df = exec_query("Events | take 100", target="adx", timeout=600)
 df = exec_query(".show tables", target="adx")  # management command
+df = exec_query("SigninLogs", append="| sample 10")  # extra KQL added to the query
 ```
 
 ## exec_query_file
@@ -315,6 +318,7 @@ exec_query_file(
     path: str | os.PathLike[str],
     timespan: Timespan | None = None,
     *,
+    append: str | None = None,
     target: Literal["sentinel", "adx"] = "sentinel",
     timeout: int = 300,
     cache: bool = True,
@@ -334,9 +338,10 @@ and caching are the same. The cache is keyed by the KQL text, so an edited file 
 | Name | Description |
 | --- | --- |
 | `path` | Path to the file, a `str` or `os.PathLike`. Its suffix must be `.kql` (case-insensitive). A relative path is resolved against the current working directory (the notebook's folder in Jupyter). |
+| `append` | As for [`exec_query`](#exec_query): KQL added after the file's text for this call. The file is not changed. |
 
 `timespan`, `target`, `timeout`, `cache`, `raise_on_partial`, `debug` and `profile` are as for
-[`exec_query`](#exec_query), and `target` onward are keyword-only.
+[`exec_query`](#exec_query), and `append` onward are keyword-only.
 
 ### Returns
 
@@ -358,6 +363,7 @@ from security_notebook_tools import exec_query_file
 
 df = exec_query_file("queries/failed_signins.kql")
 df = exec_query_file("queries/events.kql", target="adx")
+df = exec_query_file("queries/failed_signins.kql", append="| sample 10")
 ```
 
 ## exec_query_runs
@@ -368,6 +374,7 @@ exec_query_runs(
     runs: int,
     timespan: Timespan | None = None,
     *,
+    append: str | None = None,
     target: Literal["sentinel", "adx"] = "sentinel",
     timeout: int = 300,
     warmup: int = 2,
@@ -392,11 +399,12 @@ same as for `exec_query`.
 | --- | --- |
 | `kql` | The KQL query, as for `exec_query`. |
 | `runs` | How many times to run it: an `int` from 1 to 100 (a cap against a typo hammering the service). |
+| `append` | Keyword-only. As for `exec_query`: KQL added after `kql` for every run, so the combined text is what each run executes. |
 | `warmup` | Keyword-only. How many unmeasured, discarded runs to do first: an `int` from 0 to 100. Default 2. |
 | `raise_on_partial` | Keyword-only. As for `exec_query`, but default `True`: a partial run would skew the timings, and Log Analytics counts it as a failure, so repeating it can get the query blocked for several minutes (a `QueryCost` service error). |
 
 `timespan`, `target`, `timeout` and `debug` are as for [`exec_query`](#exec_query),
-and `target` onward are keyword-only.
+and `append` onward are keyword-only.
 
 ### Returns
 
@@ -429,6 +437,7 @@ exec_batch_query(
     start: datetime | timedelta,
     end: datetime | None = None,
     *,
+    append: str | None = None,
     interval: timedelta = timedelta(days=1),
     min_interval: timedelta | None = None,
     target: Literal["sentinel", "adx"] = "sentinel",
@@ -523,6 +532,7 @@ after the first window, so a typo fails before the other windows run.
 | `kql` | The KQL query, a non-blank string. Do not define `BatchStart` or `BatchEnd` yourself. It must filter with `>= BatchStart` and `< BatchEnd` (see above), and with `target="adx"` it may not start with `.` (management commands). |
 | `start` | A `datetime` (start of the period), or a `timedelta` meaning that long before `end`. Naive datetimes are taken to be UTC. |
 | `end` | A `datetime` (end of the period, exclusive) or `None`; defaults to now in UTC. Naive datetimes are taken to be UTC. |
+| `append` | Keyword-only. As for [`exec_query`](#exec_query): KQL added after `kql` on a new line, and the combined text is what every window runs and every check sees. It applies per window, so `"\| sample 10"` gives up to 10 rows per window before they are merged. Default `None` (nothing added); otherwise a non-blank string, or it raises `ConfigurationError`. |
 | `interval` | Window length, a `timedelta` (default 1 day); must be positive and give at most 10,000 windows. |
 | `min_interval` | `None` (default): a window that times out fails the batch. A `timedelta`: split a window that times out into two halves, recursively, until a half would be shorter than this; then fail, naming the smallest window tried. Must be positive and not longer than `interval`. |
 | `target` | `"sentinel"` (default) or `"adx"`. |
@@ -566,7 +576,8 @@ result (sub-windows from `min_interval` splits included), sorted by window start
 
 ### Raises
 
-* `ConfigurationError`: `kql` is not a string or is blank, `start` is not a datetime or
+* `ConfigurationError`: `kql` is not a string or is blank, `append` is neither `None` nor a
+  non-blank string, `start` is not a datetime or
   timedelta, `end` is not a datetime or `None`, `interval` is not a positive `timedelta`,
   `min_interval` is not a positive `timedelta` or is longer than `interval`,
   `timeout` is not a positive integer, `cache`, `raise_on_partial`, `debug` or `profile` is not a bool, `max_workers` is not an integer
