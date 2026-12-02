@@ -12,6 +12,7 @@ from security_notebook_tools import (
     format_dataframe_by,
     pivot_dataframe,
     merge_dataframe,
+    transpose_dataframe,
     compare_performance,
     render_dataframe,
     clear_cache,
@@ -984,6 +985,40 @@ apps = merge_dataframe(raw, "UserPrincipalName", "AppDisplayName", "nunique")  #
 ```
 
 Query profiles in `attrs["profile"]` are kept, and the input frames are never modified.
+
+## transpose_dataframe
+
+```python
+transpose_dataframe(df: pandas.DataFrame, *, debug: bool = False) -> pandas.DataFrame
+```
+
+Rotate a table: every column becomes a row and every row becomes a column. Nothing is grouped,
+aggregated or sorted, unlike [`pivot_dataframe`](#pivot_dataframe).
+
+The result has a new `RangeIndex`. Its first column, `Column`, holds the old column names as text;
+each further column is one old row, named by its index label as text (`0`, `1`, ... for a query
+result). To name the new columns by a column's values, make it the index first with
+`df.set_index(name)`. Cells keep their values, so a new column can hold mixed types. If all columns
+of `df` have the same recorded KQL type, the cells keep it in `kql_types`. `attrs["partial"]` and
+`attrs["partial_windows"]` are copied when `df` has them. `df` is not modified, and a `df` with no
+rows gives just the `Column` column.
+
+| Name | Description |
+| --- | --- |
+| `df` | The DataFrame to rotate, usually the result of `exec_query`. |
+| `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
+
+`debug` is keyword-only. It raises `ValueError` (`ConfigurationError`) if `df` is not a DataFrame,
+if `debug` is not a bool, or if two index labels give the same column name or one gives `Column`.
+
+```python
+from security_notebook_tools import exec_query, format_dataframe, transpose_dataframe
+
+df = exec_query("SigninLogs | take 2")
+format_dataframe(transpose_dataframe(df))  # one row per field
+counts = exec_query("SigninLogs | summarize n = count() by UserPrincipalName")
+transpose_dataframe(counts.set_index("UserPrincipalName"))  # one column per user
+```
 
 ## compare_performance
 

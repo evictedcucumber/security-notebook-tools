@@ -11,7 +11,7 @@ Version 14.3.0. MIT licence.
 ## Layout
 
 - `src/security_notebook_tools/`: the package. Every module is private (`_query.py`, `_batch.py`,
-  `_agg.py`, `_pivot.py`, `_merge.py`, `_log.py`, `_config.py`, `_timerange.py`, `_sentinel.py`,
+  `_agg.py`, `_pivot.py`, `_merge.py`, `_transpose.py`, `_log.py`, `_config.py`, `_timerange.py`, `_sentinel.py`,
   `_adx.py`, `_auth.py`, `_exceptions.py`, `_errors.py`, `_kql.py`, `_tablepolicy.py`, `_format.py`,
   `_render.py`, `_profile.py`, `_profile_render.py`, `_compare.py`, `_error_display.py`).
 - `_kql.py` (tokenizer) and `_tablepolicy.py` (ARM table-plan check) are the cost guard: Sentinel
@@ -19,7 +19,8 @@ Version 14.3.0. MIT licence.
   security change and add a regression test for every bypass.
 - Public API is only what `__init__.py` lists in `__all__`: `exec_query`, `exec_query_file`,
   `exec_query_runs`, `exec_batch_query`, `compare_performance`, `format_dataframe`,
-  `format_dataframe_by`, `render_dataframe`, `pivot_dataframe`, `merge_dataframe`, `clear_cache`
+  `format_dataframe_by`, `render_dataframe`, `pivot_dataframe`, `merge_dataframe`,
+  `transpose_dataframe`, `clear_cache`
   (plus `__version__`).
   `tests/test_query.py::test_public_surface` pins it; changing the API means
   updating that test deliberately.

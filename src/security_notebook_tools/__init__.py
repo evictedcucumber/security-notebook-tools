@@ -32,6 +32,7 @@ Public API:
 * ``format_dataframe_by``: display one headed, formatted table per distinct value of a column.
 * ``merge_dataframe``: group a DataFrame (or several) by key columns and aggregate columns.
 * ``pivot_dataframe``: pivot a result into one row per key and one column per value of another.
+* ``transpose_dataframe``: swap the rows and columns of a result, without aggregating.
 * ``render_dataframe``: draw the chart a query asked for with ``| render <charttype>`` (Plotly,
   optional: ``pip install "security-notebook-tools[charts]"``); ``title=`` sets the chart's title,
   ``hidden=`` starts legend entries switched off, to be clicked on.
@@ -43,7 +44,7 @@ above from the ``azure`` SDK loggers; nothing is printed to the cell by default.
 redacted: KQL text, result values, environment variable values, tokens and URL query strings are
 never written. Gitignore the file. ``exec_query``, ``exec_query_file``, ``exec_query_runs``,
 ``exec_batch_query``, ``format_dataframe``, ``format_dataframe_by``, ``merge_dataframe``,
-``pivot_dataframe``,
+``pivot_dataframe``, ``transpose_dataframe``,
 ``render_dataframe`` and ``compare_performance`` take ``debug=True``: for that call, and
 everything it calls, the records at DEBUG and above are also printed to the cell's output,
 unredacted (raw KQL, workspace IDs, cluster URIs).
@@ -70,6 +71,7 @@ from ._merge import merge_dataframe
 from ._pivot import pivot_dataframe
 from ._query import clear_cache, exec_query, exec_query_file, exec_query_runs
 from ._render import render_dataframe
+from ._transpose import transpose_dataframe
 
 __version__ = "14.3.0"
 
@@ -88,6 +90,7 @@ __all__ = [
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",
+    "transpose_dataframe",
 ]
 
 

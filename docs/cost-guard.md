@@ -42,7 +42,7 @@ What the package refuses to do, and what it trusts.
   them (for example a value that becomes a header through `pivot_dataframe`). `notebooks.log`
   shows control and bidirectional override characters as escapes, and is set to 0600.
 - **Partial results are marked.** Every frame has `df.attrs["partial"]`, and batch frames have
-  `attrs["partial_windows"]`; `merge_dataframe` and `pivot_dataframe` carry them on. Check them
+  `attrs["partial_windows"]`; `merge_dataframe`, `pivot_dataframe` and `transpose_dataframe` carry them on. Check them
   before relying on counts, or use `raise_on_partial=True`.
 - **`.env` is trusted input.** VS Code loads it into the kernel (`python.envFile`). It sets
   `ADX_CLUSTER_URI`, and can also set `HTTPS_PROXY`, `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` and

@@ -61,6 +61,7 @@ from security_notebook_tools import (
     format_dataframe_by,
     pivot_dataframe,
     merge_dataframe,
+    transpose_dataframe,
     compare_performance,
     render_dataframe,
     clear_cache,

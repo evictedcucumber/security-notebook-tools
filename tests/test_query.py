@@ -27,6 +27,7 @@ PUBLIC = {
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",
+    "transpose_dataframe",
 }
 
 

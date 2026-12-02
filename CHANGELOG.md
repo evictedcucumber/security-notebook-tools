@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `transpose_dataframe` rotates a table, so columns become rows and rows become columns, without
+  grouping or aggregating.
+
 ## 14.3.0 - 2026-12-01
 
 ### Changed

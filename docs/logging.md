@@ -55,6 +55,7 @@ path once per path; logging never breaks a query. The records come from these lo
 | `security_notebook_tools.agg` | The group-and-aggregate step shared by `exec_batch_query` and `merge_dataframe` |
 | `security_notebook_tools.format` | `format_dataframe` and `format_dataframe_by` entry and summary, the pandas Styler |
 | `security_notebook_tools.pivot` | `pivot_dataframe` entry and summary, the pandas steps |
+| `security_notebook_tools.transpose` | `transpose_dataframe` entry and summary, the pandas transpose |
 | `security_notebook_tools.merge` | `merge_dataframe` entry and summary, the pandas steps |
 | `azure` (and `azure.core`, `azure.identity` ...) | WARNING and above from the Azure SDKs, written by the same handler; their levels are not changed |
 
@@ -101,7 +102,7 @@ treatment as above.
 ## Debug output in the cell
 
 `exec_query`, `exec_query_file`, `exec_query_runs`, `exec_batch_query`, `format_dataframe`,
-`format_dataframe_by`, `pivot_dataframe`, `merge_dataframe`, `render_dataframe` and `compare_performance` take a keyword-only `debug=False`. With it, the package's
+`format_dataframe_by`, `pivot_dataframe`, `merge_dataframe`, `transpose_dataframe`, `render_dataframe` and `compare_performance` take a keyword-only `debug=False`. With it, the package's
 log records at DEBUG and above are also printed to that notebook cell's output for as long as the
 call runs, in the same format as the file but unredacted: KQL text, workspace IDs and cluster URIs are shown in full. Debug
 output is not written to the file; be careful when sharing a notebook saved with debug output:
