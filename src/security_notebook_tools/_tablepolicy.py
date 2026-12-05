@@ -1337,7 +1337,10 @@ class _Analyzer:
             raise _reject("unbalanced brackets; the query cannot be analysed safely.")
         self.commit_lets()
         if not self.has_body:
-            raise _reject("the query has no tabular statement, only definitions.")
+            raise _reject(
+                "the query has no tabular statement, only definitions. End it with a "
+                "statement that uses them, such as `MyTable` or `print d`."
+            )
 
     def commit_lets(self) -> None:
         """Bind the names of `let` statements that end here (at this bracket depth or deeper)."""

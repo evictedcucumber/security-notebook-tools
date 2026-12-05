@@ -819,6 +819,7 @@ REJECTED = [
     ("", "empty"),
     ("// only a comment", "empty"),
     ("let x = 1;", "no tabular statement"),
+    ("let d = dynamic([1]);", "such as `MyTable` or `print d`"),
     (".show tables", "cannot tell"),
     ("$left", "cannot tell"),
     # built-in parsers and other calls that are not saved searches

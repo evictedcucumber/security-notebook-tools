@@ -7,6 +7,11 @@
 - The Sentinel cost guard accepts the built-in `dynamic_to_json()`, `toobject()` and
   `extract_json()` functions.
 
+### Changed
+
+- A query made only of `let` definitions is still rejected, but the message now says to end it
+  with a statement that uses them, such as `MyTable` or `print d`.
+
 ## 14.4.0 - 2026-12-02
 
 ### Added
