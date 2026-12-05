@@ -73,7 +73,7 @@ from ._query import clear_cache, exec_query, exec_query_file, exec_query_runs
 from ._render import render_dataframe
 from ._transpose import transpose_dataframe
 
-__version__ = "14.4.0"
+__version__ = "14.5.0"
 
 show_row_counts()
 del show_row_counts

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 14.5.0 - 2026-12-05
 
 ### Added
 
