@@ -165,6 +165,7 @@ BUILTIN_CALLS = frozenset(
     current_principal_is_member_of current_database ingestion_time binary_and binary_or
     binary_xor binary_not binary_shift_left binary_shift_right bitset_count_ones treepath
     welch_test in_range query_parameters assert hash
+    toobject dynamic_to_json extract_json
     array_concat array_extract array_iff array_iif array_index_of array_length array_reverse
     array_rotate_left array_rotate_right array_shift_left array_shift_right array_slice
     array_sort_asc array_sort_desc array_split array_strcat array_sum

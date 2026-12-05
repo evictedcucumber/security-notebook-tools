@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The Sentinel cost guard accepts the built-in `dynamic_to_json()`, `toobject()` and
+  `extract_json()` functions.
+
 ## 14.4.0 - 2026-12-02
 
 ### Added

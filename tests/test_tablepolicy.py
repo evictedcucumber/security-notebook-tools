@@ -712,6 +712,8 @@ ALLOWED = [
     "SigninLogs | extend d = dynamic({'k': ['Aux_CL']})",
     "SigninLogs | extend v = Props['k'], w = Props[h'k']",
     "SigninLogs | facet by a with (take 1)",
+    'print d = dynamic({"a": 1}) | extend j = dynamic_to_json(d), o = toobject("[1]")',
+    "print a = extract_json('$.a', '{\"a\": 1}')",
 ]
 
 
