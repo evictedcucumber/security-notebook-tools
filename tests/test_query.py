@@ -21,12 +21,15 @@ PUBLIC = {
     "exec_batch_query",
     "exec_query",
     "exec_query_file",
+    "exec_query_replace",
     "exec_query_runs",
     "display_dataframe",
     "display_dataframe_by",
+    "display_dataframes",
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",
+    "render_dataframes",
     "transpose_dataframe",
 }
 
@@ -3507,3 +3510,77 @@ def test_batch_append_is_part_of_the_cache_key(sentinel):
     assert cls.return_value.query_tables.call_count == 2
     snt.exec_batch_query(FILTER, D0, end, append="| take 1")
     assert cls.return_value.query_tables.call_count == 2
+
+
+def _kql_sent(backend):
+    return [c.args[0] for c in backend.call_args_list]
+
+
+def test_exec_query_replace_runs_once_per_value_set(sentinel):
+    backend = sentinel[0].return_value.query_tables
+    _numbered_frames(backend, 2)
+    frames = snt.exec_query_replace(
+        "T | where a == 'TEST' and b == 'TEST1'",
+        ["TEST", "TEST1"],
+        [["TESTING", "TESTER"], ["TESTING1", "TESTER1"]],
+    )
+    assert [f["n"][0] for f in frames] == [0, 1]
+    assert _kql_sent(backend) == [
+        "T | where a == 'TESTING' and b == 'TESTING1'",
+        "T | where a == 'TESTER' and b == 'TESTER1'",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("replace", "values", "sent"),
+    [
+        ("X", "a", ["T | where c == 'a'"]),
+        ("X", ["a", "b"], ["T | where c == 'a'", "T | where c == 'b'"]),
+        (["X"], ["a"], ["T | where c == 'a'"]),
+    ],
+)
+def test_exec_query_replace_accepts_single_strings(sentinel, replace, values, sent):
+    backend = sentinel[0].return_value.query_tables
+    assert len(snt.exec_query_replace("T | where c == 'X'", replace, values)) == len(sent)
+    assert _kql_sent(backend) == sent
+
+
+def test_exec_query_replace_does_not_replace_twice(sentinel):
+    backend = sentinel[0].return_value.query_tables
+    snt.exec_query_replace("T | where a == 'A' and b == 'B'", ["A", "B"], ["B", "C"])
+    assert _kql_sent(backend) == ["T | where a == 'B' and b == 'C'"]
+
+
+def test_exec_query_replace_applies_to_append(sentinel):
+    backend = sentinel[0].return_value.query_tables
+    snt.exec_query_replace("T", "N", "5", append="| take N")
+    assert _kql_sent(backend) == ["T\n| take 5"]
+
+
+@pytest.mark.parametrize(
+    ("replace", "values", "message"),
+    [
+        ([], [], "replace must be a string or a non-empty list"),
+        (["X", ""], ["a", "b"], "non-empty strings"),
+        (["X", 1], ["a", "b"], "non-empty strings"),
+        (["X", "X"], ["a", "b"], "must not repeat"),
+        (["X", "Y"], ["a"], "one entry per string"),
+        (["X", "Y"], "ab", "one entry per string"),
+        (["X", "Y"], [["a", "b"], ["c"]], "same, non-zero number"),
+        ("X", [], "same, non-zero number"),
+        ("X", [1], "strings or lists of strings"),
+        ("Z", "a", "must appear in the KQL"),
+    ],
+)
+def test_exec_query_replace_rejects_bad_shapes(sentinel, replace, values, message):
+    with pytest.raises(ConfigurationError, match=message):
+        snt.exec_query_replace("T | where c == 'X' and d == 'Y'", replace, values)
+    assert sentinel[0].return_value.query_tables.call_count == 0
+
+
+def test_exec_query_replace_error_on_second_run_propagates(sentinel):
+    backend = sentinel[0].return_value.query_tables
+    backend.side_effect = [[pd.DataFrame({"a": [1]})], RuntimeError("boom")]
+    with pytest.raises(Exception, match="boom"):
+        snt.exec_query_replace("T | where c == 'X'", "X", ["a", "b"])
+    assert backend.call_count == 2

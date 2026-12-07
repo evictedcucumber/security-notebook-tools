@@ -1,6 +1,6 @@
 # Changelog
 
-## 15.0.1 - 2026-12-07
+## Unreleased
 
 ### Fixed
 
@@ -16,6 +16,22 @@
 - Fixed links to README sections that do not exist, and the `QueryCostError` name.
 - Stated that the cost guard is a best-effort client-side check, not a guarantee.
 - Trimmed docstrings and fixed ones that disagreed with the code.
+
+## 15.2.0 - 2026-12-07
+
+### Added
+
+- `display_dataframes(dfs, titles=..., ...)` and `render_dataframes(dfs, titles=..., hidden=...,
+  ...)` show every DataFrame of a list, such as the one `exec_query_replace` returns, with
+  `display_dataframe` or `render_dataframe`. Per-table arguments take one entry per frame.
+
+## 15.1.0 - 2026-12-07
+
+### Added
+
+- `exec_query_replace(kql, replace, values, ...)` runs a query once per set of text replacements
+  and returns one DataFrame per run: each string in `replace` is a placeholder and the matching
+  entry of `values` lists its value for each run.
 
 ## 15.0.0 - 2026-12-07
 

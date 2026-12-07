@@ -19,7 +19,7 @@ import logging
 import math
 import os
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -27,7 +27,7 @@ import pandas as pd
 
 from ._errors import public_call
 from ._exceptions import ConfigurationError
-from ._format import _NUMERIC_TYPES, KQL_TYPES_ATTR
+from ._format import _NUMERIC_TYPES, KQL_TYPES_ATTR, _display, frames_and_per_table
 from ._log import dependency_call
 
 logger = logging.getLogger("security_notebook_tools.render")
@@ -811,3 +811,58 @@ def render_dataframe(
             _hide(fig, chart, keys)
         call.update(traces=len(fig.data))
         return fig
+
+
+def render_dataframes(
+    dfs: Sequence[pd.DataFrame],
+    *,
+    titles: Sequence[str | None] | None = None,
+    hidden: Sequence[str | Iterable[str] | None] | None = None,
+    debug: bool = False,
+) -> None:
+    """Draw the chart of each DataFrame of a list with :func:`render_dataframe`, in order.
+
+    Use it on the list :func:`exec_query_replace` or :func:`exec_query_runs` returns. Every chart
+    is built before any is shown, so an error shows none, and each is then shown in the cell's
+    output (a list of figures returned from a cell would not be drawn).
+
+    Args:
+        dfs: A list or tuple of DataFrames, each with ``attrs["visualization"]``. An empty one
+            shows nothing.
+        titles: One chart title per frame, in the same order, each as ``title`` of
+            :func:`render_dataframe` (None keeps the render's title). Default none.
+        hidden: One entry per frame, in the same order, each as ``hidden`` of
+            :func:`render_dataframe`: a legend entry, a list of them, or None. Default none.
+        debug: As for :func:`render_dataframe`.
+
+    Raises:
+        ValueError: ``dfs`` is not a list or tuple, ``titles`` or ``hidden`` is not a list or
+            tuple with one entry per frame, or :func:`render_dataframe` raises it for a frame.
+        ConfigurationError: :func:`render_dataframe` raises it for a frame, or no IPython kernel
+            (such as a Jupyter notebook) is running.
+
+    Example:
+        >>> from security_notebook_tools import exec_query_replace, render_dataframes
+        >>> apps = ["Teams", "Outlook"]
+        >>> frames = exec_query_replace(
+        ...     "SigninLogs | where AppDisplayName == 'APP'"
+        ...     " | summarize n = count() by bin(TimeGenerated, 1h) | render timechart",
+        ...     "APP",
+        ...     apps,
+        ... )
+        >>> render_dataframes(frames, titles=apps)
+    """
+    with public_call(
+        logger,
+        "render_dataframes",
+        rejected=(ValueError, ConfigurationError),
+        debug=debug is True,
+        frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
+    ):
+        frames, lists = frames_and_per_table(dfs, titles=titles, hidden=hidden)
+        figures = [
+            render_dataframe(df, title=title, hidden=keys, debug=debug)
+            for df, title, keys in zip(frames, lists["titles"], lists["hidden"], strict=True)
+        ]
+        for fig in figures:
+            _display("render_dataframes", fig)

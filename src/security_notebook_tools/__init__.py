@@ -22,14 +22,20 @@ See ``docs/`` and ``help(function)`` for details. Submodules are private and may
 
 from ._batch import exec_batch_query
 from ._compare import compare_performance
-from ._format import display_dataframe, display_dataframe_by, show_row_counts
+from ._format import display_dataframe, display_dataframe_by, display_dataframes, show_row_counts
 from ._merge import merge_dataframe
 from ._pivot import pivot_dataframe
-from ._query import clear_cache, exec_query, exec_query_file, exec_query_runs
-from ._render import render_dataframe
+from ._query import (
+    clear_cache,
+    exec_query,
+    exec_query_file,
+    exec_query_replace,
+    exec_query_runs,
+)
+from ._render import render_dataframe, render_dataframes
 from ._transpose import transpose_dataframe
 
-__version__ = "15.0.1"
+__version__ = "15.2.0"
 
 show_row_counts()
 del show_row_counts
@@ -39,13 +45,16 @@ __all__ = [
     "compare_performance",
     "display_dataframe",
     "display_dataframe_by",
+    "display_dataframes",
     "exec_batch_query",
     "exec_query",
     "exec_query_file",
+    "exec_query_replace",
     "exec_query_runs",
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",
+    "render_dataframes",
     "transpose_dataframe",
 ]
 

@@ -8,12 +8,15 @@ the names below, importable from `security_notebook_tools`; submodules are priva
 | --- | --- | --- |
 | `exec_query` | Run KQL on Sentinel (default) or ADX and get a DataFrame | `help(exec_query)` |
 | `exec_query_file` | Run the KQL in a `.kql` file | `help(exec_query_file)` |
+| `exec_query_replace` | Run one query once per set of text replacements, one DataFrame each | `help(exec_query_replace)` |
 | `exec_query_runs` | Run one query several times, profiled, to time it | `help(exec_query_runs)` |
 | `exec_batch_query` | Run a query once per time window over a long period and merge the results | `help(exec_batch_query)` |
 | `compare_performance` | Compare the query profiles of two or more queries | `help(compare_performance)` |
 | `display_dataframe` | Show a result as a table formatted by KQL type | `help(display_dataframe)` |
 | `display_dataframe_by` | Show one headed table per value of a column | `help(display_dataframe_by)` |
+| `display_dataframes` | Show each DataFrame of a list with `display_dataframe` | `help(display_dataframes)` |
 | `render_dataframe` | Draw the chart a query asked for with `\| render` (needs the `charts` extra) | `help(render_dataframe)` |
+| `render_dataframes` | Draw the chart of each DataFrame of a list with `render_dataframe` | `help(render_dataframes)` |
 | `pivot_dataframe` | One row per key, one column per value of another | `help(pivot_dataframe)` |
 | `merge_dataframe` | Group DataFrames by key columns and aggregate | `help(merge_dataframe)` |
 | `transpose_dataframe` | Swap rows and columns without aggregating | `help(transpose_dataframe)` |
@@ -119,5 +122,5 @@ limits.
 ```python
 import security_notebook_tools
 
-security_notebook_tools.__version__  # "15.0.1"
+security_notebook_tools.__version__  # "15.2.0"
 ```

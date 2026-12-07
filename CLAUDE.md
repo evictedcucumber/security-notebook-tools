@@ -6,7 +6,7 @@ Guide for AI agents working in this repository.
 
 `security-notebook-tools` is a Python package (>=3.14) for running KQL against Microsoft
 Sentinel and Azure Data Explorer from Jupyter notebooks and getting pandas DataFrames back.
-Version 15.0.1. MIT licence.
+Version 15.2.0. MIT licence.
 
 ## Layout
 
@@ -18,9 +18,9 @@ Version 15.0.1. MIT licence.
   queries may only read Analytics-plan tables. They fail closed; treat any loosening as a
   security change and add a regression test for every bypass.
 - Public API is only what `__init__.py` lists in `__all__`: `exec_query`, `exec_query_file`,
-  `exec_query_runs`, `exec_batch_query`, `compare_performance`, `display_dataframe`,
-  `display_dataframe_by`, `render_dataframe`, `pivot_dataframe`, `merge_dataframe`,
-  `transpose_dataframe`, `clear_cache`
+  `exec_query_replace`, `exec_query_runs`, `exec_batch_query`, `compare_performance`,
+  `display_dataframe`, `display_dataframe_by`, `display_dataframes`, `render_dataframe`,
+  `render_dataframes`, `pivot_dataframe`, `merge_dataframe`, `transpose_dataframe`, `clear_cache`
   (plus `__version__`).
   `tests/test_query.py::test_public_surface` pins it; changing the API means
   updating that test deliberately.
