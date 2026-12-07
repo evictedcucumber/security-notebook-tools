@@ -13,7 +13,7 @@ uv add --dev ipykernel
 ```
 
 Pin to a full commit SHA, since tags can be moved and an install without a ref takes whatever
-`main` is. A release tag also works, for example `@v15.2.0`. Other install options (editable
+`main` is. A release tag also works, for example `@v15.2.1`. Other install options (editable
 checkout, pip, the `notebook` extra that brings `ipykernel`) are in the
 [README](../README.md#install).
 
