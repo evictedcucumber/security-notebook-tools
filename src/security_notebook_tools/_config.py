@@ -1,16 +1,8 @@
 """Environment-variable names and lookup helpers.
 
-Variables are read at call time, never cached, so changing ``os.environ`` in a notebook takes
-effect on the next call. An explicit value always takes precedence over the variable.
-
-Every resolved value is validated before use (see the ``resolve_*`` functions), so a malformed
-setting fails early with a :class:`ConfigurationError` instead of reaching the Azure SDKs.
-
-Logging (``security_notebook_tools.config``) is DEBUG only and names the variable and where the
-value came from, never the value. A :class:`ConfigurationError` quotes a rejected value (see
-:func:`_shown`: a URL as scheme and host only, a value that is not plain and short as its
-length and first characters), and the log records it once, redacted, at the public function
-that was called.
+Variables are read at call time, never cached. An explicit value takes precedence over the
+variable. Resolved values are validated, so a malformed setting fails early with a
+:class:`ConfigurationError`. Logging here is DEBUG only and never includes values.
 """
 
 from __future__ import annotations
@@ -137,18 +129,7 @@ def require(value: str | None, var: str, what: str) -> str:
 
 
 def validate_guid(value: str, var: str) -> str:
-    """Check that ``value`` is a GUID in the canonical 8-4-4-4-12 hex form.
-
-    Args:
-        value: The candidate value; surrounding whitespace is ignored.
-        var: Environment variable name, used in the error message.
-
-    Returns:
-        The value with surrounding whitespace removed.
-
-    Raises:
-        ConfigurationError: ``value`` is not a GUID.
-    """
+    """Return ``value`` stripped, if it is a GUID in the 8-4-4-4-12 hex form."""
     value = value.strip()
     if not _GUID_RE.fullmatch(value):
         raise ConfigurationError(f"Invalid ${var}: expected a GUID, got {_shown(value)}.")
@@ -156,21 +137,7 @@ def validate_guid(value: str, var: str) -> str:
 
 
 def validate_resource_group(value: str, var: str = RESOURCE_GROUP_VAR) -> str:
-    """Check that ``value`` is an Azure resource group name.
-
-    The name is 1-90 ASCII letters, digits and ``_ - . ( )``, not ending in ``.``. Slashes,
-    spaces and non-ASCII look-alike characters are rejected.
-
-    Args:
-        value: The candidate name; surrounding whitespace is ignored.
-        var: Environment variable name, used in the error message.
-
-    Returns:
-        The name with surrounding whitespace removed.
-
-    Raises:
-        ConfigurationError: ``value`` is not a valid resource group name.
-    """
+    """Return ``value`` stripped, if it is a resource group name (1-90 ASCII characters)."""
     value = value.strip()
     if not _RESOURCE_GROUP_RE.fullmatch(value):
         raise ConfigurationError(
@@ -181,21 +148,7 @@ def validate_resource_group(value: str, var: str = RESOURCE_GROUP_VAR) -> str:
 
 
 def validate_workspace_name(value: str, var: str = WORKSPACE_NAME_VAR) -> str:
-    """Check that ``value`` is a Log Analytics workspace name.
-
-    The name is 4-63 ASCII letters, digits and ``-``. Slashes, dots and non-ASCII look-alike
-    characters are rejected.
-
-    Args:
-        value: The candidate name; surrounding whitespace is ignored.
-        var: Environment variable name, used in the error message.
-
-    Returns:
-        The name with surrounding whitespace removed.
-
-    Raises:
-        ConfigurationError: ``value`` is not a valid workspace name.
-    """
+    """Return ``value`` stripped, if it is a workspace name (4-63 ASCII letters, digits, ``-``)."""
     value = value.strip()
     if not _WORKSPACE_NAME_RE.fullmatch(value):
         raise ConfigurationError(
@@ -205,23 +158,7 @@ def validate_workspace_name(value: str, var: str = WORKSPACE_NAME_VAR) -> str:
 
 
 def validate_workspace_resource_id(value: str, var: str | None = None) -> str:
-    """Check that ``value`` is a Log Analytics workspace resource ID.
-
-    The form is ``/subscriptions/<GUID>/resourceGroups/<group>/providers/
-    Microsoft.OperationalInsights/workspaces/<name>``, compared case-insensitively. The resource
-    group is 1-90 letters, digits and ``_ - . ( )``, not ending in ``.``; the workspace name is
-    4-63 letters, digits and ``-``. No trailing slash, query string or other characters.
-
-    Args:
-        value: The candidate value; surrounding whitespace is ignored.
-        var: Optional environment variable name to mention in the error message.
-
-    Returns:
-        The value with surrounding whitespace removed (its case is preserved).
-
-    Raises:
-        ConfigurationError: ``value`` is not a workspace resource ID.
-    """
+    """Return ``value`` stripped, if it is a Log Analytics workspace resource ID."""
     value = value.strip()
     if not _RESOURCE_ID_RE.fullmatch(value):
         subject = f"${var}" if var else "workspace resource ID"
@@ -233,21 +170,7 @@ def validate_workspace_resource_id(value: str, var: str | None = None) -> str:
 
 
 def validate_tenant_id(value: str, var: str = TENANT_ID_VAR) -> str:
-    """Check that ``value`` is a tenant GUID or a DNS-style domain name.
-
-    A domain is dot-separated labels of letters, digits and ``-`` (never at the start or end of
-    a label): no spaces, slashes or other characters.
-
-    Args:
-        value: The candidate value; surrounding whitespace is ignored.
-        var: Environment variable name, used in the error message.
-
-    Returns:
-        The value with surrounding whitespace removed.
-
-    Raises:
-        ConfigurationError: ``value`` is neither a GUID nor a domain name.
-    """
+    """Return ``value`` stripped, if it is a tenant GUID or a DNS-style domain name."""
     value = value.strip()
     if not _DOMAIN_RE.fullmatch(value):
         raise ConfigurationError(
@@ -258,30 +181,10 @@ def validate_tenant_id(value: str, var: str = TENANT_ID_VAR) -> str:
 
 
 def validate_cluster_uri(value: str, var: str = CLUSTER_URI_VAR) -> str:
-    """Check that ``value`` is a plain ``https://<host>`` ADX cluster URI or a workspace URL.
+    """Return ``value`` without a trailing slash, if it is a plain ``https://<host>`` cluster URI.
 
-    The scheme must be exactly ``https`` and the host a fully qualified DNS name. Userinfo,
-    ports other than 443, paths (other than ``/``), query strings and fragments are rejected.
-    The host must end in a Kusto cluster domain (``.kusto.windows.net``, ``.kusto.fabric.
-    microsoft.com``, the sovereign-cloud equivalents ...; see ``_KUSTO_SUFFIXES``). The Sentinel
-    data lake (``*.securityplatform.microsoft.com``) and the Log Analytics / Application
-    Insights ADX proxy (``ade.loganalytics.io``, ``ade.applicationinsights.io``, ``adx.*``) are
-    rejected, because they reach Basic, Auxiliary and data lake data that bill per GB scanned.
-
-    The one exception is the URL of a single Log Analytics workspace on the public-cloud proxy:
-    ``https://adx.monitor.azure.com`` or ``https://ade.loganalytics.io`` followed by the
-    workspace's resource ID as the path (see :func:`validate_workspace_resource_id`). Queries
-    sent to it pass the cost guard. URLs for a whole subscription or resource group are rejected.
-
-    Args:
-        value: The candidate URI; surrounding whitespace is ignored.
-        var: Environment variable name, used in the error message.
-
-    Returns:
-        The URI without a trailing slash.
-
-    Raises:
-        ConfigurationError: ``value`` is not an acceptable cluster URI.
+    The host must be a Kusto cluster domain (see ``_KUSTO_SUFFIXES``). The one proxy accepted is
+    a single Log Analytics workspace URL (proxy host plus the workspace resource ID as path).
     """
     value = value.strip()
 

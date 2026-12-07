@@ -1,12 +1,7 @@
-"""Exception types raised by security_notebook_tools.
+"""Exception types raised by security_notebook_tools (not exported from the package).
 
-They are not exported from the package; catch ``ValueError`` for configuration problems or
-``Exception`` generally. ``QueryError`` and ``ConfigurationError`` derive from
-``SecurityNotebookToolsError``. ``QueryTransientError`` (a ``QueryError``) marks a failure that
-may succeed if retried; ``QueryThrottledError`` and ``QueryConnectionError`` derive from it, and
-``exec_batch_query`` retries them. ``QueryTimeoutError`` (also a ``QueryError``, but not a
-transient one) marks a query the service or the client gave up on for taking too long; with
-``min_interval`` ``exec_batch_query`` splits such a window instead of failing.
+Catch ``SecurityNotebookToolsError`` for any of them; ``ConfigurationError`` is also a
+``ValueError``.
 """
 
 from __future__ import annotations
@@ -65,7 +60,6 @@ class PartialResultError(QueryError):
         partial_data: Any = None,
         visualization: Any = None,
     ) -> None:
-        """Store the service error, partial tables and render spec alongside the message."""
         super().__init__(message)
         self.partial_error = partial_error
         self.partial_data = partial_data

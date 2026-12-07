@@ -1,9 +1,8 @@
 """Show an exception that escapes a public function as an HTML card in the notebook cell.
 
-The exception is still raised unchanged: :func:`attach_cell_display` only gives it a
-``_render_traceback_`` method, which IPython uses instead of its own traceback. Nothing here
-raises, and an error is never hidden: outside IPython, or if the card fails, the standard
-traceback is used.
+The exception is raised unchanged: :func:`attach_cell_display` only gives it a
+``_render_traceback_`` method, and outside a notebook, or if the card fails, the standard
+traceback is used. Nothing here raises.
 """
 
 from __future__ import annotations
@@ -106,11 +105,7 @@ def _notebook_shell() -> Any:
 
 
 def attach_cell_display(exc: BaseException) -> None:
-    """Make IPython show ``exc`` as the HTML card (idempotent, never raises).
-
-    IPython calls the hook twice per failed cell (to show the error, then to store it in
-    history), so the card is displayed once per cell execution.
-    """
+    """Make IPython show ``exc`` as the HTML card, once per cell (it calls the hook twice)."""
     with contextlib.suppress(Exception):
         if "_render_traceback_" in vars(exc):
             return

@@ -1,11 +1,6 @@
 """Azure CLI credential helper with per-tenant caching, and the signed-in account's cache key.
 
-``AzureCliCredential`` is the only supported authentication method; it needs ``az login``.
-
-It runs ``az account get-access-token`` without ``--subscription``, so the CLI answers for the
-default subscription's account. :func:`account_key` identifies that account from the CLI's
-``azureProfile.json``, which ``az login``, ``az logout`` and ``az account set`` rewrite, so the
-result caches can tell accounts apart.
+``AzureCliCredential`` (after ``az login``) is the only supported authentication method.
 """
 
 from __future__ import annotations
@@ -36,20 +31,9 @@ _unknown_logged = False  # the "account unknown" notice is logged once per unkno
 
 
 def get_credential(tenant_id: str | None = None) -> AzureCliCredential:
-    """Return a cached ``AzureCliCredential`` (run ``az login`` first).
+    """Return the cached ``AzureCliCredential`` for the tenant (default ``$AZURE_TENANT_ID``).
 
-    ``tenant_id`` defaults to ``$AZURE_TENANT_ID``; if neither is set, the CLI's current tenant
-    is used. One credential is cached per tenant. Use :func:`clear_credential_cache` to force
-    a new one.
-
-    Args:
-        tenant_id: Tenant to authenticate against. Defaults to ``$AZURE_TENANT_ID``.
-
-    Returns:
-        The cached credential for the tenant.
-
-    Raises:
-        ConfigurationError: The tenant is not a GUID or domain name.
+    With no tenant, the CLI's current tenant is used.
     """
     tenant_id = resolve_tenant_id(tenant_id)
     tenant_desc = mask_id(tenant_id) if tenant_id else SafeText("CLI default tenant")
@@ -79,8 +63,7 @@ def _profile_path() -> Path:
 def _read_profile(path: Path) -> bytes | None:
     """Return the profile's bytes, or None if it is missing, not a regular file or too large.
 
-    The file is opened without blocking, so a FIFO cannot hang the call, and at most
-    :data:`_MAX_PROFILE_BYTES` are read, so a device such as ``/dev/zero`` cannot fill memory.
+    Non-blocking and size-capped, so a FIFO or ``/dev/zero`` cannot hang or fill memory.
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
@@ -102,9 +85,7 @@ def _read_profile(path: Path) -> bytes | None:
 def _parse_account(data: bytes) -> str | None:
     """The key of the default subscription's account in the profile, or None if there is none.
 
-    The key hashes the user's type, name and assigned identity (a managed identity's name is a
-    fixed literal, so the assigned identity tells two apart), and the tenant and cloud of the
-    subscription.
+    The assigned identity is hashed too: a managed identity's name is a fixed literal.
     """
     try:
         profile = json.loads(data.decode("utf-8-sig"))
@@ -137,12 +118,8 @@ def _parse_account(data: bytes) -> str | None:
 def account_key() -> str | None:
     """Return a hash of the account the Azure CLI gets tokens for, or None if it is unknown.
 
-    The account is the default subscription's user (type, name, assigned identity), tenant and
-    cloud in the CLI's ``azureProfile.json``, so it changes as soon as ``az login``,
-    ``az logout`` or ``az account set`` rewrites that file. The file is read on every call (at
-    most 1 MiB, regular files only) and parsed again only when its bytes change. Cache keys hold
-    this hash; it is never logged. None (no usable file, or one without a default account) means
-    callers must not read or write a cache; that is logged once at INFO, without values.
+    Read from the CLI's ``azureProfile.json`` on every call, so ``az login``, ``az logout`` and
+    ``az account set`` take effect at once. None means callers must not read or write a cache.
     """
     global _account, _unknown_logged
     data = _read_profile(_profile_path())

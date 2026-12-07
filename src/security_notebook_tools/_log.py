@@ -1,42 +1,16 @@
-r"""Always-on, redacted file logging for the package.
+"""Always-on, redacted file logging for the package.
 
-* Every package logger is a child of ``security_notebook_tools``. Records at INFO and above are
-  appended to ``notebooks.log`` in the project root; nothing is printed to the cell unless a call
-  is made with ``debug=True`` (see :func:`debug_scope`). The package logger does not propagate to
-  the root logger; attach your own handler to it to receive every record, DEBUG included,
-  unredacted.
-* The project root is the nearest directory, from the working directory up, holding ``.git`` or
-  ``pyproject.toml``. The walk stops at the home directory; outside home it stops at the first
-  directory the current user does not own. With no marker the working directory is used. The path
-  is resolved on every record, so ``os.chdir`` is respected.
-* The file is created lazily with mode 0600 (a looser existing mode is tightened), opened without
-  following symbolic links, and written only if it is a regular file owned by the current user
-  with a single link. If it is deleted or replaced it is reopened; if it cannot be opened a
-  ``RuntimeWarning`` is issued once per path and records are dropped, so logging never breaks a
-  query. Characters that cannot be encoded as UTF-8 are written as escapes.
-* The file keeps only the current UTC day: before a record is written, a file last modified on an
-  earlier UTC date is truncated in place (no backup, no rename, no new file), through the already
-  validated descriptor. Notebook kernels sharing the file may truncate at the same moment, so a few
-  records written around midnight UTC can be lost. Add ``notebooks.log`` to ``.gitignore``.
-* The same handler is attached to the ``azure`` loggers but passes only WARNING and above from
-  them, with quoted text removed as for exception messages.
-* Each line is ``<UTC RFC 3339 timestamp> <LEVEL> <logger> [<notebook>]: <message>``; the
-  notebook part is left out when unknown (see :func:`notebook_name`). Control characters, zero
-  width and bidirectional formatting characters are written as visible escapes (``\x1b``,
-  ``\u202e``; tab is kept) and line breaks in a message are escaped.
-* Levels: DEBUG is internal detail and never written to the file; INFO is an operation starting
-  or completing; WARNING is recoverable or refused (failed dependency call, retry, partial
-  result, rejected arguments); ERROR is a failed public call, logged once at the public boundary
-  (:func:`security_notebook_tools._errors.public_call`).
-* Nothing sensitive is written: call sites log fingerprints instead of KQL text, mask names from
-  the environment, and never log result values, environment variable values, headers, bodies,
-  credentials or the notebook's namespace. SDK messages go through
-  :func:`redact_exception_text`, and as a backstop the file formatter runs :func:`redact` over
-  every line and renders tracebacks without source text.
-* ``debug=True`` opens a :func:`debug_scope`: while it is active, the package's DEBUG-and-above
-  records are also printed, unredacted, to that cell, including those of worker threads started
-  with :func:`in_current_context`. Concurrent calls without it print nothing, and debug records
-  never reach the file.
+Every package logger is a child of ``security_notebook_tools``. Records at INFO and above are
+appended to ``notebooks.log`` in the project root, redacted, keeping only the current UTC day.
+Nothing is printed to the cell unless a call is made with ``debug=True`` (see
+:func:`debug_scope`). The package logger does not propagate; attach your own handler to it to
+receive every record, DEBUG included, unredacted. Notebook kernels share the file, so a few
+records around midnight UTC can be lost.
+
+Levels: DEBUG is internal detail and never written to the file; INFO is an operation starting
+or completing; WARNING is recoverable or refused (failed dependency call, retry, partial
+result, rejected arguments); ERROR is a failed public call or an unanticipated SDK error, each
+logged once.
 """
 
 from __future__ import annotations
@@ -75,7 +49,7 @@ _NOTEBOOK_ATTR = "snt_notebook"
 
 # --- Redaction ---------------------------------------------------------------------------------
 
-_MAX_INPUT = 4096  # every redaction pass works on at most this many characters per text
+_MAX_INPUT = 4096
 _REDACTED = "<redacted>"
 _SCHEME = r"[A-Za-z][A-Za-z0-9+.-]{0,30}://"
 _JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
@@ -170,25 +144,10 @@ def _mask_long_token(match: re.Match[str]) -> str:
 
 
 def redact(text: str) -> str:
-    r"""Mask secrets and personal data in ``text`` (safe to call more than once).
+    """Mask secrets and personal data in ``text`` (safe to call twice).
 
-    Masked: JWTs and other bearer tokens, the values of ``Authorization``, ``Cookie``,
-    ``Set-Cookie`` and API key headers (to the end of the line), ``SharedAccessSignature``
-    values, the query string and user info of URLs, key-like parameters (a word ending in
-    ``token``, ``secret``, ``password``, ``key``, ``sig``, ``credential`` ... in any case,
-    followed by ``=``, ``:`` or ``%3D``; ``key`` and ``code`` only as ``key=value`` or in
-    quoted JSON form), email addresses, IPv4 and IPv6 addresses (candidates are checked with
-    :mod:`ipaddress`, so ``14:02:11`` or ``1.2.3`` stay), the subscription, resource group and
-    workspace segments of Azure resource paths, GUIDs (only the first four hex digits are
-    kept, ``1a2b…``), the user name in home directories (``/home/<user>/``,
-    ``C:\Users\<user>\``) and long random-looking strings. Input beyond 4096 characters is cut
-    off first, which bounds the running time.
-
-    Args:
-        text: The text to redact.
-
-    Returns:
-        The text with the matches replaced.
+    Covers tokens, credentials, URL queries, emails, IPs, GUIDs, home-directory user names and
+    long random strings. Input past 4096 characters is cut off.
     """
     if len(text) > _MAX_INPUT:
         text = text[:_MAX_INPUT] + "…"
@@ -220,17 +179,14 @@ def _opening(text: str, i: int) -> int | None:
         k += 1
     before = i - 1 - k
     if before >= 0 and _is_word(text[before]):
-        return None  # an apostrophe inside a word: doesn't, user's
+        return None  # an apostrophe inside a word (doesn't), not an opening quote
     return k
 
 
 def _strip_quoted(text: str) -> str:
     """Replace every quoted literal with ``'…'``; text after an unclosed quote is cut off.
 
-    Quotes are ``'``, ``"`` and a backtick. A quote opens a literal when the character before
-    it (or before its prefix letters: ``b'..'``, ``r'..'``, ``h'..'``, ``@'..'`` ...) is not a
-    word character, and closes at the next same quote that no word character follows (so
-    ``'user's name'`` is one literal). Linear time.
+    A quote closes at the next same quote that no word character follows (``'user's name'``).
     """
     out: list[str] = []
     i, n = 0, len(text)
@@ -259,21 +215,10 @@ def _strip_quoted(text: str) -> str:
 
 
 def redact_exception_text(exc: BaseException | str, limit: int = _EXCEPTION_TEXT_LIMIT) -> str:
-    """Make an exception's message safe to log: no quoted text, redacted, one short line.
+    """Make an exception's message safe to log: quoted text removed, redacted, one short line.
 
-    SDK messages often echo fragments of the KQL, usually in quotes, so every quoted literal
-    (``'...'``, ``"..."`` or a backtick pair, with an optional ``b``/``r``/``u``/``f``/``h``/``@``
-    prefix) becomes ``'…'`` and text after an unbalanced quote is cut off, before :func:`redact`
-    runs. The result is put on one line and truncated to ``limit`` characters. The exception
-    raised to the user is not affected, only what is logged. This is best effort: unquoted
-    fragments of a message are kept.
-
-    Args:
-        exc: The exception, or its message.
-        limit: Maximum length of the result.
-
-    Returns:
-        The sanitised text, possibly empty.
+    SDK messages often echo KQL in quotes. Best effort: unquoted fragments are kept. The
+    exception raised to the user is not affected.
     """
     try:
         text = str(exc)
@@ -298,11 +243,8 @@ _FINGERPRINT_KEY = secrets.token_bytes(32)  # per process: a short query cannot 
 def fingerprint(text: object) -> SafeText:
     """Identify KQL (or other text) in a log line without revealing it.
 
-    The digest is an HMAC-SHA256 under a random key that lives only in this process, so the
-    same text has the same fingerprint during one session but cannot be guessed from it.
-
-    Returns:
-        ``hmac:<first 12 hex digits> len=<characters>``; for a non-string, ``<TypeName>``.
+    Returns ``hmac:<12 hex digits> len=<characters>`` (a per-process key: stable within a
+    session, not guessable); for a non-string, ``<TypeName>``.
     """
     if not isinstance(text, str):
         return SafeText(f"<{type(text).__name__}>")
@@ -324,12 +266,7 @@ def mask_id(value: str | None) -> SafeText:
 
 
 def mask_name(value: str | None) -> SafeText:
-    """Mask a name that comes from the environment (workspace, host, database).
-
-    Returns:
-        The first two characters and the length, e.g. ``"contoso-prod"`` becomes
-        ``co…(len 12)``; ``None`` is ``none``.
-    """
+    """Mask an environment name (workspace, host, database): ``co…(len 12)``; None is ``none``."""
     if not value:
         return SafeText("none")
     head = re.sub(r"[^A-Za-z0-9]", "?", value[:2])
@@ -337,12 +274,10 @@ def mask_name(value: str | None) -> SafeText:
 
 
 def describe_timespan(timespan: object) -> SafeText:
-    """Describe a ``timespan`` argument for a log line, whatever it is.
+    """Describe a ``timespan`` argument for a log line; a value of another type is never logged.
 
-    Returns:
-        A ``timedelta`` as its duration, a tuple of datetimes/timedeltas as the ISO form of
-        each item, ``none`` for ``None`` and ``<TypeName>`` for anything else (a notebook
-        variable may hold any object, so its value is never logged).
+    Returns a ``timedelta`` as its duration, a tuple of up to two datetimes/timedeltas item by
+    item, ``none`` for ``None`` and ``<TypeName>`` otherwise.
     """
     if timespan is None:
         return SafeText("none")
@@ -381,7 +316,7 @@ def format_fields(fields: Mapping[str, Any]) -> str:
 
     Only plain values are written: ints, floats, bools, timedeltas, datetimes, short
     identifier-like strings, text from the masking helpers (:class:`SafeText`), and lists or
-    tuples of at most 20 of those. Anything else is written as ``<TypeName>``; ``None`` is
+    tuples of those (cut after 20 items). Anything else is written as ``<TypeName>``; ``None`` is
     left out.
     """
     parts: list[str] = []
@@ -405,7 +340,7 @@ def format_fields(fields: Mapping[str, Any]) -> str:
 
 
 def mark_failure_logged(exc: BaseException) -> None:
-    """Record that ``exc`` was already logged at ERROR, so a public boundary stays silent."""
+    """Record that ``exc`` was already logged (at any level), so a public boundary stays silent."""
     with contextlib.suppress(Exception):
         setattr(exc, _LOGGED_ATTR, True)
 
@@ -435,11 +370,7 @@ _calls = threading.local()  # per thread: how deep dependency calls are nested, 
 
 
 class _LazyFields:
-    """:func:`format_fields` of a mapping, computed only if a handler formats the record.
-
-    DEBUG records are created on every call but almost never formatted, so the DEBUG start line
-    of a dependency call does not render its fields up front.
-    """
+    """:func:`format_fields` of a mapping, rendered only if a handler formats the record."""
 
     __slots__ = ("fields",)
 
@@ -456,20 +387,9 @@ def dependency_call(
 ) -> Iterator[dict[str, Any]]:
     """Log a call into a dependency (an SDK, pandas, IPython): start, outcome and duration.
 
-    DEBUG on entry; ``level`` (INFO by default) on success with the duration and the result
-    fields the block adds to the yielded dict; WARNING on failure with the duration, the
-    exception type and its redacted message, and then the exception propagates unchanged. A
-    failure already reported by a nested ``dependency_call`` is only logged at DEBUG by the
-    outer one.
-
-    Args:
-        logger: The calling module's logger.
-        name: What is being called, e.g. ``"Log Analytics query"``.
-        level: Level of the success line.
-        **fields: Facts about the call to log (identifiers masked, never KQL or values).
-
-    Yields:
-        A dict to put result facts in (``call["rows"] = 10``).
+    DEBUG on entry, ``level`` on success, WARNING on failure (the exception then propagates). A
+    failure already reported by a nested ``dependency_call`` is only logged at DEBUG. Yields a
+    dict for result facts (``call["rows"] = 10``).
     """
     result: dict[str, Any] = {}
     depth = getattr(_calls, "depth", 0)
@@ -536,20 +456,11 @@ def debug_active() -> bool:
 
 @contextlib.contextmanager
 def debug_scope(enabled: bool) -> Iterator[None]:
-    """Print the package's DEBUG-and-above records to the notebook cell while the block runs.
+    """Print the package's DEBUG-and-above records to the cell while the block runs.
 
-    Does nothing when ``enabled`` is false or a scope is already active (an inner call inherits
-    it, and an inner ``debug=False`` never turns it off). Otherwise it captures the current
-    ``sys.stdout`` (the running cell's stream in Jupyter) and ends the scope on exit, however
-    the block ends. The scope belongs to the current context: other threads and tasks are not
-    affected, and a worker thread sees it only if it runs in a copy of this context (see
-    :func:`in_current_context`).
-
-    Args:
-        enabled: The call's ``debug`` argument.
-
-    Yields:
-        None.
+    A no-op when ``enabled`` is false or a scope is already active (an inner ``debug=False``
+    never turns it off). The scope belongs to the current context; a worker thread sees it only
+    through :func:`in_current_context`.
     """
     if not enabled or debug_active():
         yield
@@ -567,19 +478,10 @@ def debug_scope(enabled: bool) -> Iterator[None]:
 
 
 def in_current_context(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-    """Bind ``func(*args, **kwargs)`` to a copy of the current context, to run it elsewhere.
+    """Return a no-argument callable running ``func(*args, **kwargs)`` in a copy of this context.
 
-    ``ThreadPoolExecutor`` threads do not inherit context variables, so a job that must log
-    into the caller's debug scope is submitted through this. Each call takes its own copy, so
-    jobs can run at the same time (a ``Context`` can only be entered once at a time).
-
-    Args:
-        func: The callable to run.
-        *args: Its positional arguments.
-        **kwargs: Its keyword arguments.
-
-    Returns:
-        A callable with no arguments that runs ``func`` inside the captured context.
+    ``ThreadPoolExecutor`` threads do not inherit context variables, so jobs that log into the
+    caller's debug scope are submitted through this. Each call copies, so jobs can overlap.
     """
     context = contextvars.copy_context()
     return lambda: context.run(func, *args, **kwargs)
@@ -607,21 +509,11 @@ _root_cache: dict[str, Path] = {}
 
 
 def project_root(start: Path | None = None) -> Path:
-    """Find the project root for ``start`` (default: the current working directory).
+    """Find the nearest ancestor of ``start`` (default: the working directory) with a marker.
 
-    The search never goes above the user's home directory: if ``start`` is inside it, the walk
-    stops at home (which is checked too). Outside home it stops at the first directory the
-    current user does not own, so a marker planted in a shared directory such as ``/tmp`` is
-    ignored. If no marker is found by then ``start`` itself is used. Without ``start`` the
-    answer is cached per working directory string, so a record does not touch the file system
-    again.
-
-    Args:
-        start: Directory to start from.
-
-    Returns:
-        The nearest ancestor (or ``start`` itself) containing ``.git`` or ``pyproject.toml``,
-        or ``start`` if there is none.
+    The walk stops at the home directory; outside home, at the first directory the current user
+    does not own, so a marker planted in ``/tmp`` is ignored. With no marker, ``start`` itself.
+    The default is cached per working directory.
     """
     if start is None:
         key = os.getcwd()
@@ -649,12 +541,7 @@ def log_file_path() -> Path:
 
 
 def _open_log(path: Path) -> IO[str]:
-    """Open ``path`` for appending, refusing anything but our own regular, unshared file.
-
-    The file is created with mode 0600, symbolic links are not followed, and the opened file
-    must be a regular file owned by the current user with a single link (where the platform
-    has those notions). An existing file with group or other permission bits is set to 0600.
-    """
+    """Open ``path`` for appending (0600, no symlinks), refusing all but our own unshared file."""
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOCTTY", 0)  # a terminal device must not become our controlling tty
@@ -668,7 +555,7 @@ def _open_log(path: Path) -> IO[str]:
         if getuid is not None and (info.st_uid != getuid() or info.st_nlink != 1):
             raise OSError("not owned by the current user, or hard-linked")
         if info.st_mode & 0o077 and hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)  # an existing file with a looser mode is tightened
+            os.fchmod(fd, 0o600)
         os.set_blocking(fd, True)
         return os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace")
     except BaseException:
@@ -677,7 +564,7 @@ def _open_log(path: Path) -> IO[str]:
 
 
 def _exception_line(exc: BaseException) -> str:
-    """``module.Type: message`` with the message made safe for the log file."""
+    """Qualified type name (module omitted for builtins and ``__main__``) and a safe message."""
     cls = type(exc)
     name = (
         cls.__qualname__
@@ -724,14 +611,10 @@ _NOTEBOOK_UNSAFE = re.compile(r"[^\w .+()-]")
 
 
 def notebook_name() -> str | None:
-    """Return the file name of the notebook this kernel runs, or None if it is unknown.
+    """Return the file name of the running notebook (VS Code, ipykernel or Jupyter Server), or None.
 
-    Looked up on every call, never cached, from the running IPython shell's
-    ``__vsc_ipynb_file__`` (VS Code) or ``__session__`` (ipykernel) variable, then the
-    ``JPY_SESSION_NAME`` environment variable (Jupyter Server). Only those two names are read
-    from the namespace, and IPython is not imported if it is not loaded already. Only the last
-    path component is kept; characters other than letters, digits, space and ``_.+()-`` become
-    ``?`` and the result is cut to 64 characters. This never raises.
+    Looked up on every call. Only the last path component is kept, sanitised and cut to 64
+    characters. IPython is not imported if it is not loaded already. Never raises.
     """
     try:
         candidates: list[object] = []
@@ -787,12 +670,7 @@ def _is_package_record(record: logging.LogRecord) -> bool:
 
 
 class _RedactingFormatter(_UtcFormatter):
-    r"""UTC formatter: one record has one message line, and every line is redacted.
-
-    Line breaks in the message are escaped (``\n``) so the message cannot forge further
-    records; the traceback is rendered by :func:`_render_exception` without source text, and
-    each line of the result goes through :func:`redact` on its own.
-    """
+    """UTC formatter that escapes line breaks (no forged records) and redacts every line."""
 
     def formatMessage(self, record: logging.LogRecord) -> str:
         """Format the line and escape carriage returns and line feeds in it."""
@@ -856,14 +734,14 @@ class _ProjectFileHandler(logging.Handler):
                 self._path = path
                 info = os.fstat(self._stream.fileno())
                 self._identity = (info.st_dev, info.st_ino)
-            self._rotate_if_stale()
+            self._truncate_if_stale()
             self._stream.write(self.format(record) + "\n")
             self._stream.flush()
         except Exception as exc:
             self._close_stream()
             self._warn_once(path, exc)
 
-    def _rotate_if_stale(self) -> None:
+    def _truncate_if_stale(self) -> None:
         """Truncate the open file if it was last modified on an earlier UTC date."""
         assert self._stream is not None
         fd = self._stream.fileno()
@@ -872,7 +750,7 @@ class _ProjectFileHandler(logging.Handler):
             os.ftruncate(fd, 0)
 
     def _replaced(self, path: Path) -> bool:
-        """Whether ``path`` no longer names the file we have open (deleted or rotated)."""
+        """Whether ``path`` no longer names the file we have open (deleted or replaced)."""
         try:
             info = os.stat(path, follow_symlinks=False)
         except OSError:
@@ -904,15 +782,7 @@ class _ProjectFileHandler(logging.Handler):
 
 
 class _CellHandler(logging.Handler):
-    """Print records to the notebook cell that opened the active :func:`debug_scope`.
-
-    The filter passes a record only while the emitting context is in a scope, so concurrent
-    calls that did not ask for debug output print nothing. It writes to the stream the scope
-    captured (the current ``sys.stdout`` if that is gone). Unlike the file handler it does not
-    redact: debug output is for the person running the call, and it is never written to the file
-    (be careful when sharing a notebook saved with debug output). Errors are swallowed so
-    output can never break a call.
-    """
+    """Print records to the active :func:`debug_scope`'s cell: never redacted, never in the file."""
 
     snt_cell_handler = True
 
@@ -940,10 +810,9 @@ class _CellHandler(logging.Handler):
 
 
 def _install(*handlers: logging.Handler) -> None:
-    """Attach the handlers to their loggers, replacing any older copy of the same kind.
+    """Attach the file handler to the package and ``azure`` loggers, the cell handler to the former.
 
-    The file handler goes on the package and ``azure`` loggers, the cell handler on the package
-    logger only. Run again (a module reload) it leaves exactly one handler of each kind.
+    Replaces any older handler of the same kind, so a module reload leaves one of each.
     """
     for handler in handlers:
         if isinstance(handler, _CellHandler):
@@ -961,7 +830,7 @@ def _install(*handlers: logging.Handler) -> None:
 
 
 logger = logging.getLogger(PACKAGE_LOGGER)
-logger.setLevel(logging.DEBUG)  # records exist; the handlers decide who sees which level
+logger.setLevel(logging.DEBUG)
 # DEBUG records carry raw KQL and identifiers: never hand them to the root logger's handlers.
 logger.propagate = False
 file_handler = _ProjectFileHandler()

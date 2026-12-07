@@ -1,19 +1,4 @@
-"""Plain-language explanations of network, HTTP and service failures, and the catch-all.
-
-Known failures are explained (:func:`describe_network_error`, :func:`describe_status`,
-:func:`describe_codes`). Anything else that escapes an SDK is turned into a ``QueryError`` by
-:func:`unexpected`, which also logs it at ERROR with its traceback so it can be reported.
-
-:func:`public_call` is the one place where a failed public call is logged (WARNING when the
-call was rejected, ERROR when it failed); it stays silent for an error :func:`unexpected` already
-logged or a nested public call already reported. An exception that escapes the outermost
-public call is also shown in the notebook cell as an HTML card (:mod:`._error_display`); it is
-still raised unchanged.
-
-The Azure and Kusto SDKs wrap low-level errors (``ConnectionResetError`` inside urllib3 inside
-requests inside the SDK's own exception), so the cause is only visible by walking the exception
-chain. These helpers do that and turn the result into a sentence with a practical hint.
-"""
+"""Plain-language failure explanations, KQL error parsing, and the public-call log boundary."""
 
 from __future__ import annotations
 
@@ -43,10 +28,8 @@ from ._log import (
 
 _public = threading.local()  # per thread: how deep public calls are nested
 
-# HTTP statuses worth retrying. 504 and 408 are deliberately absent: a query that timed out
-# would only time out again.
+# 504 and 408 are deliberately not retried: a query that timed out would only time out again.
 TRANSIENT_STATUS = frozenset({429, 502, 503})
-# HTTP statuses that mean the service gave up on a query for taking too long (QueryTimeoutError).
 TIMEOUT_STATUS = frozenset({408, 504})
 
 _RESET = (
@@ -134,12 +117,8 @@ def is_network_error(exc: BaseException) -> bool:
 def describe_network_error(exc: BaseException) -> str:
     """Explain a network failure from the innermost ``OSError`` in the exception chain.
 
-    Args:
-        exc: The exception raised by an SDK; its ``__cause__``/``__context__`` chain is walked.
-
-    Returns:
-        A sentence with the cause and, where it helps, a hint. Without an ``OSError`` in the
-        chain it is the innermost exception's type and message.
+    Without an ``OSError``, it is the innermost exception's type and message, with a timeout
+    hint when the chain holds a timeout.
     """
     os_error = find_os_error(exc)
     if os_error is None:
@@ -174,8 +153,7 @@ def describe_status(status: int | None) -> str | None:
     return None
 
 
-# Service error codes (Log Analytics `error.code`, Kusto `OneApiError.code`), matched as
-# lower-case substrings, first match wins. The more specific needles come first.
+# Matched as lower-case substrings of the service error code; first match wins, so specific first.
 _CODE_HINTS = (
     ("syntaxerror", "KQL syntax error: check the query near the position the message gives"),
     (
@@ -216,7 +194,7 @@ _CODE_HINTS = (
 
 
 def _odata_codes(error: Any, depth: int = 0) -> Iterator[str]:
-    """Yield the codes in an ``ODataV4Format``-like object, outermost first (defensive)."""
+    """Yield the codes in an ``ODataV4Format``-like object, outermost first."""
     if error is None or depth > 5:
         return
     code = getattr(error, "code", None)
@@ -270,9 +248,8 @@ def describe_codes(codes: Iterable[str]) -> str | None:
 def is_timeout(status: int | None, codes: Iterable[str]) -> bool:
     """Whether a service failure means the query ran out of time.
 
-    HTTP 408/504 always do. A service error code containing "timeout" or "timedout" does too,
-    unless the status is one that is retried (429, 502, 503): those keep their throttling or
-    transient classification whatever the code says.
+    HTTP 408/504 do; so does a "timeout"/"timedout" code, unless the status is retried
+    (429, 502, 503), which keeps its transient classification.
     """
     if status in TIMEOUT_STATUS:
         return True
@@ -289,9 +266,9 @@ _QUERY_COST_HINT = (
 
 
 def hints_for(status: int | None, codes: Iterable[str]) -> str:
-    """Join the status and code hints, as `` (hint; hint)``, or an empty string.
+    """Join the status and code hints, then ``service error code: ...``, as `` (...)``, or "".
 
-    A ``QueryCostError`` comes wrapped in a ``BadArgumentError`` (HTTP 400), whose hints would
+    A ``QueryCostError`` comes wrapped in a ``BadArgumentError`` (HTTP 400) whose hints would
     point at the KQL, so its own hint replaces them.
     """
     codes = list(codes)
@@ -427,19 +404,10 @@ def _excerpt(kql: str, line: int, column: int) -> str | None:
 
 
 def kql_query_error(prefix: str, error: KqlError, codes: Iterable[str], kql: str) -> QueryError:
-    """Build the ``QueryError`` for a KQL syntax or semantic error, to raise ``from None``.
+    """Build the ``QueryError`` for a KQL error, to raise ``from None``.
 
-    The message names the problem and position; the offending query line with a caret is
-    added as a note, so it never reaches the log (which holds exception messages only).
-
-    Args:
-        prefix: The start of the message, e.g. ``"Sentinel query failed"``.
-        error: The recognised error.
-        codes: The service error codes, listed at the end of the message.
-        kql: The text that was sent (with the batch's ``let`` line, if it is a batch).
-
-    Returns:
-        The error, with the excerpt as a note when the position is known and in range.
+    The offending query line with a caret is a note, so it never reaches the log. ``kql`` is the
+    text that was sent, including a batch's ``let`` line.
     """
     sent, line, column = _user_position(kql, error)
     where = f" at line {line}, column {column}" if line and column else ""
@@ -463,13 +431,7 @@ def _rewrite_position(message: str, line: int, column: int) -> str:
 
 
 def log_unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> None:
-    """Log an error nobody anticipated at ERROR, with its traceback.
-
-    The traceback is rendered with redaction (see :mod:`._log`). The record is the only ERROR
-    for the failure: the public boundary stays silent for an exception raised after this, once
-    the error that is raised has been passed to :func:`mark_failure_logged` (:func:`unexpected`
-    does that).
-    """
+    """Log an unanticipated error at ERROR with its redacted traceback."""
     logger.error(
         "Unexpected %s during %s; this case is not handled yet, please report it with the "
         "traceback",
@@ -480,22 +442,10 @@ def log_unexpected(logger: logging.Logger, operation: str, exc: BaseException) -
 
 
 def unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> QueryError:
-    """Log an error nobody anticipated with its traceback and return a ``QueryError`` for it.
+    """Log an unanticipated error and return a ``QueryError`` to ``raise ... from exc``.
 
-    Call it from an ``except Exception`` block and ``raise unexpected(...) from exc``. The log
-    record carries ``exc_info`` and the message tells the reader to report it; the returned
-    error names the operation and the original type and message, and the original is chained,
-    so the traceback is also in the cell and in ``notebooks.log``. The returned error is marked
-    as logged, so the public boundary does not log it again, and as unhandled, so the cell card
-    titles it "Unknown error" and asks the reader to report it.
-
-    Args:
-        logger: The module's logger.
-        operation: What was being done, e.g. ``"Sentinel query"``.
-        exc: The unexpected exception.
-
-    Returns:
-        A ``QueryError`` to raise from ``exc``.
+    The returned error is marked as logged (the public boundary stays silent) and as unhandled
+    (the cell card titles it "Unknown error" and asks the reader to report it).
     """
     log_unexpected(logger, operation, exc)
     name = type(exc).__name__
@@ -530,31 +480,19 @@ def public_call(
     debug: bool = False,
     **fields: Any,
 ) -> Iterator[dict[str, Any]]:
-    """Log a public function: entry, result summary, and its failure exactly once.
+    """Log a public function: entry, result summary and its failure, once.
 
-    With ``debug=True`` the call also runs in a debug scope (:func:`._log.debug_scope`): while
-    it lasts, the package's records at DEBUG and above, from this call and everything it calls,
-    are printed to the notebook cell. An enclosing scope is inherited and never turned off.
-
-    INFO on entry (with ``fields``) and on success (with the duration and the result fields the
-    block adds to the yielded dict, such as ``rows`` and ``columns``). An exception is logged
-    once and re-raised unchanged: WARNING if it is one of ``rejected`` (invalid arguments or
-    configuration, a query refused by the cost guard), ERROR for a ``QueryError`` or any other
-    package error, ERROR with a traceback for an exception nobody anticipated. It is not logged
-    if it, or an exception it was raised from, was already logged (by :func:`unexpected` or by a
-    nested public call). ``KeyboardInterrupt`` is logged at WARNING. Only redacted
-    text is logged (see :func:`._log.describe_exception`). An exception leaving the outermost
-    call is shown in the notebook cell as an HTML card (see :mod:`._error_display`).
+    Failures are re-raised unchanged and logged at WARNING if in ``rejected`` or interrupted,
+    ERROR otherwise, unless they or their cause were already logged. The yielded dict takes
+    result facts (``call["rows"] = 10``).
 
     Args:
         logger: The public function's module logger.
         name: The public name, e.g. ``"exec_query"``.
         rejected: Exception types that mean "refused", logged at WARNING.
-        debug: Print this call's DEBUG-and-above records to the notebook cell.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
         **fields: Facts about the call (never KQL, values or environment variable values).
-
-    Yields:
-        A dict to put result facts in (``call["rows"] = 10``).
     """
     with (
         debug_scope(debug is True),
@@ -570,7 +508,6 @@ def _logged_call(
     rejected: tuple[type[BaseException], ...],
     fields: dict[str, Any],
 ) -> Iterator[dict[str, Any]]:
-    """The logging half of :func:`public_call`: entry, summary and the failure, once."""
     result: dict[str, Any] = {}
     depth = getattr(_public, "depth", 0)
     start = time.perf_counter()
