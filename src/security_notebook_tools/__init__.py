@@ -81,7 +81,7 @@ from ._query import (
 from ._render import render_dataframe
 from ._transpose import transpose_dataframe
 
-__version__ = "15.0.0"
+__version__ = "15.1.0"
 
 show_row_counts()
 del show_row_counts
