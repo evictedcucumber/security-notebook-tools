@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `merge_dataframe` on a single frame keeps its query profile when aggregating with a callable;
+  pandas drops `attrs` in that case.
+
+### Docs
+
+- `docs/api.md` is now an index of the functions plus the topics that span them (environment
+  variables, time ranges, caching, row count, errors); per-function details are in `help()`.
+- Trimmed the README, `docs/cost-guard.md`, `docs/logging.md` and `docs/notebook-setup.md` to
+  what users need, and the package docstring likewise.
+- Fixed links to README sections that do not exist, and the `QueryCostError` name.
+- Stated that the cost guard is a best-effort client-side check, not a guarantee.
+- Trimmed docstrings and fixed ones that disagreed with the code.
+
 ## 15.0.0 - 2026-12-07
 
 ### Breaking
