@@ -119,5 +119,5 @@ limits.
 ```python
 import security_notebook_tools
 
-security_notebook_tools.__version__  # "15.0.0"
+security_notebook_tools.__version__  # "15.0.1"
 ```
