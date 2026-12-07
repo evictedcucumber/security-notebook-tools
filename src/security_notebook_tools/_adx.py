@@ -71,7 +71,7 @@ logger = logging.getLogger("security_notebook_tools.adx")
 
 
 def _table_to_df(table: Any) -> pd.DataFrame:
-    """Convert a primary result table, recording each column's KQL type in ``df.attrs``."""
+    """Convert a primary result table, recording its column types under ``KQL_TYPES_ATTR``."""
     df = dataframe_from_result_table(table)
     df.attrs[KQL_TYPES_ATTR] = {c.column_name: str(c.column_type).lower() for c in table.columns}
     return df
@@ -249,9 +249,6 @@ class ADXClient:
     def _check_workspace(self, kind: str, text: str) -> None:
         """Apply the cost guard to a request for a workspace URL (no-op on a real cluster).
 
-        Inside a batch (see ``batch_check`` in :mod:`._tablepolicy`) only the first window to be
-        sent is checked.
-
         Raises:
             ConfigurationError: A command is more than plain words after ``.show``, or the cost
                 guard rejects the query.
@@ -411,23 +408,16 @@ class ADXClient:
                 first table (None if the service sent none).
 
         Raises:
-            ConfigurationError: No database is available or it is invalid, the KQL uses
-                ``cluster()``, ``external_table()``, ``externaldata`` or a blocked ``evaluate``
-                plugin (it could reach the Sentinel data lake or a workspace), or, on a workspace
-                URL, the database is not that workspace or the cost guard rejects the query.
-            QueryError: The table plans of a workspace URL could not be verified (the query is
-                then not sent), or the service returned an error. A KQL syntax or
-                semantic error (``BadRequest_SyntaxError`` ...) is reported as one short message
-                with its line and column, and a note showing the offending query line with a
-                caret (the SDK traceback is not chained). Other messages add hints for the HTTP
-                status and the Kusto error code. An error nobody anticipated is logged at ERROR
-                with its traceback and raised as a ``QueryError`` that chains the original.
-            QueryConnectionError: The connection failed before a response arrived; it is a
-                ``QueryTransientError``.
+            ConfigurationError: No database, the KQL uses a construct that could reach the Sentinel
+                data lake or a workspace, or, on a workspace URL, the database is not that
+                workspace or the cost guard rejects the query.
+            QueryError: The table plans of a workspace URL could not be verified, or the service
+                returned an error.
+            QueryTransientError: A failure that may succeed if retried (see ``TRANSIENT_STATUS``).
+            QueryConnectionError: The connection failed before a response arrived.
             QueryThrottledError: The service throttled the request (HTTP 429 or a throttling
-                error). It is a ``QueryError``.
-            QueryTimeoutError: The service timed the query out (HTTP 408/504 or a timeout error
-                code). It is a ``QueryError``, not transient.
+                error).
+            QueryTimeoutError: The service timed the query out (HTTP 408/504 or a timeout code).
         """
         return self._execute("query", kql, database, properties, profile)
 
@@ -440,7 +430,8 @@ class ADXClient:
     ) -> pd.DataFrame:
         """Run ``kql`` and return the first primary result table (empty DataFrame if none).
 
-        Takes the same arguments and raises the same errors as :meth:`query_tables`.
+        Takes the same arguments as :meth:`query_tables`, except ``profile``, and raises the same
+        errors.
         """
         tables = self.query_tables(kql, database, properties=properties)
         return tables[0] if tables else pd.DataFrame()
@@ -456,7 +447,8 @@ class ADXClient:
 
         Any other management command raises ``ConfigurationError`` before a request is made.
 
-        Takes the same arguments and raises the same errors as :meth:`query_tables`.
+        Takes the same arguments as :meth:`query_tables`, except ``profile``, and raises the same
+        errors.
         """
         tables = self._execute("command", command, database, properties)
         return tables[0] if tables else pd.DataFrame()

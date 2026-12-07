@@ -1,23 +1,7 @@
 """Cost guard for Sentinel queries: only Analytics-plan tables may be read.
 
-Basic, Auxiliary and Sentinel data lake tables bill per GB scanned, and the Log Analytics query
-API cannot refuse them, so this module enforces the rule client-side, before a query is sent:
-
-1. :func:`get_policy` reads the workspace, its tables (with their plan) and its saved functions
-   from Azure Resource Manager and caches the result for a few minutes.
-2. :func:`check_sentinel_query` tokenizes the KQL (see :mod:`._kql`) and rejects it unless every
-   tabular data source is a ``let``-bound name or an Analytics-plan table, and none of the known
-   escape hatches (``search``, ``union *``, ``table()``, ``workspace()``, ``externaldata`` ...)
-   appears.
-
-A batch (``exec_batch_query``) sends the same query once per window, differing only in the
-``let`` prefix that defines the window. Inside :func:`batch_check` the guard runs for the first
-window that reaches the service and is skipped for the others, so the table plans are read and
-the query analysed once per batch rather than once per window.
-
-Everything fails closed: if the tiers cannot be verified the query is not sent. This is a
-client-side guard built on a tokenizer, not a KQL parser, so it is a safety net and not a
-guarantee; see the README for the server-side controls that are.
+Everything fails closed: if the table plans cannot be verified the query is not sent. Inside
+:func:`batch_check` the guard runs once per batch rather than once per window.
 """
 
 from __future__ import annotations
@@ -58,11 +42,11 @@ from ._exceptions import ConfigurationError, QueryConnectionError, QueryError
 from ._kql import (
     ALLOWED_PLUGINS,
     BLOCKED_PLUGINS,
+    BUILTIN_CALLS,
     Token,
     _scan,
     arg_source_end,
     forbidden_construct,
-    is_builtin_call,
     skip_params,
     tokenize,
 )
@@ -107,9 +91,8 @@ _LITERALS = frozenset({"true", "false", "null"})
 # Operators that form a whole sub-query on their own (``fork (count)``); never table names.
 _OPERATOR_WORDS = frozenset({"count", "getschema", "consume", "serialize"})
 # The tabular operators allowed after a pipe (hyphenated names count as one operator). Every
-# operator with a tabular operand is modelled below: join, lookup, union, invoke, evaluate,
-# partition, fork, facet, mv-apply, make-graph. Anything else, including `graph-merge`,
-# `search`, `find` and `macro-expand`, is rejected.
+# operator with a tabular operand is modelled in `dispatch_operator`; anything else, including
+# `graph-merge`, `search`, `find` and `macro-expand`, is rejected.
 _OPERATORS = frozenset(
     """
     where filter project project-away project-keep project-rename project-reorder extend
@@ -234,7 +217,6 @@ def _is_analytics(plan: str) -> bool:
     return plan.lower() == _ANALYTICS
 
 
-# --- ASIM tester functions ---------------------------------------------------------------------
 # A saved function named like one of the ASIM testers may be invoked only if its own body, read
 # the way the service reads it, passes the same guard as a query. ARM supplies the parameters and
 # the body, so they are untrusted: they must not be able to change how the other is read.
@@ -338,19 +320,11 @@ def _shape(tokens: list[Token]) -> list[tuple[str, str, bool, str]]:
 
 
 def _check_tester(params: object, body: object, policy: TablePolicy) -> None:
-    """Raise unless a saved function's parameters and body pass the guard on their own.
+    """Raise ConfigurationError unless a saved function passes the guard on its own.
 
-    The text analysed is ``let f = (params) { body };`` followed by a call of ``f``, which must
-    be read exactly as the service reads the real function. So the parameters and the body are
-    tokenized alone first and must each be balanced (the parameters without ``{ } ; |``,
-    comments or defaults other than one string or number literal), and
-    the wrapper must tokenize to exactly those tokens: no string, comment or bracket can cross
-    from one part into the next. ``externaldata`` is accepted only as described in
-    :func:`_published_externaldata`; everything else is the normal guard, with no tester
-    verified, so a body that reads a restricted table or calls a saved function fails.
-
-    Raises:
-        ConfigurationError: The function is not verified. The message says why.
+    The parameters and the body are tokenized alone and, wrapped as ``let f = (params) { body };``
+    plus a call of ``f``, must tokenize to exactly the same tokens, so nothing can cross from one
+    part into the next. ``externaldata`` is accepted only as in :func:`_published_externaldata`.
     """
     if not isinstance(params, str) or not isinstance(body, str):
         raise _reject("its parameters or body are missing or are not text.")
@@ -414,9 +388,6 @@ def _verify_testers(policy: TablePolicy, searches: dict[str, list[dict[str, Any]
         if alias not in verified:
             logger.info("Saved function %s is not a verified ASIM tester", _TESTERS[low])
     return replace(policy, verified_functions=frozenset(verified), tester_errors=errors)
-
-
-# --- Fetching ----------------------------------------------------------------------------------
 
 
 def _arm_client(credential: AzureCliCredential) -> PipelineClient:
@@ -588,12 +559,10 @@ def _fetch_policy(
     return _verify_testers(policy, testers)
 
 
-# --- Cache -------------------------------------------------------------------------------------
-
 # Keys are (resource ID, tenant, signed-in account hash): a different account may lack read access.
 _PolicyKey = tuple[str, str | None, str | None]
 _cache: dict[_PolicyKey, tuple[float, TablePolicy]] = {}
-_lock = threading.Lock()  # guards _cache, _key_locks and _generation
+_lock = threading.Lock()  # guards _cache, _failures, _key_locks and _generation
 _key_locks: dict[_PolicyKey, threading.Lock] = {}  # one fetch at a time per workspace and account
 # Recent fetch failures per workspace: (monotonic time, error type, message, cause). Callers
 # queued behind a failed fetch re-raise it for FAILURE_TTL_SECONDS instead of repeating the
@@ -643,35 +612,16 @@ def get_policy(
     credential: AzureCliCredential,
     tenant_id: str | None = None,
 ) -> TablePolicy:
-    """Return the verified table policy for a workspace, cached for five minutes.
+    """Return the verified table policy for a workspace, cached for :data:`CACHE_TTL_SECONDS`.
 
-    The cache is keyed by resource ID (case-insensitive), tenant and the signed-in Azure CLI
-    account (see :func:`account_key`), because another account may lack read access. If the
-    account is unknown the cache is neither read nor written, so every call fetches. An entry
-    expires after :data:`CACHE_TTL_SECONDS`, counted from the start of the fetch. A table moved
-    from Analytics to Basic can therefore still be treated as Analytics for up to that long
-    (``clear_cache()`` drops it at once). A failed fetch is remembered for
-    :data:`FAILURE_TTL_SECONDS`, so queued callers fail fast with the same error (its message
-    says it was remembered, and it chains the original error), except a credential or sign-in
-    failure (``CredentialUnavailableError``, ``ClientAuthenticationError``, HTTP 401 or 403),
-    which is not, so a new ``az login`` is tried at once. The workspace's ``customerId`` is
-    compared with ``workspace_id`` on every call, cached or not.
-
-    Args:
-        resource_id: ARM resource ID of the Log Analytics workspace (validated by the caller).
-        workspace_id: The workspace GUID the query will be sent to, or None if it is sent to
-            ``resource_id`` itself (a workspace URL through the ADX proxy), so they cannot differ.
-        credential: Credential for ``https://management.azure.com/.default``.
-        tenant_id: Tenant, used only as part of the cache key.
-
-    Returns:
-        The policy.
+    Nothing is cached if the signed-in account is unknown. A failed fetch is remembered for
+    :data:`FAILURE_TTL_SECONDS` so queued callers fail fast, except a credential or sign-in
+    failure. The workspace's ``customerId`` is compared with ``workspace_id`` on every call.
 
     Raises:
-        ConfigurationError: The workspace behind ``resource_id`` has a different ID than
-            ``workspace_id``.
-        QueryError: The tiers could not be verified (network, authorisation or parse error).
-            The query must not be sent. A network failure raises ``QueryConnectionError``.
+        ConfigurationError: The workspace behind ``resource_id`` is not ``workspace_id``.
+        QueryError: The plans could not be verified, so the query must not be sent
+            (``QueryConnectionError`` for a network failure).
     """
     account = account_key()
     key = (resource_id.lower(), tenant_id, account)
@@ -754,46 +704,11 @@ def get_policy(
     return policy
 
 
-# --- Query analysis ----------------------------------------------------------------------------
-
-
 def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
-    """Raise unless ``kql`` can only read Analytics-plan tables of the workspace.
+    """Raise ConfigurationError unless ``kql`` can only read Analytics-plan tables.
 
-    Rejected, with a message naming the culprit and the cost reason:
-
-    * forbidden constructs: ``search``, ``find``, ``table()``, ``workspace()``, ``app()``,
-      ``resource()``, ``adx()``, ``arg()``, ``cluster()``, ``database()``, ``external_table()``,
-      ``externaldata`` and ``evaluate`` plugins that read external data;
-    * ``union`` with a wildcard operand (``union *``, ``union Sec*``);
-    * any identifier anywhere that is the name of a table not on the Analytics plan or of a saved
-      function, except the target of ``| invoke ASimSchemaTester(...)`` or
-      ``| invoke ASimDataTester(...)`` (no argument or one string) when the saved function
-      passes the same analysis itself (see :func:`_check_tester`);
-    * any tabular data source that is not a ``let``-bound name or an Analytics table: the start
-      of each statement, the right-hand side of ``let``, ``union`` / ``join`` / ``lookup``
-      operands, the first name inside ``(`` or ``{`` when followed by ``|``, ``)`` or ``}``
-      (subqueries, ``materialize()``, ``toscalar()``, ``view()``) and ``evaluate`` lookup tables.
-      A lone name in parentheses is exempt only where it certainly is a scalar (``where (a)``,
-      ``x == (a)``, ``extend r = (a) / 2``, an argument of a built-in function), and an argument
-      of a `let` function only for a parameter declared with a scalar type; a restricted name
-      is rejected in either case by the identifier rule above;
-    * a ``let`` function named like a keyword or operator (``let take = (...) { ... }``), a
-      ``let`` or parameter named ``dynamic``, ``datetime`` or ``guid``, and a call of a ``view``
-      that is not written ``view (...) { ... }`` or of an alias of a function;
-    * a name bound by a ``let`` inside ``( )`` or ``[ ]`` and used after the bracket closes, or
-      bound by ``as`` anywhere but the ``| as name`` operator;
-    * text that cannot be tokenized with certainty, unbalanced brackets, an empty query, or a
-      query with no tabular statement.
-
-    ``print``, ``datatable``, ``range`` and ordinary plugins such as ``bag_unpack`` are allowed.
-
-    Args:
-        kql: The KQL query.
-        policy: The workspace's verified table policy.
-
-    Raises:
-        ConfigurationError: The query is rejected. It is not sent.
+    The query is not sent when it is rejected. The rules are in :class:`_Analyzer` and
+    :func:`._kql.forbidden_construct`.
     """
     tokens = tokenize(kql)
     _run_guard(tokens, policy)
@@ -821,21 +736,13 @@ def _tables_read(tokens: list[Token], policy: TablePolicy) -> set[str]:
     return {t.low for t in tokens if t.kind == "id" and t.low in policy.tables}
 
 
-def tables_read(kql: str, policy: TablePolicy) -> set[str]:
-    """Lower-case names of the workspace tables ``kql`` mentions."""
-    return _tables_read(tokenize(kql), policy)
-
-
-# --- One check per batch -----------------------------------------------------------------------
-
-
 @dataclass
 class _BatchCheck:
     """The query of a running batch and the workspaces it has passed the cost guard for."""
 
     kql: str
     head: re.Pattern[str]
-    # (workspace, account) -> monotonic time its table policy was fetched when the guard last passed
+    # `_batch_key` -> monotonic time its table policy was fetched when the guard last passed
     passed: dict[tuple, float] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -854,19 +761,10 @@ _batch: contextvars.ContextVar[_BatchCheck | None] = contextvars.ContextVar(
 def batch_check(kql: str, head: re.Pattern[str]) -> Iterator[None]:
     """Run the cost guard once for all the windows of a batch while the block runs.
 
-    A window's query is ``prefix + kql``, where the prefix is text the batch generates and only
-    its literal values change from window to window, so one check decides for every window. The
-    first window sent checks as usual (see :func:`batch_checked`); later ones whose text is
-    ``kql`` behind a prefix that ``head`` matches in full are not checked again. Any other text
-    is checked as usual. Worker threads see the scope if they run in a copy of this context.
-
-    Args:
-        kql: The user's query, without the window prefix.
-        head: Matches exactly the prefixes the batch generates; it must allow nothing that could
-            change what the query reads (only the literal values may vary).
-
-    Yields:
-        None.
+    A window is ``prefix + kql``, where ``head`` must match exactly the prefixes the batch
+    generates (only literal values may vary). Inside the block only the first window that reaches
+    the service is checked (see :func:`batch_checked`); other text is checked as usual. Worker
+    threads see the scope if they run in a copy of this context.
     """
     token = _batch.set(_BatchCheck(kql, head))
     try:
@@ -919,16 +817,10 @@ def note_batch_checked(
     tenant_id: str | None,
     policy: TablePolicy,
 ) -> None:
-    """Record that ``kql`` passed the cost guard, so the batch's other windows skip it.
+    """Record, for ``policy.account``, that ``kql`` passed, dated from ``policy.fetched_at``.
 
-    Call it only after :func:`check_sentinel_query` passed for ``kql`` against ``policy``, the
-    value :func:`get_policy` returned for the check. Does nothing outside :func:`batch_check` or
-    for text that is not one of the batch's windows. The pass is dated from when ``policy`` was
-    fetched (``policy.fetched_at``, now if it carries none), not from the shared cache, so a
-    concurrent refresh or ``clear_cache()`` cannot extend it: it never outlives the policy it
-    was checked against by more than :data:`CACHE_TTL_SECONDS` in total. The pass is recorded
-    for ``policy.account``, the account read before the check, never for the one signed in when
-    the check ended; with no such account nothing is recorded.
+    Call it only after :func:`check_sentinel_query` passed against ``policy``. Does nothing
+    outside :func:`batch_check` or for text that is not one of the batch's windows.
     """
     scope = _batch.get()
     if scope is None or not scope.is_window(kql):
@@ -945,22 +837,14 @@ def note_batch_checked(
 def retention_notice(
     kql: str, policy: TablePolicy, start: datetime, now: datetime
 ) -> tuple[str, list[str]] | None:
-    """Describe the tables whose Analytics retention ends after ``start``, or ``None``.
+    """Describe the tables whose Analytics retention starts after ``start``, or ``None``.
 
-    Args:
-        kql: The KQL query (only used to find the tables it mentions).
-        policy: The workspace's table policy.
-        start: The start of the queried time range (timezone-aware). Within
-            :data:`RETENTION_GRACE` of a retention limit it is not reported.
-        now: The current time (timezone-aware).
-
-    Returns:
-        ``(message, table names)`` for the tables, named as the workspace spells them, with a
-        known retention that ``start`` reaches beyond; ``None`` if there are none.
+    ``start`` within :data:`RETENTION_GRACE` of a retention limit is not reported. Returns
+    ``(message, table names)``.
     """
     sentences: list[str] = []
     names: list[str] = []
-    for low in sorted(tables_read(kql, policy)):
+    for low in sorted(_tables_read(tokenize(kql), policy)):
         analytics, total = policy.retention.get(low, (None, None))
         if analytics is None or start >= now - timedelta(days=analytics) - RETENTION_GRACE:
             continue
@@ -994,7 +878,7 @@ def _reject(message: str) -> ConfigurationError:
 
 
 class _Analyzer:
-    """One pass over the tokens enforcing rules (b) and (c) of :func:`check_sentinel_query`."""
+    """One pass over the tokens that rejects any query reading a non-Analytics table."""
 
     def __init__(self, tokens: list[Token], policy: TablePolicy) -> None:
         self.t = tokens
@@ -1017,7 +901,7 @@ class _Analyzer:
         self.lets: list[tuple[int, int, str, str, list[tuple[str, bool]] | None]] = []
         self.noncall: set[int] = set()  # identifiers before "(" that are not function calls
         self.call_opens: set[int] = set()  # "(" of function calls (see `open_bracket`)
-        self.plugins: set[int] = set()  # evaluate plugin names (checked against ALLOWED_PLUGINS)
+        self.plugins: set[int] = set()  # evaluate plugin names, exempt from the call check
         self.verified: set[int] = set()  # `invoke` targets that are verified saved functions
         self.pattern: set[int] = set()  # "(" of graph-match patterns: not sub-queries
         self.has_body = False
@@ -1025,8 +909,6 @@ class _Analyzer:
         self.arg_sources = {
             i: end for i in range(len(tokens)) if (end := arg_source_end(tokens, i)) is not None
         }
-
-    # -- helpers --
 
     def tok(self, i: int) -> Token | None:
         return self.t[i] if 0 <= i < len(self.t) else None
@@ -1052,8 +934,6 @@ class _Analyzer:
                 if depth == 0:
                     return j
         raise _reject("unbalanced brackets; the query cannot be analysed safely.")
-
-    # -- names --
 
     def check_name(self, t: Token) -> None:
         """Reject restricted tables and functions, unknown names; accept bound/Analytics."""
@@ -1108,14 +988,14 @@ class _Analyzer:
         return self.has_marker(name, "(")
 
     def forbidden_name(self, t: Token) -> None:
-        """Rule (b): a non-Analytics table or function name is rejected wherever it appears."""
+        """Reject a non-Analytics table or function name wherever it appears."""
         entry = self.policy.tables.get(t.low)
         restricted = entry is not None and not _is_analytics(entry[1])
         if restricted or t.low in self.policy.functions:
             self.check_name(t)
 
     def check_source(self, j: int, *, allow_scalar: bool = False) -> None:
-        """Rule (c): the token at ``j`` is in a tabular source position."""
+        """Check the token at ``j``, which is in a tabular source position."""
         t = self.tok(j)
         if t is None:
             return
@@ -1131,7 +1011,7 @@ class _Analyzer:
             )
 
     def check_operand(self, j: int) -> None:
-        """Rule (c) for the operand at ``j``: the first name inside any leading "(" is the source.
+        """Check the operand at ``j``: the first name inside any leading "(" is the source.
 
         ``union withsource=hash((U))`` looks like a call of ``hash`` but is a parameter and the
         operand ``(U)``, so the bracket rule, which exempts a lone name in a scalar position,
@@ -1190,7 +1070,7 @@ class _Analyzer:
                 f"function defined as `let {t.text} = (...) {{ ... }}`, so what it reads cannot "
                 f"be analysed ({_REASON})."
             )
-        if is_builtin_call(t.text):
+        if t.text in BUILTIN_CALLS:
             return
         raise _reject(
             f"{t.text}() is not a built-in KQL function or a function defined with `let` in "
@@ -1304,8 +1184,6 @@ class _Analyzer:
         if top:
             self.has_body = True
         self.check_source(j, allow_scalar=True)
-
-    # -- main loop --
 
     def run(self) -> None:
         if not self.t:
@@ -1460,7 +1338,7 @@ class _Analyzer:
                 and callee is not None
                 and callee.kind == "id"
                 and not callee.quoted
-                and is_builtin_call(callee.text)
+                and callee.text in BUILTIN_CALLS
                 and not self.is_function(callee.text)
             )
             return builtin or self.scalar_group(opener)
@@ -1538,8 +1416,6 @@ class _Analyzer:
         self.scopes.pop()  # the names `let` bound inside the group go with it
         self.sigs.pop()
         self.lets = [x for x in self.lets if x[1] < len(self.scopes)]
-
-    # -- keywords --
 
     def keyword(self, i: int, t: Token) -> None:
         """Handle words with their own syntax. Exact lower case only: `Union` is just a name."""
@@ -1724,8 +1600,6 @@ class _Analyzer:
         return self.p(close, ")") and (
             self.tok(close + 1) is None or self.p(close + 1, "|", ";", ")", "}")
         )
-
-    # -- operators --
 
     def operator_at(self, j: int) -> tuple[str, int] | None:
         """The longest allowed operator name starting at ``j`` and the index after it."""

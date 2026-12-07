@@ -1,13 +1,7 @@
 """A small KQL tokenizer and the checks shared by the Sentinel and ADX cost guards.
 
-This is not a KQL parser. It splits text into identifiers, numbers, string literals and
-punctuation, with comments removed, so the guards can reason about code without being fooled by
-text inside strings or comments. It is deliberately strict: anything it cannot tokenize with
-certainty (an unterminated string, a non-ASCII character outside a string, a newline inside a
-quoted string) raises :class:`ConfigurationError` rather than guessing, because a string literal
-the guard misreads could hide a table name from it. The one exception is a ``datetime(...)`` or
-``guid(...)`` call whose unquoted body is a strict, fully matched literal (see ``_LITERAL_CALL``):
-it is tokenized exactly like the same call with a quoted string.
+Not a parser: text that cannot be tokenized with certainty raises :class:`ConfigurationError`,
+because a misread string literal could hide a table name from the guards.
 """
 
 from __future__ import annotations
@@ -24,18 +18,9 @@ from ._exceptions import ConfigurationError
 _STAMP = r'datetime\("\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z"\)'
 BATCH_PREFIX_RE = re.compile(rf"let BatchStart = {_STAMP}; let BatchEnd = {_STAMP};\n", re.ASCII)
 
-# Order matters: comments and strings are consumed before identifiers and punctuation so that
-# their contents are never scanned as code. Verbatim strings (@"..." / @'...') double the quote
-# instead of using backslash escapes; multi-line strings (``` ... ``` and ~~~ ... ~~~) have no
-# escapes at all. Plain quoted strings may not span lines. ``bad`` matches an opening quote that
-# no string alternative could close, and ``@h"`` (an ordering of the obfuscated-string prefix
-# whose escape rules are unclear). An ``h`` or ``H`` glued to the opening quote (``h"..."``,
-# ``h@"..."``) is the obfuscated-string prefix and is part of the string. A number takes only a
-# valid literal suffix (``1d``, ``10min``, ``0x1F``, ``1e3``); ``tokenize`` refuses an identifier
-# glued to a number (``10AuxT``), because the service might read it differently. The one
-# exception is ``lit``, a ``datetime(...)`` or ``guid(...)`` call with a strict unquoted body
-# (``_LITERAL_CALL``); it is tried before ``ident``.
-# Control characters and unusual line breaks are refused before scanning (see ``tokenize``).
+# Order matters: comments and strings are consumed first so their contents are never scanned as
+# code. ``@h"`` is refused (its escape rules are unclear); ``h"`` and ``h@"`` are string prefixes.
+# A number takes only a valid literal suffix; ``tokenize`` refuses an identifier glued to one.
 _UNITS = (
     r"(?:microseconds?|micros?|milliseconds?|millis?|ticks?|ms|seconds?|secs?|minutes?|min"
     r"|hours?|hrs?|days?|d|h|m|s)"
@@ -220,11 +205,6 @@ BUILTIN_CALLS = frozenset(
 )
 
 
-def is_builtin_call(name: str) -> bool:
-    """True if ``name`` may be called without a ``let`` definition (see BUILTIN_CALLS)."""
-    return name in BUILTIN_CALLS
-
-
 # Azure Resource Graph tables reachable as ``arg("").<table>`` (a free, read-only service).
 # ARG resolves table names case-insensitively, so they are matched that way.
 ARG_TABLE_NAMES = (
@@ -318,14 +298,7 @@ def _scan(kql: str, *, strict: bool) -> Iterator[tuple[str, str]]:
 
 
 def _refuse_hiding_literal(kql: str, pos: int, word: str) -> None:
-    """Refuse a ``datetime(...)`` / ``guid(...)`` whose body could hide code from the scan.
-
-    The call is not a literal of the exact shape of ``_LITERAL_CALL``, so it is scanned as code.
-    That is harmless unless the body, up to the first ``)``, opens something the service might
-    read differently: a string or comment (``datetime(1 ```)``), a statement end or a pipe. A
-    plain string (``datetime("2024-01-01")``) is fine, and so is a body with none of these
-    (``datetime(x)``).
-    """
+    """Refuse a non-literal ``datetime(...)`` / ``guid(...)`` whose body could hide code."""
     match = _CALL_BODY.match(kql, pos)
     if match is None:
         return
@@ -339,7 +312,7 @@ def _refuse_hiding_literal(kql: str, pos: int, word: str) -> None:
 
 
 def strip_noise(kql: str) -> str:
-    """Return ``kql`` with comments and string literals replaced by spaces (never raises)."""
+    """Replace each comment and string literal with one space, so offsets shift (never raises)."""
     return "".join(
         " " if kind in ("comment", "ml", "str", "bad") else text
         for kind, text in _scan(kql, strict=False)
@@ -466,15 +439,8 @@ def _is_dynamic_literal(tokens: list[Token]) -> bool:
 def _indexes(tokens: list[Token], in_dynamic: bool) -> bool:
     """True if a bracketed string after ``tokens`` is a value, not an escaped name.
 
-    ``[...]`` holding one string is an escaped name (``['My Table']``) wherever a name can
-    stand, and a value in three places: an element of a ``dynamic(...)`` literal (right after
-    ``( [ , :``), an index after a value (``Props['key']``, ``f(x)['key']``, ``x['a']['b']``,
-    ``"abc"['k']``) and the row of a ``datatable(...)['x']``. Anything unsure stays a name, which
-    is checked as one. After a word from :data:`_NAME_WORDS`, or after the parameters of
-    ``union`` / ``join`` / ``lookup`` (``kind=inner ['T']``), the brackets are a name or an
-    operand; after any other word they index a column or variable. A table operand that is
-    mistaken for an index is still refused: the Sentinel guard rejects a bare ``[`` where an
-    operand must stand, and :func:`forbidden_construct` finds a call through it.
+    Unsure cases stay a name, which is checked as one. A table operand mistaken for an index is
+    still refused: the Sentinel guard rejects a bare ``[`` where an operand must stand.
     """
     prev = tokens[-1] if tokens else None
     if prev is None:
@@ -560,12 +526,9 @@ def arg_source_end(tokens: list[Token], i: int) -> int | None:
 def forbidden_construct(tokens: list[Token], *, adx: bool) -> str | None:
     """Return a description of the first forbidden construct in ``tokens``, or None.
 
-    For Sentinel (``adx=False``): ``search``, ``find``, the cross-workspace and cross-service
-    calls in :data:`SENTINEL_CALLS` (except ``arg("").<table>``, see :func:`arg_source_end`),
-    ``externaldata`` and the plugins in
-    :data:`BLOCKED_PLUGINS`. For ADX: ``cluster()``, ``external_table()``, ``externaldata`` and
-    the blocked plugins. For both: ``evaluate python()`` / ``evaluate r()``, and any call
-    through an escaped name (``['table']('x')``), which would hide a call from the checks above.
+    See :data:`SENTINEL_CALLS`, :data:`ADX_CALLS` and :data:`BLOCKED_PLUGINS` for what is forbidden;
+    both modes also reject ``externaldata``, ``evaluate python()`` / ``r()`` and any call through
+    an escaped name (``['table']('x')``).
     """
     calls = ADX_CALLS if adx else SENTINEL_CALLS
     for i, tok in enumerate(tokens):

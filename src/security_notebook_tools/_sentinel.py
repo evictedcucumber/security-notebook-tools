@@ -152,18 +152,10 @@ def _deadline_for(server_timeout: int | None) -> float | None:
 def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str) -> T:
     """Run ``func`` on a helper thread and give up on it after ``deadline`` seconds.
 
-    The read timeout of the HTTP transport restarts with every socket read, so it does not bound
-    the total time (a server that trickles data, or an SDK retry after a 504, can run on for
-    many minutes). This does: the caller waits at most ``deadline`` seconds, then gets a
-    ``QueryTimeoutError(message)`` and the result, if it ever arrives, is dropped.
-
-    A timed-out call is not cancelled: its thread and socket stay busy until the SDK call ends.
-
-    The helper is a daemon thread (it never keeps the interpreter alive), runs in a copy of the
-    caller's context (so a ``debug=True`` scope keeps printing) and is never shared, so at most
-    one is left over per timed-out request. It ends when the SDK call returns or fails; the
-    request's own read timeout (and the retry budget given to the SDK) bounds that. The shared
-    client is not closed to abort it: that would break other requests using the same client.
+    The transport's read timeout restarts with every socket read, so it cannot bound the total
+    time. A timed-out call is not cancelled: the daemon helper thread (a copy of the caller's
+    context, never shared) and its socket stay busy until the SDK call ends. The shared client is
+    not closed to abort it, which would break other requests.
 
     Raises:
         QueryTimeoutError: ``func`` did not finish within ``deadline`` seconds.
@@ -206,7 +198,7 @@ def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str)
 def _table_to_df(table: LogsTable) -> pd.DataFrame:
     """Convert a result table to a DataFrame, parsing datetime columns as UTC.
 
-    Each column's KQL type is recorded in ``df.attrs["kql_types"]`` for :func:`display_dataframe`.
+    Each column's KQL type is recorded in ``df.attrs[KQL_TYPES_ATTR]``.
     """
     df = pd.DataFrame([list(row) for row in table.rows], columns=list(table.columns))
     kql_types = {}
@@ -271,13 +263,9 @@ class SentinelClient:
         )
 
     def close(self) -> None:
-        """Close the underlying Log Analytics client; later requests fail with a ``QueryError``.
+        """Close the Log Analytics client; later requests fail with a ``QueryError``.
 
-        Only the client object is closed: idle pooled connections are dropped, but a request
-        already on the wire (including one abandoned after its deadline, see
-        :func:`_call_with_deadline`) finishes on its own connection and its result is used or
-        dropped as before. A request that has not started yet, or that the SDK retries after
-        the close, fails and is reported as ``QueryError``.
+        A request already on the wire, including one abandoned after its deadline, still finishes.
         """
         self._closed = True
         self._client.close()
@@ -448,10 +436,7 @@ class SentinelClient:
     ) -> list[pd.DataFrame]:
         """Run ``kql`` and return every result table as a DataFrame.
 
-        Before anything is sent, the query is checked against the workspace's table plans: it
-        may only read Analytics-plan tables (see :func:`check_sentinel_query`). Inside a batch
-        (see :func:`batch_check`) only the first window to be sent is checked; the others are
-        the same query with a different window prefix.
+        The query may only read Analytics-plan tables (see :func:`check_sentinel_query`).
 
         Args:
             kql: The KQL query.
@@ -464,31 +449,15 @@ class SentinelClient:
             profile: Ask the service for query statistics and keep them in
                 ``attrs["_statistics"]`` of the first table.
 
-        Returns:
-            One DataFrame per result table.
-
         Raises:
-            ConfigurationError: The query is rejected by the cost guard (it could read a table
-                that is not on the Analytics plan), or the workspace ID does not match the
-                resource ID.
+            ConfigurationError: The cost guard rejects the query, or the workspace ID does not
+                match the resource ID.
             QueryError: The table plans could not be verified, or the service returned an error.
-                A KQL syntax or semantic error is reported as one short message with its line and
-                column, and a note showing the offending query line with a caret (the SDK
-                traceback is not chained). Other messages add hints for the HTTP status and the
-                service error code (``PathNotFoundError``, ``InsufficientAccessError`` ...), and
-                say to run `az login` for authentication problems. An error nobody anticipated
-                is logged at ERROR with its traceback and raised as a ``QueryError`` that
-                chains the original.
-            QueryTimeoutError: The query ran out of time: HTTP 504/408 (``GatewayTimeout``) or no
-                answer within ``server_timeout`` plus 30 seconds in total (the request is then
-                abandoned). It is a ``QueryError``, not a transient one.
-            QueryTransientError: A failure that may succeed if retried (HTTP 502/503). It is a
-                ``QueryError``.
-            QueryThrottledError: The service throttled the request (HTTP 429). It is a
-                ``QueryTransientError``.
-            QueryConnectionError: The connection failed before a response arrived (reset,
-                refused, timed out, DNS); the message explains the cause. It is a
-                ``QueryTransientError``.
+            QueryTimeoutError: HTTP 504/408 or no answer within ``server_timeout`` plus 30
+                seconds (the request is then abandoned).
+            QueryTransientError: A failure that may succeed if retried (HTTP 502/503).
+            QueryThrottledError: The service throttled the request (HTTP 429).
+            QueryConnectionError: The connection failed before a response arrived.
             PartialResultError: The result was partial and ``raise_on_partial`` is set.
         """
         ids = (self.resource_id, self.workspace_id, self.tenant_id)
@@ -567,7 +536,8 @@ class SentinelClient:
     ) -> pd.DataFrame:
         """Run ``kql`` and return the first result table (empty DataFrame if none).
 
-        Takes the same arguments and raises the same errors as :meth:`query_tables`.
+        Takes the same arguments as :meth:`query_tables`, except ``profile``, and raises the same
+        errors.
         """
         tables = self.query_tables(
             kql,
