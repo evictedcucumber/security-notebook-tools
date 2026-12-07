@@ -512,25 +512,14 @@ def compare_performance(
     """Compare the query-performance statistics of two or more queries side by side.
 
     Run each query with ``profile=True`` first, or with ``exec_query_runs`` for several runs. Each
-    argument is one query: a DataFrame (one run) or a list of DataFrames (several runs of the
-    same query). The table has one row per metric (time, CPU, memory, data scanned, cache,
-    network, result size) and a "Value" column per query: the median over its runs. A query given
-    as two or more runs also has a "Spread" column, the range of the runs (max minus min) as a
-    percent of the median (percentage points for cache hit rates), and a "Runs" row shows the run
-    counts. Every query has a "vs best" column: the change of its median from the best query's
-    in that row (the lowest, or the highest for cache hit rates), in percent of the best
-    (percentage points for cache hit rates); the best query shows 0, and neutral rows (result
-    size, runs) are blank. A change is red only when the query's run range (min to max) overlaps
-    that of none of the best queries; an overlapping change is within run-to-run noise and stays
-    uncoloured (a query with fewer than two runs has no range, so its change is always red). The
-    best value of a row is bold, and also green when it is the only best and its run range
-    overlaps that of no other query. Rows no query reports are left out. In a notebook, a short
-    analysis follows the table: the best query per category (a section with directional rows) and
-    overall, by clear wins (a better median outside the other query's run range), a tie or "no
-    clear winner" within the noise, and a note when a query ran once. Overall, each category won
-    scores points: Time and CPU 2, Data scanned, Memory and Network 1, and Cache 0, as cache hits
-    reflect earlier queries rather than this one. A batch result is totalled
-    over its windows and has no wall time. The frames are not modified.
+    argument is one query: a DataFrame (one run) or a list of DataFrames (several runs). The table
+    has one row per metric (time, CPU, memory, data scanned, cache, network, result size) and a
+    "Value" column per query, the median over its runs. With two or more runs a query also has a
+    "Spread" column (the run range as a percent of the median). "vs best" is the change from the
+    best query's median in that row; it is red only when the run ranges do not overlap. In a
+    notebook a short analysis follows the table: the best query per category and overall, by
+    clear wins outside run-to-run noise. A batch result is totalled over its windows. The frames
+    are not modified.
 
     Args:
         *queries: Two or more queries. Each is a DataFrame or a non-empty list or tuple of
@@ -538,10 +527,8 @@ def compare_performance(
             ``exec_batch_query`` called with ``profile=True``.
         labels: Optional column names, one non-empty, distinct string per query in argument
             order. Default "Query 1" ... "Query N".
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A pandas ``Styler``; its ``.data`` is the numeric DataFrame with a (Section, Metric) row

@@ -29,25 +29,11 @@ _TIME_REF = re.compile(
 
 
 def _as_utc(value: datetime) -> datetime:
-    """Return ``value`` as UTC-aware; a naive datetime is taken to be UTC."""
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def validate_timespan(timespan: object) -> None:
-    """Check that ``timespan`` has one of the accepted shapes.
-
-    Accepted: ``None``; a ``timedelta`` greater than zero; a ``(start, end)`` tuple of
-    datetimes with ``end`` after ``start``; or a ``(start, timedelta)`` tuple with a positive
-    duration. A naive datetime is taken to be UTC when comparing.
-
-    Args:
-        timespan: The value to check.
-
-    Raises:
-        ConfigurationError: ``timespan`` has any other shape (a list, a ``date`` that is not
-            a datetime, a tuple of another length), a duration is not positive, or the end is
-            not after the start.
-    """
+    """Raise ``ConfigurationError`` unless ``timespan`` is None or a positive, valid time range."""
     if timespan is None:
         return
     shapes = "a timedelta, (start, end) datetimes or (start, timedelta)"
@@ -71,16 +57,7 @@ def validate_timespan(timespan: object) -> None:
 
 
 def validate_window_args(start: object, end: object, interval: object) -> None:
-    """Check the types of ``exec_batch_query``'s ``start``, ``end`` and ``interval``.
-
-    Args:
-        start: Must be a ``datetime`` or a ``timedelta``.
-        end: Must be a ``datetime`` or ``None``.
-        interval: Must be a ``timedelta`` (its sign is checked by the caller).
-
-    Raises:
-        ConfigurationError: Any of them has the wrong type.
-    """
+    """Raise ``ConfigurationError`` if ``start``, ``end`` or ``interval`` has the wrong type."""
     if not isinstance(start, datetime | timedelta):
         raise ConfigurationError(
             f"start must be a datetime or a timedelta, got {type(start).__name__}."
@@ -95,16 +72,11 @@ _LET = re.compile(r"\blet\s+(\w+)\s*=\s*([^;]*)", re.IGNORECASE)
 
 
 def has_time_filter(kql: str) -> bool:
-    """True if a ``where``/``filter`` clause in ``kql`` references a time column or function.
+    """True if a ``where``/``filter`` clause references a time column, function or ``let`` var.
 
-    ``let`` variables assigned from a time function (``let start = ago(1d);``) count too.
-    This is a text heuristic: filters inside stored functions or saved queries are not seen.
-    A filter anywhere counts, even one in a ``let`` or ``join`` subquery that bounds only one
-    of the tables read, as in the portal; applying the one-day default instead would silently
-    cut a longer lookback set in such a subquery.
+    A text heuristic: filters inside stored functions or saved queries are not seen. A filter
+    anywhere counts, even in a subquery that bounds only one table, as in the portal.
     """
-    # Comments and string literals are removed so text like `where Msg == "TimeGenerated"`
-    # doesn't count as a time filter.
     text = strip_noise(kql)
     time_vars = [name for name, value in _LET.findall(text) if _TIME_REF.search(value)]
     var_ref = (
@@ -144,10 +116,7 @@ def resolve_timespan(kql: str, timespan: Timespan | None) -> Timespan | None:
 
 
 def timespan_start(timespan: Timespan | None, now: datetime) -> datetime | None:
-    """The start of ``timespan`` as an aware datetime, or ``None`` if there is no known start.
-
-    A ``timedelta`` ends now, so it starts ``now - timedelta``. A naive datetime is taken as UTC.
-    """
+    """The start of ``timespan`` as an aware datetime, or ``None`` if unknown."""
     if timespan is None:
         return None
     if isinstance(timespan, timedelta):

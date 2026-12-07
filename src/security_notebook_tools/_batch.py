@@ -102,14 +102,14 @@ SPLIT_DEADLINE_FACTOR = 4
 # ``timeout`` was cut off for being too slow (a proxy or the gateway giving up on a long query),
 # not dropped by a network blip: it is treated as a timeout and not retried.
 _LATE_RESET_FRACTION = 0.5
-_clock = time.monotonic  # tests replace it
+_clock = time.monotonic
 # A window ending later than this long before now may miss rows still being ingested, so it is
 # not cached.
 _INGESTION_LAG = timedelta(minutes=30)
 
 
 class _Stopped(Exception):
-    """A worker gave up waiting to retry because the batch is already failing."""
+    """Raised in a worker when the batch is already failing."""
 
 
 class _WindowTimeout(QueryTimeoutError):
@@ -127,7 +127,6 @@ class _WindowTimeout(QueryTimeoutError):
 
 
 def _utc(value: datetime) -> datetime:
-    """Return ``value`` in UTC; a naive datetime is taken to be UTC already."""
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
@@ -140,7 +139,6 @@ def _literal(value: datetime) -> str:
 
 
 def _prefix(bounds: tuple[datetime, datetime]) -> str:
-    """The ``let`` statements that define ``BatchStart`` and ``BatchEnd`` for a window."""
     return f"let BatchStart = {_literal(bounds[0])}; let BatchEnd = {_literal(bounds[1])};\n"
 
 
@@ -246,7 +244,6 @@ def _merge(results: list[pd.DataFrame]) -> pd.DataFrame:
 
 
 def _set_partial(df: pd.DataFrame, windows: list[tuple[datetime, datetime]]) -> None:
-    """Record on ``df`` which windows were partial (``partial`` is True if there are any)."""
     df.attrs[PARTIAL_ATTR] = bool(windows)
     df.attrs[PARTIAL_WINDOWS_ATTR] = list(windows)
 
@@ -337,7 +334,7 @@ def _retry_delay(exc: BaseException, retries: int) -> float:
 
 
 def _sleep(delay: float, stop: threading.Event) -> bool:
-    """Wait ``delay`` seconds; return True if ``stop`` was set meanwhile (tests patch this)."""
+    """Wait ``delay`` seconds; return True if ``stop`` was set meanwhile."""
     return stop.wait(delay)
 
 
@@ -364,34 +361,10 @@ def _attempt_window(
     profile: bool = False,
     limiter: _Concurrency | None = None,
 ) -> pd.DataFrame:
-    """Run one window, retrying transient failures; wrap a failure with the window's name.
+    """Run one window, retrying transient failures; failures name the window.
 
-    Args:
-        label: The window's name in messages: ``"3/18"``, or ``"3/18.2"`` for the second half
-            of window 3 after a split.
-        bounds: The window, half-open.
-        kql: The user's KQL, without the ``let`` prefix.
-        target: ``"sentinel"`` or ``"adx"``.
-        timeout: Server-side timeout in seconds.
-        cache: Whether the result cache may serve and keep the window.
-        stop: Set when the batch is failing; ends the wait before a retry.
-        raise_on_partial: Fail the window with ``PartialResultError`` (not retried) if Sentinel
-            returns only a partial result; otherwise the partial window is returned, recorded in
-            ``attrs["partial_windows"]``.
-        run: The batch run; with ``cache`` the window is served from and kept in its store
-            rather than the result cache of ``exec_query``.
-        profile: Keep the window's statistics in ``attrs["profile"]``, as a one-entry list with
-            the window bounds.
-        limiter: Told when the window is throttled, so the batch runs fewer windows at once.
-
-    Raises:
-        PartialResultError: ``raise_on_partial`` and the window's result was partial.
-        _WindowTimeout: The query timed out (HTTP 504/408, the client deadline), or the
-            connection was reset or timed out after the attempt ran for at least
-            ``_LATE_RESET_FRACTION`` of ``timeout``. A ``QueryTimeoutError``; not retried.
-        QueryError: The window failed, or still failed transiently after ``_MAX_RETRIES``
-            retries (the message then says it was retried).
-        _Stopped: ``stop`` was set while waiting to retry.
+    ``ConfigurationError`` propagates unwrapped; a timeout raises ``_WindowTimeout`` (not
+    retried) and a set ``stop`` raises ``_Stopped``.
     """
     w_start, w_end = bounds
     name = f"Batch window {label} ({w_start} to {w_end})"
@@ -528,24 +501,8 @@ def _run_or_split(
 ) -> pd.DataFrame:
     """Run a window; if it times out and ``min_interval`` is set, run its two halves instead.
 
-    The halves ``[start, middle)`` and ``[middle, end)`` run one after another, oldest first,
-    each as a window of its own (own ``BatchStart``/``BatchEnd`` and API time range, own
-    retries), and are split again the same way, until a half would be shorter than
-    ``min_interval``. Their frames are merged like the windows of a batch. The whole tree of one
-    top-level window may run for ``SPLIT_DEADLINE_FACTOR * timeout`` seconds (``deadline``, a
-    ``_clock`` time, is set by the top-level call); a window that times out after that is not
-    split but fails like one below ``min_interval``.
-
-    With a ``run`` (the batch's ``cache`` is on), a window that times out is remembered (see
-    ``remember_timed_out`` in :mod:`._query`; ``clear_cache()`` forgets it), whether or not its
-    own result may be cached, and a later run with ``min_interval`` splits it at once instead of
-    waiting for another timeout; the halves come from the result cache.
-
-    Raises:
-        QueryTimeoutError: The window timed out and cannot be split further (or splitting is
-            off: ``min_interval`` is None, or the split deadline has passed).
-        QueryError: A window failed for another reason.
-        _Stopped: ``stop`` was set before a half started or while waiting to retry.
+    Splitting stops once ``SPLIT_DEADLINE_FACTOR * timeout`` seconds have passed since the
+    top-level window began (``deadline``, a ``_clock`` time).
     """
     w_start, w_end = bounds
     if deadline is None:
@@ -653,16 +610,10 @@ def _run_or_split(
 def _run_parallel(
     jobs: list[Callable[[], pd.DataFrame]], limiter: _Concurrency, stop: threading.Event
 ) -> list[pd.DataFrame]:
-    """Run ``jobs`` on up to ``limiter.limit`` threads and return their results in job order.
+    """Run ``jobs`` on up to ``limiter.limit`` threads; return results in job order.
 
-    A job starts only when fewer than ``limiter.limit`` are running, and the limit can fall while
-    the batch runs (see :class:`_Concurrency`); the jobs running by then finish as usual.
-
-    Fail fast: as soon as a job raises, ``stop`` is set, jobs not yet started are cancelled and
-    the exception of the job that failed first is raised, without waiting for the
-    running ones (their queries run to completion in their threads). On ``KeyboardInterrupt``
-    (or any other exception in the calling thread) the pending jobs are cancelled and the
-    exception re-raised the same way.
+    Fails fast: on the first exception (or ``KeyboardInterrupt``) ``stop`` is set, pending jobs
+    are cancelled and the exception is raised without waiting for running jobs.
     """
     pool = ThreadPoolExecutor(max_workers=min(limiter.limit, len(jobs)), thread_name_prefix="snt")
     queue = deque(jobs)
@@ -751,22 +702,13 @@ def _is_filter_condition(tokens: list[Token], i: int) -> bool:
 
 
 def _check_batch_filter(kql: str) -> None:
-    """Check that the user's KQL filters on the window as ``x >= BatchStart`` and ``x < BatchEnd``.
+    """Check that the user's KQL (not the ``let`` prefix) compares the window variables right.
 
-    Only the user's own text is checked, never the ``let`` prefix. A comparison is a use of
-    ``BatchStart`` or ``BatchEnd`` right next to ``<``, ``>``, ``<=``, ``>=``, ``==``, ``!=``,
-    ``<>``, ``=~`` or ``!~``, or inside ``between (...)``. A required comparison counts only as a
-    condition of a ``where``/``filter`` clause, not under ``or`` or in a function call (see
-    :func:`_is_filter_condition`); the clause may be in a subquery. Other uses
-    (``extend W = BatchStart``, ``bin(x, 1h)`` arguments) are not judged. A variable followed by
-    arithmetic (``x >= BatchStart - 1h``) is part of an expression: it neither satisfies nor
-    violates the rule.
-    Comments and strings are ignored because the tokenizer drops or isolates them.
+    Needs ``x >= BatchStart`` and ``x < BatchEnd`` as ``where``/``filter`` conditions (not under
+    ``or`` or in a call); any other comparison of either variable is rejected.
 
     Raises:
-        ConfigurationError: A variable is defined by the KQL, is compared in a form other than
-            ``x >= BatchStart`` / ``BatchStart <= x`` / ``x < BatchEnd`` / ``BatchEnd > x``, or
-            one of the two required comparisons is missing.
+        ConfigurationError: A required comparison is missing or another form is used.
     """
     tokens = tokenize(kql)
     found: set[str] = set()
@@ -867,84 +809,37 @@ def exec_batch_query(
     """Run the same KQL once per consecutive time window and merge the results.
 
     Use it when a query is too big for one run or needs a longer period than one query allows.
-    The period from ``start`` to ``end`` is split into windows of ``interval``:
-    ``[start, start + interval)``, ``[start + interval, start + 2 * interval)`` and so on, with
-    the last window clipped to ``end``. When the period is relative to now (``start`` is a
-    ``timedelta`` and ``end`` is not given), the windows are instead cut at multiples of
-    ``interval`` from 1970-01-01 UTC (midnight UTC for the default 1 day), so the first window
-    is clipped to ``start`` as well and there may be one window more. Each run goes through the
-    same checks as ``exec_query``. The Sentinel cost guard applies to every window, but as the
-    windows differ only in ``BatchStart`` and ``BatchEnd`` it checks the query (and reads the
-    table plans) once, for the first window sent. That verdict lapses once the table plans it
-    used are 5 minutes old, and the next window is checked again, so a table moved to a billed
-    plan during a long batch is noticed.
+    The period from ``start`` to ``end`` is split into windows of ``interval``, the last clipped
+    to ``end``. When the period is relative to now (``start`` is a ``timedelta`` and ``end`` is
+    not given), windows are instead cut at multiples of ``interval`` from 1970-01-01 UTC
+    (midnight UTC for the default 1 day), so the first window is clipped to ``start`` and there
+    may be one window more. Each run goes through the same checks as ``exec_query``, including
+    the Sentinel cost guard.
 
     Each window is cached separately (see ``exec_query``), so re-running a batch after a failure
-    or an interrupt reuses the windows that already succeeded and runs only the rest: all of them
-    for the same absolute ``start`` and ``end``, and for a period relative to now every window
-    except the first and last, which move with now. Windows are not counted against the 32
-    queries of ``exec_query``: every window of the 4 most recently run batch queries (same
-    target, connection, KQL and ``timeout``) is kept, however many there are, and the least
-    recently run batch query is dropped first. Once a batch query succeeds, only the windows of
-    that run are kept for it (not those of other ranges it was run over before). Partial windows
-    are not kept, nor is a window that ends less than 30 minutes before now, as the data of its
-    last minutes may still be arriving.
+    or an interrupt reuses the windows that succeeded. Partial windows, and windows ending less
+    than 30 minutes before now (their last rows may still be arriving), are not cached.
 
     By default the windows run one after another, oldest first. With ``max_workers`` above 1 the
-    first window still runs alone (so a bad query or configuration fails once, and the client,
-    credential and table-plan caches are warm), then the rest run in parallel on up to
-    ``max_workers`` threads. The result order does not depend on which window finishes first.
-    The first failure stops the batch at once: windows not yet started are skipped and the error
-    of the window that failed first is raised without waiting for the running ones. Their queries
-    run to completion in the background, and what they finish later can still be cached (and a
-    timeout remembered) unless ``clear_cache()`` runs first.
+    first window runs alone (so a bad query fails once), then the rest run in parallel. The
+    first failure stops the batch: windows not yet started are skipped and that window's error
+    is raised.
 
-    A window that fails with a transient error is retried up to 4 times: throttling (HTTP 429,
-    "too many requests"), a connection that dropped before a response arrived (reset by peer,
-    timed out, DNS), or HTTP 502/503. The wait is a random time between 0 and 2, 4, 8 and 16
-    seconds (full jitter, capped at 30 s), and a warning names the reason each time. If the
-    service says how long to wait (a ``Retry-After`` header, in seconds or as an HTTP date), the
-    wait is that long instead, at most 300 s, plus 0 to 5 s of jitter. Each throttled attempt
-    also halves, down to 1, how many windows may start at once (``max_workers`` is the most) for
-    the rest of the batch, so a throttled batch slows down instead of keeping up the pressure;
-    the reduction is logged at INFO. After the retries the window fails with an error that says
-    it was retried. Other errors (bad KQL, HTTP
-    401/403, a server-side timeout) are not retried. A connection that was reset or timed out
-    after the attempt had already run for at least half of ``timeout`` was cut off for being too
-    slow, not dropped by the network: it counts as a timeout and is not retried either; its
-    message says how long the window ran and suggests a smaller ``interval`` or a larger
-    ``timeout``. A timeout fails with a ``QueryTimeoutError`` (a ``QueryError``) that names the
-    window. An error nobody anticipated is logged at ERROR with its traceback, wrapped in a
-    ``QueryError`` that names the window, and not retried.
-
-    With ``min_interval`` a window that times out is not failed but split in two and each half
-    run as a window of its own, again and again down to ``min_interval``; use it when a few
-    windows (typically over old data, which is slower to scan) are too heavy for ``timeout``.
-    Cached windows are reused, and the halves are cached like any window. With ``cache=True`` a
-    window that timed out is also remembered (until ``clear_cache()``), so re-running the batch
-    splits it at once instead of waiting for another timeout; ``cache=False`` tries every
-    window whole again. Splitting one window (all its halves, retries and waits included) has a
-    wall-clock budget of 4 times ``timeout``, counted from when the window started. Once it has
-    passed, a half that times out is not split further but fails like one below ``min_interval``
-    (a ``QueryTimeoutError`` naming that half); halves that do not time out still finish. The
-    budget caps how long a deep split tree can chain timeouts, so a batch that needed more
-    time than that fails instead of finishing: use a smaller ``interval`` or a larger
-    ``timeout``, and a re-run reuses the timeouts it remembered and the cached halves.
+    A window that fails with a transient error (throttling, a dropped connection, HTTP 502/503)
+    is retried a few times with a growing wait, and a warning names the reason; throttling also
+    lowers how many windows run at once. Other errors are not retried. A timeout fails with a
+    ``QueryTimeoutError`` naming the window; use a smaller ``interval`` or a larger ``timeout``,
+    or ``min_interval`` to split the slow windows automatically.
 
     Window bounds reach the query in three ways:
 
-    * ``BatchStart`` and ``BatchEnd`` are defined as ``datetime`` values by ``let`` statements
-      added in front of your KQL, so the query can use them. The window is half-open, so the
-      KQL must filter with ``TimeGenerated >= BatchStart and TimeGenerated < BatchEnd`` (any
-      column or expression in place of ``TimeGenerated``; ``BatchStart <= x`` and
-      ``BatchEnd > x`` also work). This is checked before any query is sent, on both targets:
-      each of the two comparisons must appear (outside comments and strings), and any other
-      comparison of ``BatchStart`` or ``BatchEnd`` (``>``, ``<=``, ``==``, ``!=``, ``between``,
-      or the wrong variable) is rejected, so that a row on a boundary is counted in one window
-      only. Other uses, such as ``extend WindowStart = BatchStart``, are fine. The check needs
-      the two comparisons only once, so when the query reads several tables (in ``let``
-      statements, a ``join`` or a ``union``), filter each of them; on ADX nothing else bounds
-      the tables you don't.
+    * ``BatchStart`` and ``BatchEnd`` are ``datetime`` values defined in front of your KQL. The
+      window is half-open, so the KQL must filter with
+      ``TimeGenerated >= BatchStart and TimeGenerated < BatchEnd`` (any column or expression in
+      place of ``TimeGenerated``; ``BatchStart <= x`` and ``BatchEnd > x`` also work). Both
+      comparisons must appear, and any other comparison of the two variables is rejected before
+      any query is sent, so a row on a boundary is counted in one window only. Other uses, such
+      as ``extend WindowStart = BatchStart``, are fine.
     * Sentinel also sends each window as the API time range. The 1-day default and the "set in
       query" rules of ``exec_query`` do not apply; the window is the time range.
     * ADX has no API time range; the filter above is what windows the query.
@@ -960,11 +855,9 @@ def exec_batch_query(
     wrong. For an average, ``summarize`` the sum and the count per window, re-aggregate both with
     ``"sum"``, then divide in pandas. Null keys are kept as their own group, as in KQL.
 
-    The window check is heuristic: it looks for the two comparisons in the text and cannot tell
-    whether they restrict every table the query reads. A ``union`` or ``join`` side that is not
-    itself filtered on the window (``union (A | where ...window...), B``) passes the check and
-    returns all of ``B`` once per window, so filter every side. Only the first result table is
-    kept; a query that returns several loses the others.
+    The window check is a text heuristic: it cannot tell whether the filter restricts every table
+    the query reads. A ``union`` or ``join`` side that is not filtered on the window returns all
+    of its rows once per window, so filter every side. Only the first result table is kept.
 
     Args:
         kql: The KQL query, a non-blank string. It must not begin with ``.`` on ADX (management
@@ -980,28 +873,18 @@ def exec_batch_query(
             ``"| sample 10"`` gives up to 10 rows per window before they are merged.
         interval: The length of each window (default 1 day); must be positive and give at most
             10,000 windows.
-        min_interval: Split a window that times out instead of failing. ``None`` (default)
-            keeps the behaviour: a window that times out fails the batch. With a value, a window
-            that fails with a timeout (HTTP 504/408 or a timeout error code on either
-            target, no answer within ``timeout`` plus 30 seconds on Sentinel only, or a
-            connection reset after it ran for half of ``timeout``) is
-            cut into two halves that run one after another, oldest first, each with its own
-            ``BatchStart``/``BatchEnd`` and API time range; a half that times out is cut again,
-            and so on, until a half would be shorter than ``min_interval``, where the batch
-            fails and the error names the smallest window tried (it also fails once splitting
-            one window has run for 4 times ``timeout``, see above). Must be positive and not longer
-            than ``interval``. Every split is logged at WARNING. With ``cache=True`` a window
-            that timed out is remembered until ``clear_cache()``, so a re-run splits it at once.
-            The result is the same as without splitting, as the halves are concatenated in time
-            order.
+        min_interval: Split a window that times out into two halves, run oldest first, and again
+            down to this length, instead of failing the batch. A window shorter than this that
+            times out fails with ``QueryTimeoutError``. Default None (no splitting). Must be
+            positive and not longer than ``interval``. Every split is logged at WARNING. With
+            ``cache=True`` a window that timed out is remembered until ``clear_cache()``, so a
+            re-run splits it at once.
         target: ``"sentinel"`` (default) or ``"adx"``.
         timeout: Server-side timeout in seconds for each window (default 300); must be a
             positive ``int``.
-        max_workers: How many windows run at once (default 1: one after another); an integer
-            from 1 to 5. The cap is the Log Analytics limit of 5 concurrent queries per user;
-            further queries only queue on the server, and the wait counts against ``timeout``.
-            ADX's concurrency limit is shared by everyone using the cluster, so a high value can
-            throttle (and slow down) other users; raise it with care.
+        max_workers: How many windows run at once (default 1); an integer from 1 to 5, the Log
+            Analytics limit of concurrent queries per user. On ADX a high value can throttle
+            other users of the cluster.
         merge_on: Column name or names to group the merged rows by. Give it together with
             ``agg_column``. Must be non-empty and share no column with ``agg_column``.
         agg_column: Column name or names to aggregate. Give it together with ``merge_on``.
@@ -1015,12 +898,8 @@ def exec_batch_query(
             returned some data and an error) fails the batch with ``PartialResultError`` naming
             the window; it is not retried or split. Default false: the partial data is kept, the
             frame is marked (see Returns) and one notice summarises the partial windows.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs, including the calls it makes (every window,
-            also those run on worker threads). Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the logging
-            section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
         profile: If true, run every window fresh (as with ``cache=False``) and collect each
             query's performance statistics (see ``exec_query``). ``df.attrs["profile"]`` is
             then a list with one dict per window that returned a result (split halves count
@@ -1079,13 +958,9 @@ def exec_batch_query(
         PartialResultError: Only with ``raise_on_partial=True``, on Sentinel: a window's result
             was partial. The message names the window; ``partial_error`` and ``partial_data``
             are those of the window's error. Not retried.
-        QueryError: A window failed. The message names the window (number, total and bounds)
-            and the original error is chained. A window that still failed transiently after
-            its retries fails this way too, and the message says it was retried. A window that
-            timed out (HTTP 504/408 or a timeout error code, no answer within ``timeout``
-            plus 30 seconds on Sentinel, or a connection reset after it ran for half of
-            ``timeout``) fails with its subclass
-            ``QueryTimeoutError`` and is not retried (see ``min_interval``).
+        QueryError: A window failed. The message names the window and chains the original error;
+            it says so if the window was retried. A window that timed out fails with the subclass
+            ``QueryTimeoutError`` (see ``min_interval``).
 
     Example:
         >>> from datetime import datetime, timedelta
@@ -1193,7 +1068,6 @@ def exec_batch_query(
             # Once for the whole range, not per window (the windows skip the check).
             _warn_retention(kql, (start_utc, end_utc))
 
-        # Relative to now: cut on a fixed grid so re-runs send the same windows and hit the cache.
         total = len(windows)
 
         cache = cache and not profile

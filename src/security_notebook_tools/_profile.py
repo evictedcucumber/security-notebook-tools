@@ -78,7 +78,6 @@ def _parse_timespan(value: Any) -> timedelta | None:
 
 
 def _format_timespan(value: timedelta) -> str:
-    """``value`` as ``[d.]hh:mm:ss[.fffffff]``."""
     seconds = value.seconds
     text = f"{seconds // 3600:02}:{seconds % 3600 // 60:02}:{seconds % 60:02}"
     if value.days:
