@@ -31,11 +31,8 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
 
     Args:
         df: The DataFrame to rotate, usually the result of ``exec_query``.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the
-            logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A new DataFrame as described above. If ``df`` has no rows, only the ``"Column"`` column.

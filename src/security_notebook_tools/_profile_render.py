@@ -45,7 +45,7 @@ def fmt_bytes(value: float) -> str:
 
 
 def fmt_seconds(value: float) -> str:
-    """A duration with three significant digits, in ms below one second."""
+    """A duration: ms below 1 s, 3 significant digits below 100 s, whole seconds above."""
     if value * 1000 < 999.5:
         return f"{value * 1000:.3g} ms"
     return f"{value:.3g} s" if value < 100 else f"{fmt_count(value)} s"
@@ -133,7 +133,7 @@ def _hit_miss(hit: str, miss: str) -> Builder:
         a, b = stats.number(hit), stats.number(miss)
         if a is None or b is None:
             return None
-        return f"{fmt_bytes(a)} hit · {fmt_bytes(b)} miss", (a / (a + b) * 100 if a + b else None)
+        return f"{fmt_bytes(a)} hit · {fmt_bytes(b)} miss", ratio(a, b)
 
     return build
 
@@ -335,7 +335,7 @@ def _windows_text(frame: pd.DataFrame, caption: str) -> str:
 
 
 def window_chart(windows: list[dict[str, Any]]) -> Any:
-    """A timechart of execution and CPU time per window, or ``None`` below 2 timed windows."""
+    """A timechart of execution and CPU time per window, or ``None`` (< 2 windows, no Plotly)."""
     from ._render import PlotlyMissingError, build_figure
 
     columns = ["Execution time", "CPU total"]
@@ -363,7 +363,6 @@ class _Html:
     """Raw HTML that IPython's ``display`` renders."""
 
     def __init__(self, html: str) -> None:
-        """Keep ``html``."""
         self.html = html
 
     def _repr_html_(self) -> str:

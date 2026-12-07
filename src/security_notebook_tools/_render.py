@@ -57,7 +57,7 @@ _ENUM_KEYS = ("kind", "legend", "xaxis", "yaxis", "ysplit")
 _LIMIT_KEYS = ("ymin", "ymax", "xmin", "xmax")
 _STACK_KINDS = {"stacked", "stacked100"}
 MAX_TRACES = 100  # more series than this is unreadable and slow to draw: refuse, do not truncate
-# Dracula (https://draculatheme.com). The order keeps neighbours apart for colour-blind readers.
+# Dracula (https://draculatheme.com).
 _BACKGROUND, _CURRENT_LINE, _FOREGROUND, _COMMENT = "#282a36", "#44475a", "#f8f8f2", "#6272a4"
 _AXIS = {
     "automargin": True,
@@ -68,6 +68,7 @@ _AXIS = {
 }
 DRACULA_TEMPLATE = {
     "layout": {
+        # The order keeps neighbouring series apart for colour-blind readers.
         "colorway": ["#bd93f9", "#50fa7b", "#ff79c6", "#8be9fd", "#ffb86c", "#ff5555", "#f1fa8c"],
         "paper_bgcolor": _BACKGROUND,
         "plot_bgcolor": _BACKGROUND,
@@ -266,7 +267,7 @@ def _need(df: pd.DataFrame, names: Iterable[str], label: str) -> None:
 
 
 def _labels(series: pd.Series, kind: str) -> list[Any]:
-    """Axis or legend values: numbers and datetimes as they are, everything else escaped text."""
+    """Axis or legend values: numbers (coerced), UTC ISO datetime strings, else escaped text."""
     if kind == "datetime":
         values = pd.to_datetime(series, utc=True, errors="coerce")
         return [None if pd.isna(v) else v.isoformat() for v in values]
@@ -303,12 +304,9 @@ def _as_list(value: Any) -> list[Any] | None:
 
 
 def _expand_arrays(df: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Expand ``make-series`` array columns into rows; scalar frames are returned unchanged.
+    """Explode the array columns of a ``make-series`` result into rows (scalar frames pass through).
 
-    ``make-series`` returns one row per series with the x axis and each aggregate as an array of
-    the same length. The x, y and anomaly arrays of every row are exploded together (so a row with
-    ``n`` points becomes ``n`` rows), scalar columns such as the ``by`` key are repeated, and the
-    spec gets the resolved ``xcolumn`` and ``ycolumns`` so the plan finds them.
+    Scalar columns are repeated and the spec gets the resolved ``xcolumn`` and ``ycolumns``.
     """
     if not df.columns.is_unique:
         return df, spec
@@ -570,7 +568,7 @@ def _table(go: Any, df: pd.DataFrame) -> Any:
 
 
 def _axis_range(spec: dict[str, Any], low: str, high: str, log: bool) -> list[Any] | None:
-    """The ``[min, max]`` axis range from two render limits, or ``None`` unless both are set."""
+    """The ``[min, max]`` axis range, or ``None`` unless both limits are set (and log-able)."""
     lo, hi = spec.get(low), spec.get(high)
     if lo is None or hi is None:
         return None
@@ -732,10 +730,9 @@ def render_dataframe(
     * ``table``: a Plotly table of the whole frame.
 
     A ``make-series`` result (one row per series, with the x axis and every aggregate as an array)
-    is expanded first: the x, y and anomaly arrays of each row are exploded together and scalar
-    columns such as the ``by`` key become the series. Arrays in a row must have equal lengths.
-    A chart is limited to ``MAX_TRACES`` (100) traces, series values times y columns; more raises
-    ``ConfigurationError`` suggesting ``top`` or ``where`` to reduce the series.
+    is expanded first: the arrays of each row are exploded together and scalar columns such as
+    the ``by`` key become the series. A chart is limited to ``MAX_TRACES`` (100) traces, series
+    values times y columns.
 
     Honoured properties: ``title``, ``xtitle``, ``ytitle``, ``legend=hidden``, ``ymin`` and
     ``ymax`` (both needed), ``xmin`` and ``xmax`` (numeric x, both needed), ``xaxis`` and ``yaxis``
@@ -759,18 +756,12 @@ def render_dataframe(
     ``legend=hidden``. A name the legend does not have warns and is otherwise ignored, because a
     series value can be absent from one run of a query. ``card`` and ``table`` have no legend.
 
-    Every string that comes from the data, the column names or the render properties is
-    HTML-escaped before Plotly sees it, so Plotly shows ``<a href=...>`` and ``<b>`` as text
-    rather than markup.
-
     Args:
         df: A result with ``attrs["visualization"]``. It is not modified.
         title: The chart's title. Default none, which keeps the render's ``title``, if any.
         hidden: A legend entry, or a list of them, to start switched off. Default none.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A ``plotly.graph_objects.Figure``. Jupyter renders it when it is the last expression in a
@@ -780,8 +771,10 @@ def render_dataframe(
         ValueError: ``df`` is not a DataFrame, ``title`` is not a string, ``hidden`` is not a
             string or an iterable of strings, or ``debug`` is not a bool.
         ConfigurationError: ``df`` has no ``attrs["visualization"]``, its chart type is not
-            supported, a column the render names is not in ``df``, no column can be plotted, or
-            Plotly is not installed (the message gives the install command).
+            supported, a column the render names is not in ``df``, no column can be plotted, Plotly
+            is not installed (the message gives the install command), a ``make-series`` row has
+            arrays of unequal lengths, there are more than ``MAX_TRACES`` traces, or a ``card``
+            is drawn from an empty frame.
 
     Example:
         >>> from security_notebook_tools import exec_query, render_dataframe

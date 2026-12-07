@@ -75,14 +75,12 @@ def _fraction(ticks: int) -> str:
 
 
 def _fmt_bool(value: Any) -> str:
-    """Render a bool as Kusto does (``true`` / ``false``)."""
     if isinstance(value, bool | np.bool_) or (isinstance(value, Integral) and value in (0, 1)):
         return "true" if value else "false"
     return str(value)
 
 
 def _fmt_int(value: Any) -> str:
-    """Render an integer, including one stored as a float because its column has nulls."""
     if isinstance(value, Integral) and not isinstance(value, bool):
         return str(int(value))
     if isinstance(value, float) and value.is_integer():
@@ -91,7 +89,6 @@ def _fmt_int(value: Any) -> str:
 
 
 def _fmt_real(value: Any) -> str:
-    """Render a float with the shortest repr that round-trips (``1.5``, ``1e-05``)."""
     if isinstance(value, Real) and not isinstance(value, bool):
         number = float(value)
         if math.isinf(number):
@@ -101,7 +98,6 @@ def _fmt_real(value: Any) -> str:
 
 
 def _fmt_datetime(value: Any) -> str:
-    """Render a datetime in Kusto's ISO 8601 form, ``Z`` marking UTC."""
     if not isinstance(value, datetime):
         return str(value)
     ts = pd.Timestamp(value)
@@ -220,12 +216,10 @@ def _cell_formatter(kql_type: str) -> Callable[[Any], str]:
 
 
 def _pivot_totals(df: pd.DataFrame, view: pd.DataFrame) -> tuple[list[Any], Any]:
-    """Return the total columns and total row label of ``view`` recorded by ``pivot_dataframe``.
+    """Return the total columns and row label that ``pivot_totals`` records and ``view`` still has.
 
-    Only what ``df.attrs["pivot_totals"]`` names is returned, never a row or column just because
-    it holds ``"Total"``. Columns no longer in ``view`` are dropped, and the row only counts if its
-    label is in ``view`` once and its ``label_column`` still reads ``"Total"`` (so a stale label
-    left by, say, ``reset_index`` is ignored). The row is ``None`` when there is none.
+    The row must be in ``view`` once with ``"Total"`` in its ``label_column``, so a stale label
+    (after ``reset_index``) is ignored; it is ``None`` otherwise.
     """
     meta = df.attrs.get(PIVOT_TOTALS_ATTR)
     if not isinstance(meta, dict):
@@ -260,7 +254,7 @@ def _check_row_limit(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a positive integer or None, got {value!r}.")
 
 
-def _check_format_args(df: Any, max_rows: Any, debug: Any) -> None:
+def _check_display_args(df: Any, max_rows: Any, debug: Any) -> None:
     """Raise ``ValueError`` for an invalid ``df``, ``max_rows`` or ``debug``."""
     if not isinstance(df, pd.DataFrame):
         raise ValueError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
@@ -281,7 +275,6 @@ def _display(name: str, item: Any) -> None:
 
 
 def _row_count(rows: int) -> str:
-    """Return the row count as shown above a table, such as ``1,234 rows``."""
     return f"{rows:,} row{'' if rows == 1 else 's'}"
 
 
@@ -305,7 +298,8 @@ def _style_dataframe(
 ) -> Styler:
     """Build the ``Styler`` for validated arguments; see :func:`display_dataframe`.
 
-    ``from_end`` shows the last ``max_rows`` rows instead of the first.
+    ``from_end`` shows the last ``max_rows`` rows instead of the first; ``log_level`` is the level
+    of the Styler build's log record.
     """
     if max_rows is None or len(df) <= max_rows:
         view = df
@@ -414,11 +408,8 @@ def display_dataframe(
             ``None`` shows every row. Rendering very large tables can make a notebook slow:
             pandas' cap of 262,144 cells (``styler.render.max_elements``) is lifted for the
             table, so every cell is written to the page.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the
-            logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Raises:
         ValueError: ``df`` is not a DataFrame, ``title`` is not a string, ``debug`` is not a bool,
@@ -442,7 +433,7 @@ def display_dataframe(
         columns=shape[1] if shape else None,
         max_rows=max_rows,
     ) as call:
-        _check_format_args(df, max_rows, debug)
+        _check_display_args(df, max_rows, debug)
         if title is not None and not isinstance(title, str):
             raise ValueError(f"title must be a string, got {type(title).__name__}.")
         styler = _style_dataframe(df, max_rows)
@@ -456,7 +447,7 @@ def display_dataframe(
 
 
 class SplitTables:
-    """The tables of :func:`display_dataframe_by`, rendered by Jupyter as one cell output."""
+    """The HTML of one or more headed tables, rendered by Jupyter as one cell output."""
 
     def __init__(self, html_text: str, tables: int = 0) -> None:
         """Hold the already escaped HTML of the headings and ``tables`` tables."""
@@ -467,7 +458,6 @@ class SplitTables:
         return f"SplitTables({self._tables} table{'' if self._tables == 1 else 's'})"
 
     def to_html(self) -> str:
-        """Return the headings and tables as HTML."""
         return self._html
 
     def _repr_html_(self) -> str:
@@ -534,11 +524,8 @@ def display_dataframe_by(
         tail: As ``head``, but the last rows.
         max_rows: Show at most this many rows per table (default 1000), with a caption giving that
             table's total; ``None`` shows every row.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the
-            logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Raises:
         ValueError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` or ``sort_by``
@@ -571,7 +558,7 @@ def display_dataframe_by(
         tail=tail,
         max_rows=max_rows,
     ) as call:
-        _check_format_args(df, max_rows, debug)
+        _check_display_args(df, max_rows, debug)
         _check_row_limit("head", head)
         _check_row_limit("tail", tail)
         if head is not None and tail is not None:

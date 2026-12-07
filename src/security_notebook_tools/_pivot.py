@@ -45,17 +45,14 @@ def pivot_dataframe(
     ``"sum"``); missing combinations are null unless ``fill_value`` is given. Null keys are kept
     as their own group and rows and columns are sorted by key.
 
-    The result is a flat DataFrame with a new ``RangeIndex``: the ``index`` columns first (as
-    regular columns), then one string-named column per distinct ``columns`` key. A header is the
-    key as text (``"(null)"`` for a null key; several ``columns`` joined with ``"_"``), prefixed
-    ``"<value>_"`` when several ``values`` are given. Its ``kql_types`` carry the original types
-    of the ``index`` columns and the aggregated type of the cells (``count``/``nunique`` are
-    ``long``, ``mean``/``median``/``std``/``var`` are ``real``, ``sum``/``min``/``max``/``first``/
-    ``last`` keep the value's type; unknown for a callable), so it goes straight into
-    ``display_dataframe``. With ``totals`` its ``pivot_totals`` attr records which column(s) and
-    row are totals (``{"columns": [...], "row": <index label or None>, "label_column": <first
-    index column>}``), so ``display_dataframe`` sets them apart from rows or columns that merely
-    hold the text ``"Total"``. ``df`` is not modified.
+    The result is a flat DataFrame with a new ``RangeIndex``: the ``index`` columns, then one
+    string-named column per distinct ``columns`` key (``"(null)"`` for a null key, several
+    ``columns`` joined with ``"_"``, prefixed ``"<value>_"`` when several ``values`` are given).
+    ``kql_types`` keeps the ``index`` types and types the cells by ``agg_func`` as
+    ``merge_dataframe`` does (unknown for a callable). With ``totals`` its ``pivot_totals`` attr
+    (``{"columns": [...], "row": <index label or None>, "label_column": <first index column>}``)
+    lets ``display_dataframe`` set the totals apart from data that merely says ``"Total"``.
+    ``df`` is not modified.
 
     Args:
         df: The DataFrame to pivot, usually the result of ``exec_query``.
@@ -71,11 +68,8 @@ def pivot_dataframe(
             With several ``values`` the total columns are named ``"<value>_Total"``.
         max_columns: Raise instead of building more than this many value columns (totals not
             counted), as a guard against a high-cardinality ``columns`` key. ``None`` disables.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the
-            logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A new DataFrame as described above. If ``df`` has no rows, only the ``index`` columns (and
@@ -264,7 +258,7 @@ def pivot_dataframe(
 
 
 def _listable(value: Any, label: str) -> Any:
-    """Return ``value`` if it is a string or a non-string iterable, else raise."""
+    """Return ``value`` if it is a string or a non-dict iterable, else raise."""
     if isinstance(value, str) or (hasattr(value, "__iter__") and not isinstance(value, dict)):
         return value
     raise ConfigurationError(f"{label} must be a column name or a list of names, got {value!r}.")
