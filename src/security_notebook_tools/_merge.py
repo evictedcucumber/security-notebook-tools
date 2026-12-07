@@ -12,6 +12,7 @@ from ._agg import _DEFAULT_AGG, _aggregate, _check_agg_args, agg_name
 from ._batch import PARTIAL_ATTR, PARTIAL_WINDOWS_ATTR, _merge
 from ._errors import public_call
 from ._exceptions import ConfigurationError
+from ._profile import PROFILE_ATTR
 from ._query import _check_bool
 from ._render import VISUALIZATION_ATTR
 
@@ -53,10 +54,8 @@ def merge_dataframe(
         agg_func: How to aggregate every ``agg_column`` (default ``"sum"``): any pandas
             ``GroupBy.agg`` function name (``"sum"``, ``"min"``, ``"max"``, ``"mean"``,
             ``"count"``, ``"first"``, ``"last"`` ...) or a callable.
-        debug: If true, also print this call's log records, at DEBUG and above, to the
-            notebook cell's output while it runs. Default false. The lines are printed unredacted
-            (debug output is not written to the file; be careful when sharing a notebook saved
-            with debug output). See the logging section of the README.
+        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+            (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A new DataFrame with one row per distinct key sorted by the keys, with the ``merge_on``
@@ -115,8 +114,10 @@ def merge_dataframe(
             out = merged.copy()
         else:
             out = _aggregate(merged, keys, cols, agg_func, log=logger, where="the DataFrame")
-        out.attrs.pop(VISUALIZATION_ATTR, None)  # the columns changed (or a copy kept the attrs)
-        # groupby does not carry attrs reliably: restate whether any input was partial
+        out.attrs.pop(VISUALIZATION_ATTR, None)  # the columns changed
+        # groupby.agg keeps attrs for named functions but drops them for callables: restate these
+        if PROFILE_ATTR in merged.attrs:
+            out.attrs[PROFILE_ATTR] = merged.attrs[PROFILE_ATTR]
         out.attrs[PARTIAL_ATTR] = bool(merged.attrs.get(PARTIAL_ATTR))
         if PARTIAL_WINDOWS_ATTR in merged.attrs:
             out.attrs[PARTIAL_WINDOWS_ATTR] = list(merged.attrs[PARTIAL_WINDOWS_ATTR])

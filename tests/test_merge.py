@@ -196,6 +196,14 @@ def test_profiled_frames_merge_without_mutating(profiles):
         assert frame.attrs["profile"] == profile
 
 
+@pytest.mark.parametrize("agg_func", ["sum", sum])
+def test_single_frame_keeps_its_profile(agg_func):
+    frame = _frame({"K": ["a", "a"], "V": [1, 2]}, {"K": "string"})
+    frame.attrs["profile"] = {"client_elapsed_seconds": 1.0}
+    out = merge_dataframe(frame, "K", "V", agg_func)
+    assert out.attrs["profile"] == {"client_elapsed_seconds": 1.0}
+
+
 @pytest.mark.parametrize("many", [False, True])
 def test_no_columns_returns_empty_copy(many):
     frame = pd.DataFrame()

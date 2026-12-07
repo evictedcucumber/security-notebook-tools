@@ -23,7 +23,6 @@ class _DefaultAgg(str):
 
 
 _DEFAULT_AGG = _DefaultAgg("sum")
-# Result type of an aggregation: None keeps the column's own type, a string replaces it.
 _SAME_TYPE = {"sum", "min", "max", "first", "last"}
 _LONG_TYPE = {"count", "nunique", "size"}
 _REAL_TYPE = {"mean", "median", "std", "var"}
@@ -112,5 +111,5 @@ def _aggregate(
             types[col] = kql_type
     if types:
         out.attrs[KQL_TYPES_ATTR] = types
-    out.attrs.pop(VISUALIZATION_ATTR, None)  # groupby copies attrs; the columns changed
+    out.attrs.pop(VISUALIZATION_ATTR, None)  # the columns changed
     return out
