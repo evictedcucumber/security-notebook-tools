@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 15.2.0 - 2026-12-07
 
 ### Added
 
