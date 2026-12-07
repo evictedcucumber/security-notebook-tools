@@ -25,9 +25,11 @@ PUBLIC = {
     "exec_query_runs",
     "display_dataframe",
     "display_dataframe_by",
+    "display_dataframes",
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",
+    "render_dataframes",
     "transpose_dataframe",
 }
 

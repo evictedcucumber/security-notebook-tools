@@ -102,9 +102,11 @@ treatment as above.
 ## Debug output in the cell
 
 `exec_query`, `exec_query_file`, `exec_query_replace`, `exec_query_runs`, `exec_batch_query`,
-`display_dataframe`, `display_dataframe_by`, `pivot_dataframe`, `merge_dataframe`, `transpose_dataframe`, `render_dataframe` and `compare_performance` take a keyword-only `debug=False`. With it, the package's
-log records at DEBUG and above are also printed to that notebook cell's output for as long as the
-call runs, in the same format as the file but unredacted: KQL text, workspace IDs and cluster URIs are shown in full. Debug
+`display_dataframe`, `display_dataframes`, `display_dataframe_by`, `pivot_dataframe`,
+`merge_dataframe`, `transpose_dataframe`, `render_dataframe`, `render_dataframes` and
+`compare_performance` take a keyword-only `debug=False`. With it, the package's log records at DEBUG
+and above are also printed to that notebook cell's output for as long as the call runs, in the same
+format as the file but unredacted: KQL text, workspace IDs and cluster URIs are shown in full. Debug
 output is not written to the file; be careful when sharing a notebook saved with debug output:
 
 ```python

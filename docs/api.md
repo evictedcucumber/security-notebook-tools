@@ -11,11 +11,13 @@ from security_notebook_tools import (
     exec_batch_query,
     display_dataframe,
     display_dataframe_by,
+    display_dataframes,
     pivot_dataframe,
     merge_dataframe,
     transpose_dataframe,
     compare_performance,
     render_dataframe,
+    render_dataframes,
     clear_cache,
 )
 import security_notebook_tools
@@ -826,6 +828,42 @@ display_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
 display_dataframe_by(df, "ResultType", sort_by=["n", "UserPrincipalName"], ascending=[False, True])
 ```
 
+## display_dataframes
+
+```python
+display_dataframes(
+    dfs: Sequence[pandas.DataFrame],
+    *,
+    titles: Sequence[str | None] | None = None,
+    max_rows: int | None = 1000,
+    debug: bool = False,
+) -> None
+```
+
+Show each DataFrame of a list, in order, with `display_dataframe`. Use it on the list that
+`exec_query_replace` or `exec_query_runs` returns. The arguments are checked before any table is
+shown, and an empty list shows nothing.
+
+| Name | Description |
+| --- | --- |
+| `dfs` | A list or tuple of DataFrames. |
+| `titles` | One heading per frame, in the same order, each a string or `None` (no heading). Default none. |
+| `max_rows` | As for `display_dataframe`, applied to every frame. |
+| `debug` | As for `display_dataframe`. |
+
+`titles`, `max_rows` and `debug` are keyword-only. `ValueError` is raised if `dfs` is not a list or
+tuple, `titles` is not a list or tuple with one entry per frame, or `display_dataframe` raises it
+for a frame. `ConfigurationError` is raised if no IPython kernel (such as a Jupyter notebook) is
+running.
+
+```python
+from security_notebook_tools import display_dataframes, exec_query_replace
+
+users = ["alice@contoso.com", "bob@contoso.com"]
+frames = exec_query_replace("SigninLogs | where UserPrincipalName == 'U'", "U", users)
+display_dataframes(frames, titles=users)
+```
+
 ## render_dataframe
 
 ```python
@@ -920,6 +958,49 @@ render_dataframe(df, hidden="n")  # starts switched off; click "n" in the legend
 
 A frame with no columns raises `ConfigurationError` ("The result has no columns to draw."). A `timedelta` y column is
 plotted in seconds and the y-axis title gets "(seconds)".
+
+## render_dataframes
+
+```python
+render_dataframes(
+    dfs: Sequence[pandas.DataFrame],
+    *,
+    titles: Sequence[str | None] | None = None,
+    hidden: Sequence[str | Iterable[str] | None] | None = None,
+    debug: bool = False,
+) -> None
+```
+
+Draw the chart of each DataFrame of a list, in order, with `render_dataframe`, and show each in
+the cell's output. Use it on the list that `exec_query_replace` or `exec_query_runs` returns. Every
+chart is built before any is shown, so an error shows none. Like `display_dataframes`, it shows the
+charts itself, since a list of figures returned from a cell would not be drawn. Needs the charts
+extra, as `render_dataframe` does.
+
+| Name | Description |
+| --- | --- |
+| `dfs` | A list or tuple of DataFrames, each with `attrs["visualization"]`. |
+| `titles` | One chart title per frame, in the same order, each as `title` of `render_dataframe` (`None` keeps the render's title). Default none. |
+| `hidden` | One entry per frame, in the same order, each as `hidden` of `render_dataframe`. Default none. |
+| `debug` | As for `render_dataframe`. |
+
+`titles`, `hidden` and `debug` are keyword-only. `ValueError` is raised if `dfs` is not a list or
+tuple, `titles` or `hidden` is not a list or tuple with one entry per frame, or `render_dataframe`
+raises it for a frame. `ConfigurationError` is raised if `render_dataframe` raises it for a frame,
+or no IPython kernel (such as a Jupyter notebook) is running.
+
+```python
+from security_notebook_tools import exec_query_replace, render_dataframes
+
+apps = ["Teams", "Outlook"]
+frames = exec_query_replace(
+    "SigninLogs | where AppDisplayName == 'APP'"
+    " | summarize n = count() by bin(TimeGenerated, 1h) | render timechart",
+    "APP",
+    apps,
+)
+render_dataframes(frames, titles=apps)
+```
 
 ## pivot_dataframe
 

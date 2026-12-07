@@ -32,12 +32,16 @@ Public API:
 * ``display_dataframe``: show a result as a table with values formatted by their KQL type;
   ``title=`` adds a heading above it.
 * ``display_dataframe_by``: show one headed, formatted table per distinct value of a column.
+* ``display_dataframes``: show each DataFrame of a list with ``display_dataframe``; ``titles=``
+  gives one heading per frame.
 * ``merge_dataframe``: group a DataFrame (or several) by key columns and aggregate columns.
 * ``pivot_dataframe``: pivot a result into one row per key and one column per value of another.
 * ``transpose_dataframe``: swap the rows and columns of a result, without aggregating.
 * ``render_dataframe``: draw the chart a query asked for with ``| render <charttype>`` (Plotly,
   optional: ``pip install "security-notebook-tools[charts]"``); ``title=`` sets the chart's title,
   ``hidden=`` starts legend entries switched off, to be clicked on.
+* ``render_dataframes``: draw the chart of each DataFrame of a list with ``render_dataframe``;
+  ``titles=`` and ``hidden=`` take one entry per frame.
 * ``clear_cache``: forget cached query results (and clients, credentials and table plans).
 
 Logging: every record at INFO and above from every module is appended to ``notebooks.log`` in
@@ -46,10 +50,10 @@ above from the ``azure`` SDK loggers; nothing is printed to the cell by default.
 redacted: KQL text, result values, environment variable values, tokens and URL query strings are
 never written. Gitignore the file. ``exec_query``, ``exec_query_file``, ``exec_query_replace``,
 ``exec_query_runs``, ``exec_batch_query``, ``display_dataframe``, ``display_dataframe_by``,
-``merge_dataframe``, ``pivot_dataframe``, ``transpose_dataframe``, ``render_dataframe`` and
-``compare_performance`` take ``debug=True``: for that call, and
-everything it calls, the records at DEBUG and above are also printed to the cell's output,
-unredacted (raw KQL, workspace IDs, cluster URIs).
+``display_dataframes``, ``merge_dataframe``, ``pivot_dataframe``, ``transpose_dataframe``,
+``render_dataframe``, ``render_dataframes`` and ``compare_performance`` take ``debug=True``: for
+that call, and everything it calls, the records at DEBUG and above are also printed to the cell's
+output, unredacted (raw KQL, workspace IDs, cluster URIs).
 DEBUG records are never written to the file. The ``security_notebook_tools`` logger does not
 propagate to the root logger (a ``logging.basicConfig`` handler does not see these records); a
 handler you attach to it sees every record, DEBUG included, unredacted. Control and bidirectional
@@ -68,7 +72,7 @@ Use ``help(function)`` for details. Submodules are private and may change.
 
 from ._batch import exec_batch_query
 from ._compare import compare_performance
-from ._format import display_dataframe, display_dataframe_by, show_row_counts
+from ._format import display_dataframe, display_dataframe_by, display_dataframes, show_row_counts
 from ._merge import merge_dataframe
 from ._pivot import pivot_dataframe
 from ._query import (
@@ -78,7 +82,7 @@ from ._query import (
     exec_query_replace,
     exec_query_runs,
 )
-from ._render import render_dataframe
+from ._render import render_dataframe, render_dataframes
 from ._transpose import transpose_dataframe
 
 __version__ = "15.1.0"
@@ -91,6 +95,7 @@ __all__ = [
     "compare_performance",
     "display_dataframe",
     "display_dataframe_by",
+    "display_dataframes",
     "exec_batch_query",
     "exec_query",
     "exec_query_file",
@@ -99,6 +104,7 @@ __all__ = [
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",
+    "render_dataframes",
     "transpose_dataframe",
 ]
 

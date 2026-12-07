@@ -455,6 +455,69 @@ def display_dataframe(
             _display("display_dataframe", styler)
 
 
+def frames_and_per_table(dfs: Any, **per_table: Any) -> tuple[list[Any], dict[str, list[Any]]]:
+    """Check ``dfs`` is a list or tuple and each ``per_table`` value is None or one entry per frame.
+
+    Returns the frames as a list and each ``per_table`` value as a list (None becomes all None).
+    """
+    if not isinstance(dfs, (list, tuple)):
+        raise ValueError(f"dfs must be a list or tuple of DataFrames, got {type(dfs).__name__}.")
+    lists = {}
+    for name, value in per_table.items():
+        if value is None:
+            value = [None] * len(dfs)
+        elif not isinstance(value, (list, tuple)) or len(value) != len(dfs):
+            raise ValueError(f"{name} must be a list with one entry per DataFrame ({len(dfs)}).")
+        lists[name] = list(value)
+    return list(dfs), lists
+
+
+def display_dataframes(
+    dfs: Sequence[pd.DataFrame],
+    *,
+    titles: Sequence[str | None] | None = None,
+    max_rows: int | None = DEFAULT_MAX_ROWS,
+    debug: bool = False,
+) -> None:
+    """Show each DataFrame of a list with :func:`display_dataframe`, in order.
+
+    Use it on the list :func:`exec_query_replace` or :func:`exec_query_runs` returns. Each frame is
+    shown as :func:`display_dataframe` shows it; the arguments are checked before any is shown.
+
+    Args:
+        dfs: A list or tuple of DataFrames. An empty one shows nothing.
+        titles: One heading per frame, in the same order, each a string or None (no heading).
+            Default none: no headings.
+        max_rows: As for :func:`display_dataframe`, applied to every frame.
+        debug: As for :func:`display_dataframe`.
+
+    Raises:
+        ValueError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with one
+            entry per frame, or :func:`display_dataframe` raises it for a frame.
+        ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
+
+    Example:
+        >>> from security_notebook_tools import display_dataframes, exec_query_replace
+        >>> users = ["alice@contoso.com", "bob@contoso.com"]
+        >>> frames = exec_query_replace("SigninLogs | where UserPrincipalName == 'U'", "U", users)
+        >>> display_dataframes(frames, titles=users)
+    """
+    with public_call(
+        logger,
+        "display_dataframes",
+        rejected=(ValueError, ConfigurationError),
+        debug=debug,
+        frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
+    ):
+        frames, lists = frames_and_per_table(dfs, titles=titles)
+        for df, title in zip(frames, lists["titles"], strict=True):
+            _check_format_args(df, max_rows, debug)
+            if title is not None and not isinstance(title, str):
+                raise ValueError(f"titles must hold strings or None, got {type(title).__name__}.")
+        for df, title in zip(frames, lists["titles"], strict=True):
+            display_dataframe(df, title=title, max_rows=max_rows, debug=debug)
+
+
 class SplitTables:
     """The tables of :func:`display_dataframe_by`, rendered by Jupyter as one cell output."""
 

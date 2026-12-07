@@ -14,6 +14,7 @@ from security_notebook_tools._format import (
     PIVOT_TOTALS_ATTR,
     display_dataframe,
     display_dataframe_by,
+    display_dataframes,
 )
 
 
@@ -818,3 +819,35 @@ def test_split_with_no_columns_shows_only_row_counts():
     html = _split(df, "k", columns=[]).to_html()
     assert "2 rows" in html
     assert "<td" not in html
+
+
+def test_display_dataframes_shows_each_frame_with_its_title(displayed):
+    frames = [pd.DataFrame({"a": [1]}), pd.DataFrame({"a": [2, 3]})]
+    assert display_dataframes(frames, titles=["One", None], max_rows=1) is None
+    first, second = displayed
+    assert first.to_html().startswith("<h3>One</h3>")
+    assert "<h3>" not in second.to_html()
+    assert len(second.data) == 1  # max_rows applies to every frame
+
+
+def test_display_dataframes_without_titles_and_empty(displayed):
+    display_dataframes((pd.DataFrame({"a": [1]}),))
+    display_dataframes([])
+    assert len(displayed) == 1
+
+
+@pytest.mark.parametrize(
+    ("dfs", "kwargs", "message"),
+    [
+        (pd.DataFrame({"a": [1]}), {}, "dfs must be a list or tuple"),
+        ([pd.DataFrame({"a": [1]})], {"titles": "One"}, "one entry per DataFrame"),
+        ([pd.DataFrame({"a": [1]})], {"titles": ["a", "b"]}, "one entry per DataFrame"),
+        ([pd.DataFrame({"a": [1]}), pd.DataFrame()], {"titles": ["a", 5]}, "titles must hold"),
+        ([pd.DataFrame({"a": [1]}), [1]], {}, "df must be a pandas DataFrame"),
+        ([pd.DataFrame({"a": [1]})], {"max_rows": 0}, "max_rows"),
+    ],
+)
+def test_display_dataframes_checks_everything_before_showing(displayed, dfs, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        display_dataframes(dfs, **kwargs)
+    assert displayed == []

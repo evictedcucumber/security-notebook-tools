@@ -13,7 +13,11 @@ import security_notebook_tools as snt
 from security_notebook_tools import _render
 from security_notebook_tools._adx import ADXClient
 from security_notebook_tools._exceptions import ConfigurationError
-from security_notebook_tools._render import normalise_visualization, render_dataframe
+from security_notebook_tools._render import (
+    normalise_visualization,
+    render_dataframe,
+    render_dataframes,
+)
 from security_notebook_tools._sentinel import SentinelClient
 from security_notebook_tools._tablepolicy import TablePolicy
 
@@ -1249,3 +1253,40 @@ def test_unsupported_chart_message_lists_every_supported_type():
     with pytest.raises(ConfigurationError) as caught:
         _render.check_spec(df)
     assert all(chart in str(caught.value) for chart in _render.SUPPORTED_TYPES)
+
+
+# --- render_dataframes --------------------------------------------------------------------------
+
+
+@needs_plotly
+def test_render_dataframes_shows_each_chart_with_its_title_and_hidden(displayed):
+    spec = _spec("timechart", series=["Result"], ycolumns=["Count"])
+    frames = [_frame(spec) for _ in range(2)]
+    assert render_dataframes(frames, titles=["One", None], hidden=["fail", None]) is None
+    first, second = displayed
+    assert first.layout.title.text == "One"
+    assert _visibility(first)["fail"] == "legendonly"
+    assert second.layout.title.text is None
+    assert "legendonly" not in _visibility(second).values()
+
+
+@needs_plotly
+def test_render_dataframes_builds_every_chart_before_showing(displayed):
+    frames = [_frame(_spec("timechart")), _frame(_spec("pivotchart"))]
+    with pytest.raises(ConfigurationError):
+        render_dataframes(frames)
+    assert displayed == []
+
+
+@pytest.mark.parametrize(
+    ("dfs", "kwargs", "message"),
+    [
+        (_frame(_spec("timechart")), {}, "dfs must be a list or tuple"),
+        ([_frame(_spec("timechart"))], {"titles": "One"}, "titles must be a list"),
+        ([_frame(_spec("timechart"))], {"hidden": ["a", "b"]}, "hidden must be a list"),
+    ],
+)
+def test_render_dataframes_rejects_bad_lists(displayed, dfs, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        render_dataframes(dfs, **kwargs)
+    assert displayed == []

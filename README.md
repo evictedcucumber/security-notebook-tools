@@ -60,11 +60,13 @@ from security_notebook_tools import (
     exec_batch_query,
     display_dataframe,
     display_dataframe_by,
+    display_dataframes,
     pivot_dataframe,
     merge_dataframe,
     transpose_dataframe,
     compare_performance,
     render_dataframe,
+    render_dataframes,
     clear_cache,
 )
 ```
@@ -156,6 +158,8 @@ Further topics:
 - Long periods: `exec_batch_query`, and ADX features on Sentinel data (a workspace URL as
   `ADX_CLUSTER_URI`): [docs/api.md](docs/api.md).
 - The same query for several values, each swapped into a placeholder: `exec_query_replace`
+  ([docs/api.md](docs/api.md)).
+- Show or chart each result of those: `display_dataframes` and `render_dataframes`
   ([docs/api.md](docs/api.md)).
 - Logging, `debug=True` and notebook outputs: [docs/logging.md](docs/logging.md).
 - Security and the Sentinel cost guard: [docs/cost-guard.md](docs/cost-guard.md).

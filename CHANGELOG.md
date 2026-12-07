@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `display_dataframes(dfs, titles=..., ...)` and `render_dataframes(dfs, titles=..., hidden=...,
+  ...)` show every DataFrame of a list, such as the one `exec_query_replace` returns, with
+  `display_dataframe` or `render_dataframe`. Per-table arguments take one entry per frame.
+
 ## 15.1.0 - 2026-12-07
 
 ### Added
