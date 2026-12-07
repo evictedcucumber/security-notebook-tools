@@ -24,6 +24,7 @@ Public API:
 
 * ``exec_query``: run KQL against Sentinel or ADX and get a DataFrame.
 * ``exec_query_file``: run the KQL in a ``.kql`` file with ``exec_query``.
+* ``exec_query_replace``: run one query once per set of text replacements, one DataFrame each.
 * ``exec_query_runs``: run one query several times, profiled, and get one DataFrame per run.
 * ``exec_batch_query``: run KQL once per time window and merge the results.
 * ``compare_performance``: compare the query profiles of two or more queries (each one result or
@@ -43,10 +44,10 @@ Logging: every record at INFO and above from every module is appended to ``noteb
 the project root (see ``security_notebook_tools._log`` for the levels), and so are WARNING and
 above from the ``azure`` SDK loggers; nothing is printed to the cell by default. Every line is
 redacted: KQL text, result values, environment variable values, tokens and URL query strings are
-never written. Gitignore the file. ``exec_query``, ``exec_query_file``, ``exec_query_runs``,
-``exec_batch_query``, ``display_dataframe``, ``display_dataframe_by``, ``merge_dataframe``,
-``pivot_dataframe``, ``transpose_dataframe``,
-``render_dataframe`` and ``compare_performance`` take ``debug=True``: for that call, and
+never written. Gitignore the file. ``exec_query``, ``exec_query_file``, ``exec_query_replace``,
+``exec_query_runs``, ``exec_batch_query``, ``display_dataframe``, ``display_dataframe_by``,
+``merge_dataframe``, ``pivot_dataframe``, ``transpose_dataframe``, ``render_dataframe`` and
+``compare_performance`` take ``debug=True``: for that call, and
 everything it calls, the records at DEBUG and above are also printed to the cell's output,
 unredacted (raw KQL, workspace IDs, cluster URIs).
 DEBUG records are never written to the file. The ``security_notebook_tools`` logger does not
@@ -70,7 +71,13 @@ from ._compare import compare_performance
 from ._format import display_dataframe, display_dataframe_by, show_row_counts
 from ._merge import merge_dataframe
 from ._pivot import pivot_dataframe
-from ._query import clear_cache, exec_query, exec_query_file, exec_query_runs
+from ._query import (
+    clear_cache,
+    exec_query,
+    exec_query_file,
+    exec_query_replace,
+    exec_query_runs,
+)
 from ._render import render_dataframe
 from ._transpose import transpose_dataframe
 
@@ -87,6 +94,7 @@ __all__ = [
     "exec_batch_query",
     "exec_query",
     "exec_query_file",
+    "exec_query_replace",
     "exec_query_runs",
     "merge_dataframe",
     "pivot_dataframe",

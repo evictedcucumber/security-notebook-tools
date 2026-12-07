@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `exec_query_replace(kql, replace, values, ...)` runs a query once per set of text replacements
+  and returns one DataFrame per run: each string in `replace` is a placeholder and the matching
+  entry of `values` lists its value for each run.
+
 ## 15.0.0 - 2026-12-07
 
 ### Breaking

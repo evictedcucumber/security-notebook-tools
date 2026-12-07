@@ -1,4 +1,4 @@
-"""The public ``exec_query`` and ``exec_query_file`` entry points.
+"""The public ``exec_query`` entry points (``_file``, ``_runs`` and ``_replace`` variants too).
 
 Reads connection settings from the environment on every call and dispatches to the Sentinel or
 ADX client. Clients are created on first use and cached per workspace/cluster, tenant and signed-in
@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 import threading
 import time
 import warnings
@@ -1168,4 +1169,124 @@ def exec_query_runs(
             df.attrs["run"] = number
             frames.append(df)
         call.update(rows=len(frames[-1]))
+        return frames
+
+
+def _replacement_runs(
+    replace: str | list[str], values: str | list[str] | list[list[str]]
+) -> list[dict[str, str]]:
+    """Validate ``replace`` and ``values`` and return each run's placeholder-to-value mapping."""
+    if isinstance(replace, str):
+        replace, values = [replace], [values]
+    if not isinstance(replace, list) or not replace:
+        raise ConfigurationError("replace must be a string or a non-empty list of strings.")
+    for placeholder in replace:
+        if not isinstance(placeholder, str) or not placeholder:
+            raise ConfigurationError("replace must hold only non-empty strings.")
+    if len(set(replace)) != len(replace):
+        raise ConfigurationError("replace must not repeat a string.")
+    if not isinstance(values, list) or len(values) != len(replace):
+        raise ConfigurationError(
+            f"values must be a list with one entry per string in replace ({len(replace)})."
+        )
+    columns = [[value] if isinstance(value, str) else value for value in values]
+    for column in columns:
+        if not isinstance(column, list) or not all(isinstance(v, str) for v in column):
+            raise ConfigurationError("values must hold strings or lists of strings.")
+    lengths = {len(column) for column in columns}
+    if len(lengths) != 1 or 0 in lengths:
+        raise ConfigurationError(
+            "Every entry of values must hold the same, non-zero number of strings (one per run)."
+        )
+    return [dict(zip(replace, run, strict=True)) for run in zip(*columns, strict=True)]
+
+
+def _substitute(kql: str, mapping: dict[str, str]) -> str:
+    """Replace every placeholder in ``kql`` in one pass, longest first (``A`` never hits ``AB``)."""
+    pattern = re.compile("|".join(map(re.escape, sorted(mapping, key=len, reverse=True))))
+    return pattern.sub(lambda match: mapping[match.group()], kql)
+
+
+def exec_query_replace(
+    kql: str,
+    replace: str | list[str],
+    values: str | list[str] | list[list[str]],
+    timespan: Timespan | None = None,
+    *,
+    append: str | None = None,
+    target: Target = "sentinel",
+    timeout: int = DEFAULT_TIMEOUT,
+    cache: bool = True,
+    raise_on_partial: bool = False,
+    debug: bool = False,
+) -> list[pd.DataFrame]:
+    """Run a query once per set of text replacements and return one DataFrame per run.
+
+    Each string in ``replace`` is a placeholder in the KQL and the matching entry of ``values``
+    lists what to put in its place, one value per run: run ``n`` replaces every placeholder with
+    its ``n``-th value. All placeholders are replaced in one pass (longest first, so ``"TEST"``
+    does not match inside ``"TEST1"``, and a value is never replaced again). The text is replaced
+    as is, with no quoting. The runs go one after another, and each is an ``exec_query`` call
+    with the replaced text, so the same validation, cost guard, time range rules and caching
+    apply.
+
+    Args:
+        kql: The KQL query, as for ``exec_query``; it must contain every placeholder.
+        replace: A placeholder, or a list of distinct placeholders: non-empty strings.
+        values: For one placeholder, a string (one run) or a list of strings (one run each). For
+            a list of placeholders, a list with one entry per placeholder, each a string or a list
+            of strings; every entry must have the same number of strings, the number of runs.
+        timespan: As for ``exec_query``.
+        append: As for ``exec_query``: added after ``kql`` before the replacements are made.
+        target: As for ``exec_query``.
+        timeout: As for ``exec_query``, per run.
+        cache: As for ``exec_query``.
+        raise_on_partial: As for ``exec_query``.
+        debug: As for ``exec_query``.
+
+    Returns:
+        A list of DataFrames, one per run in the order of the values, each as ``exec_query``
+        returns it. If a run fails, its error is raised and no list is returned.
+
+    Raises:
+        ConfigurationError: ``replace`` or ``values`` does not have the shape above, a
+            placeholder is not in the KQL, or ``exec_query`` raises it for a run. It is also a
+            ``ValueError``.
+        QueryError: As for ``exec_query``.
+        PartialResultError: As for ``exec_query``.
+
+    Example:
+        >>> from security_notebook_tools import exec_query_replace
+        >>> frames = exec_query_replace(
+        ...     "SigninLogs | where UserPrincipalName == 'USER' and AppDisplayName == 'APP'",
+        ...     ["USER", "APP"],
+        ...     [["alice@contoso.com", "bob@contoso.com"], ["Teams", "Outlook"]],
+        ... )  # two runs: alice and Teams, then bob and Outlook
+    """
+    with public_call(
+        logger,
+        "exec_query_replace",
+        target=target,
+        debug=debug,
+        kql=fingerprint(kql),
+        append=fingerprint(append),
+    ) as call:
+        kql = _append_kql(kql, append)
+        _check_kql(kql)
+        runs = _replacement_runs(replace, values)
+        if any(placeholder not in kql for placeholder in runs[0]):
+            raise ConfigurationError("Every string in replace must appear in the KQL.")
+        frames = [
+            exec_query(
+                _substitute(kql, mapping),
+                timespan,
+                target=target,
+                timeout=timeout,
+                cache=cache,
+                raise_on_partial=raise_on_partial,
+                debug=debug,
+            )
+            for mapping in runs
+        ]
+        call.update(runs=len(frames))
         return frames

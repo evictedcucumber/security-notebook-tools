@@ -6,6 +6,7 @@ The public API is exactly these names, importable from `security_notebook_tools`
 from security_notebook_tools import (
     exec_query,
     exec_query_file,
+    exec_query_replace,
     exec_query_runs,
     exec_batch_query,
     display_dataframe,
@@ -365,6 +366,68 @@ from security_notebook_tools import exec_query_file
 df = exec_query_file("queries/failed_signins.kql")
 df = exec_query_file("queries/events.kql", target="adx")
 df = exec_query_file("queries/failed_signins.kql", append="| sample 10")
+```
+
+## exec_query_replace
+
+```python
+exec_query_replace(
+    kql: str,
+    replace: str | list[str],
+    values: str | list[str] | list[list[str]],
+    timespan: Timespan | None = None,
+    *,
+    append: str | None = None,
+    target: Literal["sentinel", "adx"] = "sentinel",
+    timeout: int = 300,
+    cache: bool = True,
+    raise_on_partial: bool = False,
+    debug: bool = False,
+) -> list[pandas.DataFrame]
+```
+
+Run a query once per set of text replacements, one run after another, and return one DataFrame per
+run. Each string in `replace` is a placeholder in the KQL; run `n` replaces every placeholder with
+its `n`-th value. All placeholders are replaced in one pass, longest first, so `TEST` does not match
+inside `TEST1`, and a value is never replaced again. The text is inserted as is, with no quoting, so
+the KQL holds the quotes (as the example does). Each run is an `exec_query` call on the replaced
+text, so validation, the [cost guard](cost-guard.md#cost-guard), time range rules and caching are
+the same as for `exec_query`.
+
+### Parameters
+
+| Name | Description |
+| --- | --- |
+| `kql` | The KQL query, as for `exec_query`. It must contain every placeholder. |
+| `replace` | A placeholder, or a list of distinct placeholders: non-empty strings. |
+| `values` | For one placeholder, a string (one run) or a list of strings (one run each). For a list of placeholders, a list with one entry per placeholder, each a string or a list of strings. Every entry must hold the same number of strings: the number of runs. |
+| `append` | Keyword-only. As for `exec_query`: KQL added after `kql` before the replacements are made. |
+
+`timespan`, `target`, `timeout`, `cache`, `raise_on_partial` and `debug` are as for
+[`exec_query`](#exec_query), with `timeout` applying per run, and `append` onward are keyword-only.
+
+### Returns
+
+A list of DataFrames, one per run in the order of the values, each as `exec_query` returns it. If a
+run fails, its error is raised and no list is returned.
+
+### Raises
+
+- `ConfigurationError` (also a `ValueError`): `replace` or `values` does not have the shape above,
+  a placeholder is not in the KQL, or `exec_query` raises it for a run.
+- `QueryError` and `PartialResultError`: as for [`exec_query`](#exec_query).
+
+### Examples
+
+```python
+from security_notebook_tools import exec_query_replace
+
+# Two runs: alice and Teams, then bob and Outlook.
+frames = exec_query_replace(
+    "SigninLogs | where UserPrincipalName == 'USER' and AppDisplayName == 'APP'",
+    ["USER", "APP"],
+    [["alice@contoso.com", "bob@contoso.com"], ["Teams", "Outlook"]],
+)
 ```
 
 ## exec_query_runs
