@@ -1,18 +1,85 @@
 import logging
 import math
 import re
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
 
 from security_notebook_tools import pivot_dataframe
+from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import (
     KQL_TYPES_ATTR,
     PIVOT_TOTALS_ATTR,
-    format_dataframe,
-    format_dataframe_by,
+    display_dataframe,
+    display_dataframe_by,
 )
+
+
+@pytest.fixture(autouse=True)
+def _kernel(displayed):
+    """Run every test as if in a notebook, so the display functions can show their output."""
+
+
+def _styler(df, **kwargs):
+    """Return the ``Styler`` that ``display_dataframe`` showed."""
+    display_dataframe(df, **kwargs)
+    return sys.modules["IPython.display"].shown.pop()
+
+
+def _split(df, key, **kwargs):
+    """Return the ``SplitTables`` that ``display_dataframe_by`` showed."""
+    display_dataframe_by(df, key, **kwargs)
+    return sys.modules["IPython.display"].shown.pop()
+
+
+def test_display_returns_none_and_shows_once(displayed):
+    df = pd.DataFrame({"a": [1], "k": ["x"]})
+    assert display_dataframe(df) is None
+    assert display_dataframe_by(df, "k") is None
+    assert [type(item).__name__ for item in displayed] == ["_FullStyler", "SplitTables"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda df: display_dataframe(df),
+        lambda df: display_dataframe_by(df, "k"),
+    ],
+)
+def test_outside_ipython_raises_configuration_error(monkeypatch, caplog, call):
+    monkeypatch.delitem(sys.modules, "IPython")
+    with pytest.raises(ConfigurationError, match="IPython kernel"):
+        call(pd.DataFrame({"a": [1], "k": ["x"]}))
+    assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]
+
+
+def test_title_is_an_escaped_heading_above_the_table(displayed):
+    display_dataframe(pd.DataFrame({"a": [1, 2]}), title="<b>Sign-ins</b> & more")
+    html = displayed.pop().to_html()
+    assert html.startswith("<h3>&lt;b&gt;Sign-ins&lt;/b&gt; &amp; more</h3>")
+    assert "2 rows" in html
+    assert re.findall(r"<td[^>]*>(.*?)</td>", html) == ["1", "2"]
+
+
+@pytest.mark.parametrize("title", [None, ""])
+def test_no_title_shows_the_styler(displayed, title):
+    display_dataframe(pd.DataFrame({"a": [1]}), title=title)
+    assert "<h3>" not in displayed.pop().to_html()
+
+
+def test_title_must_be_a_string():
+    with pytest.raises(ValueError, match="title must be a string"):
+        display_dataframe(pd.DataFrame({"a": [1]}), title=5)
+
+
+def test_invalid_arguments_outside_ipython_raise_value_error(monkeypatch):
+    monkeypatch.delitem(sys.modules, "IPython")
+    with pytest.raises(ValueError, match="max_rows"):
+        display_dataframe(pd.DataFrame({"a": [1]}), max_rows=0)
+    with pytest.raises(ValueError, match="key"):
+        display_dataframe_by(pd.DataFrame({"a": [1]}), "missing")
 
 
 def _typed(values, kql_type, name="c"):
@@ -22,7 +89,7 @@ def _typed(values, kql_type, name="c"):
 
 
 def _cells(df, **kwargs):
-    html = format_dataframe(df, **kwargs).to_html()
+    html = _styler(df, **kwargs).to_html()
     return re.findall(r"<td[^>]*>(.*?)</td>", html)
 
 
@@ -126,7 +193,7 @@ def test_html_is_escaped_in_strings():
 
 
 def test_html_is_escaped_in_dynamic():
-    html = format_dataframe(_typed([{"x": "<script>alert(1)</script>"}], "dynamic")).to_html()
+    html = _styler(_typed([{"x": "<script>alert(1)</script>"}], "dynamic")).to_html()
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
 
@@ -134,7 +201,7 @@ def test_html_is_escaped_in_dynamic():
 def test_html_is_escaped_for_untyped_and_unknown_type():
     df = pd.DataFrame({"a": ["<script>x</script>"], "b": ["<img src=x>"]})
     df.attrs[KQL_TYPES_ATTR] = {"b": "guid"}
-    html = format_dataframe(df).to_html()
+    html = _styler(df).to_html()
     assert "<script>" not in html
     assert "<img" not in html
 
@@ -142,7 +209,7 @@ def test_html_is_escaped_for_untyped_and_unknown_type():
 def test_numeric_columns_right_aligned():
     df = pd.DataFrame({"n": [1], "s": ["a"], "r": [1.5], "g": [2]})
     df.attrs[KQL_TYPES_ATTR] = {"n": "long", "s": "string", "r": "real", "g": "int32"}
-    html = format_dataframe(df).to_html()
+    html = _styler(df).to_html()
     for col in (0, 2, 3):
         assert re.search(rf"\.col{col}\s*\{{[^}}]*text-align:\s*right", html) or re.search(
             rf"th\.col{col}[^{{]*\{{[^}}]*text-align:\s*right", html
@@ -154,19 +221,19 @@ def test_numeric_columns_right_aligned():
 
 @pytest.mark.parametrize("kql_type", ["int", "int32", "int64", "long", "real", "double", "decimal"])
 def test_every_numeric_type_right_aligned(kql_type):
-    html = format_dataframe(_typed([1], kql_type)).to_html()
+    html = _styler(_typed([1], kql_type)).to_html()
     assert re.search(r"td\.col0[^{]*\{[^}]*text-align:\s*right", html)
 
 
 @pytest.mark.parametrize("kql_type", ["string", "bool", "datetime", "timespan", "dynamic", "guid"])
 def test_non_numeric_types_not_right_aligned(kql_type):
-    html = format_dataframe(_typed(["x"], kql_type)).to_html()
+    html = _styler(_typed(["x"], kql_type)).to_html()
     assert not re.search(r"col0[^{]*\{[^}]*right", html)
 
 
 @pytest.mark.parametrize("tag", ["th", "td"])
 def test_nowrap_and_left_alignment(tag):
-    html = format_dataframe(_typed(["x"], "string")).to_html()
+    html = _styler(_typed(["x"], "string")).to_html()
     match = re.search(rf"#T_\w+\s+{tag} \{{([^}}]*)\}}", html)
     assert match
     assert "white-space: nowrap" in match.group(1)
@@ -174,14 +241,14 @@ def test_nowrap_and_left_alignment(tag):
 
 
 def test_unnamed_index_hidden():
-    html = format_dataframe(pd.DataFrame({"a": [1, 2]})).to_html()
+    html = _styler(pd.DataFrame({"a": [1, 2]})).to_html()
     assert "row_heading" not in html
     assert "blank" not in html
 
 
 def test_named_index_shown():
     df = pd.DataFrame({"a": [1, 2]}, index=pd.Index(["x", "y"], name="key"))
-    html = format_dataframe(df).to_html()
+    html = _styler(df).to_html()
     assert "row_heading" in html
     assert ">key<" in html
     assert ">x<" in html
@@ -189,7 +256,7 @@ def test_named_index_shown():
 
 def test_max_rows_truncates_with_caption():
     df = pd.DataFrame({"a": range(10)})
-    styler = format_dataframe(df, max_rows=3)
+    styler = _styler(df, max_rows=3)
     html = styler.to_html()
     assert _cells(df, max_rows=3) == ["0", "1", "2"]
     assert "Showing the first 3 of 10 rows." in html
@@ -198,24 +265,24 @@ def test_max_rows_truncates_with_caption():
 
 def test_caption_uses_thousands_separator():
     df = pd.DataFrame({"a": range(1500)})
-    html = format_dataframe(df).to_html()
+    html = _styler(df).to_html()
     assert "Showing the first 1,000 of 1,500 rows." in html
     assert len(_cells(df)) == 1000
 
 
 def test_caption_is_row_count_when_everything_shown():
     df = pd.DataFrame({"a": range(3)})
-    assert "Showing the first" not in format_dataframe(df, max_rows=3).to_html()
-    assert "<caption>3 rows</caption>" in format_dataframe(df).to_html()
-    assert "<caption>1 row</caption>" in format_dataframe(df.head(1)).to_html()
+    assert "Showing the first" not in _styler(df, max_rows=3).to_html()
+    assert "<caption>3 rows</caption>" in _styler(df).to_html()
+    assert "<caption>1 row</caption>" in _styler(df.head(1)).to_html()
     assert "<caption>1,234 rows</caption>" in (
-        format_dataframe(pd.DataFrame({"a": range(1234)}), max_rows=None).to_html()
+        _styler(pd.DataFrame({"a": range(1234)}), max_rows=None).to_html()
     )
 
 
 def test_max_rows_none_shows_all():
     df = pd.DataFrame({"a": range(1200)})
-    html = format_dataframe(df, max_rows=None).to_html()
+    html = _styler(df, max_rows=None).to_html()
     assert len(re.findall(r"<td", html)) == 1200
     assert "Showing the first" not in html
 
@@ -223,14 +290,14 @@ def test_max_rows_none_shows_all():
 @pytest.mark.parametrize("bad", [0, -1, True, False, 1.5, "10"])
 def test_max_rows_validation(bad):
     with pytest.raises(ValueError, match="max_rows"):
-        format_dataframe(pd.DataFrame({"a": [1]}), max_rows=bad)
+        _styler(pd.DataFrame({"a": [1]}), max_rows=bad)
 
 
 def test_input_not_modified():
     df = _typed([1.0, float("nan")], "long")
     before = df.copy(deep=True)
     attrs = {k: dict(v) for k, v in df.attrs.items()}
-    format_dataframe(df, max_rows=1).to_html()
+    _styler(df, max_rows=1).to_html()
     pd.testing.assert_frame_equal(df, before)
     assert df.attrs == attrs
 
@@ -273,7 +340,7 @@ def test_inference_object_columns():
 
 
 def test_inferred_numeric_is_right_aligned():
-    html = format_dataframe(pd.DataFrame({"a": [1], "b": ["x"]})).to_html()
+    html = _styler(pd.DataFrame({"a": [1], "b": ["x"]})).to_html()
     assert re.search(r"td\.col0[^{]*\{[^}]*text-align:\s*right", html)
     assert not re.search(r"col1[^{]*\{[^}]*right", html)
 
@@ -293,7 +360,7 @@ def test_attrs_for_absent_columns_ignored():
 def test_type_names_case_insensitive():
     assert _cells(_typed([1.0], "LONG")) == ["1"]
     assert _cells(_typed([True], "Bool")) == ["true"]
-    html = format_dataframe(_typed([1], "Long")).to_html()
+    html = _styler(_typed([1], "Long")).to_html()
     assert re.search(r"td\.col0[^{]*\{[^}]*text-align:\s*right", html)
 
 
@@ -309,7 +376,7 @@ def test_empty_dataframe():
 def test_returns_styler():
     from pandas.io.formats.style import Styler
 
-    assert isinstance(format_dataframe(pd.DataFrame({"a": [1]})), Styler)
+    assert isinstance(_styler(pd.DataFrame({"a": [1]})), Styler)
 
 
 def _total_selectors(html):
@@ -326,31 +393,27 @@ def pivoted():
 
 def test_pivot_totals_styled(pivoted):
     assert list(pivoted["User"]) == ["Total", "a", "b", "Total"]
-    html = format_dataframe(pivoted).to_html()
+    html = _styler(pivoted).to_html()
     assert _total_selectors(html) == {("th.col4", "left"), ("td.col4", "left"), ("td.row3", "top")}
 
 
 def test_total_named_column_and_row_without_metadata_not_styled():
     df = pd.DataFrame({"User": ["a", "Total"], "Total": [1, 2]})
-    assert _total_selectors(format_dataframe(df).to_html()) == set()
+    assert _total_selectors(_styler(df).to_html()) == set()
 
 
 def test_pivot_totals_follow_sorting_and_column_selection(pivoted):
-    html = format_dataframe(pivoted.sort_values("Total", ascending=False)).to_html()
+    html = _styler(pivoted.sort_values("Total", ascending=False)).to_html()
     assert ("td.row0", "top") in _total_selectors(html)
-    assert _total_selectors(format_dataframe(pivoted[["User", "x"]]).to_html()) == {
-        ("td.row3", "top")
-    }
+    assert _total_selectors(_styler(pivoted[["User", "x"]]).to_html()) == {("td.row3", "top")}
 
 
 def test_pivot_totals_row_dropped_or_relabelled(pivoted):
-    assert ("td.row3", "top") not in _total_selectors(format_dataframe(pivoted.iloc[:3]).to_html())
-    assert ("td.row3", "top") not in _total_selectors(
-        format_dataframe(pivoted, max_rows=2).to_html()
-    )
+    assert ("td.row3", "top") not in _total_selectors(_styler(pivoted.iloc[:3]).to_html())
+    assert ("td.row3", "top") not in _total_selectors(_styler(pivoted, max_rows=2).to_html())
     moved = pivoted.sort_values("Total", ascending=False).reset_index(drop=True)
     # Label 3 now holds an ordinary row, so nothing is marked as the total row.
-    assert not any(side == "top" for _, side in _total_selectors(format_dataframe(moved).to_html()))
+    assert not any(side == "top" for _, side in _total_selectors(_styler(moved).to_html()))
 
 
 @pytest.mark.parametrize(
@@ -365,7 +428,7 @@ def test_pivot_totals_row_dropped_or_relabelled(pivoted):
 def test_malformed_pivot_totals_ignored(meta):
     df = pd.DataFrame({"User": ["a", "Total"], "Total": [1, 2]})
     df.attrs[PIVOT_TOTALS_ATTR] = meta
-    assert _total_selectors(format_dataframe(df).to_html()) == set()
+    assert _total_selectors(_styler(df).to_html()) == set()
 
 
 @pytest.mark.parametrize(
@@ -405,19 +468,19 @@ def test_grouped_numbers_output_is_escaped():
 
 def test_column_styles_removed():
     with pytest.raises(TypeError, match="column_styles"):
-        format_dataframe(_typed([1], "long"), column_styles={"c": "readable_numbers"})
+        _styler(_typed([1], "long"), column_styles={"c": "readable_numbers"})
 
 
 @pytest.mark.parametrize("bad", [None, [1, 2], {"a": [1]}, "text"])
 def test_df_must_be_dataframe(bad):
     with pytest.raises(ValueError, match="df must be a pandas DataFrame"):
-        format_dataframe(bad)
+        _styler(bad)
 
 
 @pytest.mark.parametrize("bad", [1, None, "yes"])
 def test_debug_must_be_bool(bad):
     with pytest.raises(ValueError, match="debug must be a bool"):
-        format_dataframe(pd.DataFrame({"a": [1]}), debug=bad)
+        _styler(pd.DataFrame({"a": [1]}), debug=bad)
 
 
 _PAYLOADS = [
@@ -464,7 +527,7 @@ _PAYLOADS = [
     ],
 )
 def test_headers_and_index_names_are_escaped(build, payload):
-    out = format_dataframe(build(payload)).to_html()
+    out = _styler(build(payload)).to_html()
     assert payload not in out
     # pandas writes quotes as numeric references, so compare the tag characters only.
     assert (
@@ -484,7 +547,7 @@ def test_headers_and_index_names_are_escaped(build, payload):
 
 def test_plain_ampersand_header_not_double_escaped():
     df = pd.DataFrame({"a&b": [1]}, index=pd.Index(["x&y"], name="n&m"))
-    out = format_dataframe(df).to_html()
+    out = _styler(df).to_html()
     assert "a&amp;b" in out
     assert "x&amp;y" in out
     assert "n&amp;m" in out
@@ -492,7 +555,7 @@ def test_plain_ampersand_header_not_double_escaped():
 
 
 def _sections(result):
-    """Return ``[(heading, [cell, ...]), ...]`` from a ``format_dataframe_by`` result."""
+    """Return ``[(heading, [cell, ...]), ...]`` from a ``display_dataframe_by`` result."""
     parts = re.split(r"<h3>(.*?)</h3>", result.to_html())[1:]
     return [
         (heading, re.findall(r"<td[^>]*>(.*?)</td>", table))
@@ -502,7 +565,7 @@ def _sections(result):
 
 def test_by_one_table_per_value_without_key_in_first_seen_order():
     df = pd.DataFrame({"k": ["b", "a", "b"], "x": ["1", "2", "3"], "y": ["p", "q", "r"]})
-    result = format_dataframe_by(df, "k")
+    result = _split(df, "k")
     assert _sections(result) == [("b", ["1", "p", "3", "r"]), ("a", ["2", "q"])]
     assert ">k</th>" not in result.to_html()
     assert result._repr_html_() == result.to_html()
@@ -510,19 +573,19 @@ def test_by_one_table_per_value_without_key_in_first_seen_order():
 
 def test_by_columns_selects_and_orders():
     df = pd.DataFrame({"k": ["a"], "x": ["1"], "y": ["2"], "z": ["3"]})
-    assert _sections(format_dataframe_by(df, "k", columns=["z", "x"])) == [("a", ["3", "1"])]
-    assert _sections(format_dataframe_by(df, "k", columns="y")) == [("a", ["2"])]
+    assert _sections(_split(df, "k", columns=["z", "x"])) == [("a", ["3", "1"])]
+    assert _sections(_split(df, "k", columns="y")) == [("a", ["2"])]
 
 
 def test_by_tables_keep_kql_types_and_heading_uses_key_type():
     df = pd.DataFrame({"k": [1000, 1000], "n": [1.0, float("nan")], "b": [1, 0]})
     df.attrs[KQL_TYPES_ATTR] = {"k": "long", "n": "long", "b": "bool"}
-    assert _sections(format_dataframe_by(df, "k")) == [("1 000", ["1", "true", "", "false"])]
+    assert _sections(_split(df, "k")) == [("1 000", ["1", "true", "", "false"])]
 
 
 def test_by_keeps_null_and_empty_keys_apart():
     df = pd.DataFrame({"k": [None, "", "a", float("nan")], "x": ["1", "2", "3", "4"]})
-    assert _sections(format_dataframe_by(df, "k")) == [
+    assert _sections(_split(df, "k")) == [
         ("(null)", ["1", "4"]),
         ("(empty)", ["2"]),
         ("a", ["3"]),
@@ -532,7 +595,7 @@ def test_by_keeps_null_and_empty_keys_apart():
 def test_by_unhashable_dynamic_key():
     df = pd.DataFrame({"k": [{"a": 1}, {"a": 1}, [2]], "x": ["1", "2", "3"]})
     df.attrs[KQL_TYPES_ATTR] = {"k": "dynamic"}
-    assert _sections(format_dataframe_by(df, "k")) == [
+    assert _sections(_split(df, "k")) == [
         ("{&quot;a&quot;: 1}", ["1", "2"]),
         ("[2]", ["3"]),
     ]
@@ -540,14 +603,14 @@ def test_by_unhashable_dynamic_key():
 
 def test_by_escapes_heading():
     df = pd.DataFrame({"k": ["<script>alert(1)</script>"], "x": ["1"]})
-    html = format_dataframe_by(df, "k").to_html()
+    html = _split(df, "k").to_html()
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
 
 
 def test_by_max_rows_applies_per_table():
     df = pd.DataFrame({"k": ["a", "a", "a", "b"], "x": ["1", "2", "3", "4"]})
-    result = format_dataframe_by(df, "k", max_rows=2)
+    result = _split(df, "k", max_rows=2)
     assert _sections(result) == [("a", ["1", "2"]), ("b", ["4"])]
     assert "Showing the first 2 of 3 rows." in result.to_html()
 
@@ -556,11 +619,11 @@ def test_by_sort_by_sorts_each_table_and_keeps_group_order():
     df = pd.DataFrame(
         {"k": ["b", "a", "b", "a", "b"], "n": [1, 5, 3, 2, None], "x": ["p", "q", "r", "s", "t"]}
     )
-    assert _sections(format_dataframe_by(df, "k", columns="x", sort_by="n")) == [
+    assert _sections(_split(df, "k", columns="x", sort_by="n")) == [
         ("b", ["p", "r", "t"]),
         ("a", ["s", "q"]),
     ]
-    assert _sections(format_dataframe_by(df, "k", columns="x", sort_by="n", ascending=False)) == [
+    assert _sections(_split(df, "k", columns="x", sort_by="n", ascending=False)) == [
         ("b", ["r", "p", "t"]),
         ("a", ["q", "s"]),
     ]
@@ -568,55 +631,55 @@ def test_by_sort_by_sorts_each_table_and_keeps_group_order():
 
 def test_by_sort_by_several_columns_keeps_ties_in_order():
     df = pd.DataFrame({"k": ["a"] * 4, "m": [1, 0, 1, 0], "n": [0, 0, 0, 1], "x": list("pqrs")})
-    assert _sections(format_dataframe_by(df, "k", columns="x", sort_by=["m", "n"])) == [
+    assert _sections(_split(df, "k", columns="x", sort_by=["m", "n"])) == [
         ("a", ["q", "s", "p", "r"])
     ]
 
 
 def test_by_ascending_per_sort_column():
     df = pd.DataFrame({"k": ["a"] * 4, "m": [1, 2, 2, 1], "n": ["x", "y", "z", "w"]})
-    assert _sections(
-        format_dataframe_by(df, "k", columns="n", sort_by=["m", "n"], ascending=[False, True])
-    ) == [("a", ["y", "z", "w", "x"])]
+    assert _sections(_split(df, "k", columns="n", sort_by=["m", "n"], ascending=[False, True])) == [
+        ("a", ["y", "z", "w", "x"])
+    ]
 
 
 def test_by_head_and_tail_after_sorting():
     df = pd.DataFrame({"k": ["a", "a", "a", "b"], "n": [2, 3, 1, 9]})
-    top = format_dataframe_by(df, "k", sort_by="n", ascending=False, head=2)
+    top = _split(df, "k", sort_by="n", ascending=False, head=2)
     assert _sections(top) == [("a", ["3", "2"]), ("b", ["9"])]
     assert "Showing the first 2 of 3 rows." in top.to_html()
-    bottom = format_dataframe_by(df, "k", sort_by="n", tail=2)
+    bottom = _split(df, "k", sort_by="n", tail=2)
     assert _sections(bottom) == [("a", ["2", "3"]), ("b", ["9"])]
     assert "Showing the last 2 of 3 rows." in bottom.to_html()
 
 
 def test_by_head_and_tail_are_capped_by_max_rows():
     df = pd.DataFrame({"k": ["a"] * 4, "n": [1, 2, 3, 4]})
-    assert _sections(format_dataframe_by(df, "k", head=3, max_rows=2)) == [("a", ["1", "2"])]
-    assert _sections(format_dataframe_by(df, "k", tail=3, max_rows=2)) == [("a", ["3", "4"])]
+    assert _sections(_split(df, "k", head=3, max_rows=2)) == [("a", ["1", "2"])]
+    assert _sections(_split(df, "k", tail=3, max_rows=2)) == [("a", ["3", "4"])]
 
 
 def test_by_sort_by_incomparable_values_is_rejected():
     df = pd.DataFrame({"k": ["a", "a"], "n": pd.Series([1, "x"], dtype=object)})
     with pytest.raises(ValueError, match="cannot be compared"):
-        format_dataframe_by(df, "k", sort_by="n")
+        _split(df, "k", sort_by="n")
 
 
 def test_by_table_ids_are_unique():
     df = pd.DataFrame({"k": list(range(50)), "x": list(range(50))})
-    ids = re.findall(r'<table id="(T_[^"]+)"', format_dataframe_by(df, "k").to_html())
+    ids = re.findall(r'<table id="(T_[^"]+)"', _split(df, "k").to_html())
     assert len(ids) == len(set(ids)) == 50
 
 
 def test_by_no_rows_and_only_key_column():
-    assert format_dataframe_by(pd.DataFrame({"k": [], "x": []}), "k").to_html() == "<p>No rows.</p>"
-    assert [h for h, _ in _sections(format_dataframe_by(pd.DataFrame({"k": ["a"]}), "k"))] == ["a"]
+    assert _split(pd.DataFrame({"k": [], "x": []}), "k").to_html() == "<p>No rows.</p>"
+    assert [h for h, _ in _sections(_split(pd.DataFrame({"k": ["a"]}), "k"))] == ["a"]
 
 
 def test_by_does_not_modify_df():
     df = pd.DataFrame({"k": ["a", "b"], "x": [1, 2]})
     before = df.copy()
-    format_dataframe_by(df, "k")
+    _split(df, "k")
     pd.testing.assert_frame_equal(df, before)
 
 
@@ -646,7 +709,7 @@ def test_by_does_not_modify_df():
 )
 def test_by_rejects_invalid_arguments(df, args, kwargs):
     with pytest.raises(ValueError):
-        format_dataframe_by(df, *args, **kwargs)
+        _split(df, *args, **kwargs)
 
 
 def test_by_logs_one_summary_not_one_per_table():
@@ -656,13 +719,13 @@ def test_by_logs_one_summary_not_one_per_table():
     package_logger = logging.getLogger("security_notebook_tools")
     package_logger.addHandler(handler)
     try:
-        format_dataframe_by(pd.DataFrame({"k": list(range(20)), "x": list(range(20))}), "k")
+        _split(pd.DataFrame({"k": list(range(20)), "x": list(range(20))}), "k")
     finally:
         package_logger.removeHandler(handler)
     messages = [r.getMessage() for r in records if r.levelno >= logging.INFO]
     assert len(messages) == 2
-    assert messages[0].startswith("format_dataframe_by: started")
-    assert messages[1].startswith("format_dataframe_by: finished")
+    assert messages[0].startswith("display_dataframe_by: started")
+    assert messages[1].startswith("display_dataframe_by: finished")
     assert "tables=20" in messages[1]
 
 
@@ -708,7 +771,7 @@ def test_show_row_counts_without_a_shell_does_nothing(monkeypatch):
 def test_every_row_is_rendered_beyond_the_styler_cell_cap():
     df = pd.DataFrame({"a": range(100), "b": range(100)})
     with pd.option_context("styler.render.max_elements", 50):
-        html = format_dataframe(df, max_rows=None).to_html()
+        html = _styler(df, max_rows=None).to_html()
     assert html.count("<tr>") == 101
 
 
@@ -745,13 +808,13 @@ def test_circular_dynamic_value_does_not_fail():
 
 def test_split_keeps_literal_null_and_empty_text_apart_from_real_ones():
     df = pd.DataFrame({"k": ["(null)", None, "(empty)", ""], "v": [1, 2, 3, 4]})
-    result = format_dataframe_by(df, "k")
+    result = _split(df, "k")
     assert result.to_html().count("<table") == 4
     assert repr(result) == "SplitTables(4 tables)"
 
 
 def test_split_with_no_columns_shows_only_row_counts():
     df = pd.DataFrame({"k": ["a", "a"], "v": [1, 2]})
-    html = format_dataframe_by(df, "k", columns=[]).to_html()
+    html = _split(df, "k", columns=[]).to_html()
     assert "2 rows" in html
     assert "<td" not in html

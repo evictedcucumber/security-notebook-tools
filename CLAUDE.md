@@ -18,8 +18,8 @@ Version 14.5.0. MIT licence.
   queries may only read Analytics-plan tables. They fail closed; treat any loosening as a
   security change and add a regression test for every bypass.
 - Public API is only what `__init__.py` lists in `__all__`: `exec_query`, `exec_query_file`,
-  `exec_query_runs`, `exec_batch_query`, `compare_performance`, `format_dataframe`,
-  `format_dataframe_by`, `render_dataframe`, `pivot_dataframe`, `merge_dataframe`,
+  `exec_query_runs`, `exec_batch_query`, `compare_performance`, `display_dataframe`,
+  `display_dataframe_by`, `render_dataframe`, `pivot_dataframe`, `merge_dataframe`,
   `transpose_dataframe`, `clear_cache`
   (plus `__version__`).
   `tests/test_query.py::test_public_surface` pins it; changing the API means

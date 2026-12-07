@@ -28,8 +28,9 @@ Public API:
 * ``exec_batch_query``: run KQL once per time window and merge the results.
 * ``compare_performance``: compare the query profiles of two or more queries (each one result or
   a list of runs: median and spread) side by side, with optional ``labels``.
-* ``format_dataframe``: display a result with values formatted by their KQL type.
-* ``format_dataframe_by``: display one headed, formatted table per distinct value of a column.
+* ``display_dataframe``: show a result as a table with values formatted by their KQL type;
+  ``title=`` adds a heading above it.
+* ``display_dataframe_by``: show one headed, formatted table per distinct value of a column.
 * ``merge_dataframe``: group a DataFrame (or several) by key columns and aggregate columns.
 * ``pivot_dataframe``: pivot a result into one row per key and one column per value of another.
 * ``transpose_dataframe``: swap the rows and columns of a result, without aggregating.
@@ -43,7 +44,7 @@ the project root (see ``security_notebook_tools._log`` for the levels), and so a
 above from the ``azure`` SDK loggers; nothing is printed to the cell by default. Every line is
 redacted: KQL text, result values, environment variable values, tokens and URL query strings are
 never written. Gitignore the file. ``exec_query``, ``exec_query_file``, ``exec_query_runs``,
-``exec_batch_query``, ``format_dataframe``, ``format_dataframe_by``, ``merge_dataframe``,
+``exec_batch_query``, ``display_dataframe``, ``display_dataframe_by``, ``merge_dataframe``,
 ``pivot_dataframe``, ``transpose_dataframe``,
 ``render_dataframe`` and ``compare_performance`` take ``debug=True``: for that call, and
 everything it calls, the records at DEBUG and above are also printed to the cell's output,
@@ -66,7 +67,7 @@ Use ``help(function)`` for details. Submodules are private and may change.
 
 from ._batch import exec_batch_query
 from ._compare import compare_performance
-from ._format import format_dataframe, format_dataframe_by, show_row_counts
+from ._format import display_dataframe, display_dataframe_by, show_row_counts
 from ._merge import merge_dataframe
 from ._pivot import pivot_dataframe
 from ._query import clear_cache, exec_query, exec_query_file, exec_query_runs
@@ -81,12 +82,12 @@ del show_row_counts
 __all__ = [
     "clear_cache",
     "compare_performance",
+    "display_dataframe",
+    "display_dataframe_by",
     "exec_batch_query",
     "exec_query",
     "exec_query_file",
     "exec_query_runs",
-    "format_dataframe",
-    "format_dataframe_by",
     "merge_dataframe",
     "pivot_dataframe",
     "render_dataframe",

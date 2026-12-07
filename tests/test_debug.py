@@ -59,9 +59,9 @@ def test_package_logger_is_debug_but_the_file_handler_is_info():
     assert _log.cell_handler.level == logging.DEBUG
 
 
-def test_nothing_is_printed_by_default(sentinel, capsys):
+def test_nothing_is_printed_by_default(sentinel, capsys, displayed):
     df = snt.exec_query("T")
-    snt.format_dataframe(df)
+    snt.display_dataframe(df)
     snt.pivot_dataframe(df, "a", "b")
     snt.exec_batch_query(FILTER, D0, _days(3), max_workers=2)
     snt.exec_query("T", debug=False)
@@ -102,11 +102,11 @@ def test_debug_output_after_a_warm_cache_shows_the_reuse(sentinel, capsys):
     assert " INFO security_notebook_tools.query: Returning cached result" in text
 
 
-def test_format_and_pivot_print_with_debug(capsys):
+def test_display_and_pivot_print_with_debug(capsys, displayed):
     df = pd.DataFrame({"a": ["x", "y"], "b": ["p", "q"]})
-    snt.format_dataframe(df, debug=True)
+    snt.display_dataframe(df, debug=True)
     out = capsys.readouterr().out
-    assert " INFO security_notebook_tools.format: format_dataframe: started " in out
+    assert " INFO security_notebook_tools.format: display_dataframe: started " in out
     assert "pandas Styler: calling" in out
     snt.pivot_dataframe(df, "a", "b", debug=True)
     out = capsys.readouterr().out
@@ -311,10 +311,10 @@ def test_a_plain_thread_started_inside_a_scope_is_not_in_it(capsys):
 # --- never in the file --------------------------------------------------------------------------
 
 
-def test_debug_records_never_reach_the_log_file(sentinel, _log_file, capsys):
+def test_debug_records_never_reach_the_log_file(sentinel, _log_file, capsys, displayed):
     snt.exec_query("T", debug=True)
     snt.exec_batch_query(FILTER, D0, _days(4), max_workers=2, debug=True)
-    snt.format_dataframe(pd.DataFrame({"a": [1]}), debug=True)
+    snt.display_dataframe(pd.DataFrame({"a": [1]}), debug=True)
     shown = capsys.readouterr().out
     assert " DEBUG " in shown
     text = _log_file.read_text(encoding="utf-8")

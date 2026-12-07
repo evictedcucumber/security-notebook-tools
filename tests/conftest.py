@@ -1,6 +1,8 @@
 import json
 import logging
 import os
+import sys
+import types
 
 import pytest
 
@@ -84,3 +86,18 @@ def _propagate_package_logs():
     pkg.propagate = True
     yield
     pkg.propagate = before
+
+
+@pytest.fixture
+def displayed(monkeypatch):
+    """Fake a running IPython kernel and return the list of objects passed to ``display``."""
+    shown = []
+    ipython = types.ModuleType("IPython")
+    ipython.get_ipython = lambda: object()
+    ipython_display = types.ModuleType("IPython.display")
+    ipython_display.display = shown.append
+    ipython_display.shown = shown
+    ipython.display = ipython_display
+    monkeypatch.setitem(sys.modules, "IPython", ipython)
+    monkeypatch.setitem(sys.modules, "IPython.display", ipython_display)
+    return shown

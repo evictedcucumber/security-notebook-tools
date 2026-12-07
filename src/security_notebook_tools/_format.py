@@ -1,8 +1,8 @@
 """Notebook display formatting for query results.
 
-``exec_query`` records each column's KQL type in ``df.attrs["kql_types"]``; :func:`format_dataframe`
-uses it to render values the way Kusto returns them, falling back to the column's dtype and
-values for columns it has no type for.
+``exec_query`` records each column's KQL type in ``df.attrs["kql_types"]``;
+:func:`display_dataframe` uses it to show values the way Kusto returns them, falling back to the
+column's dtype and values for columns it has no type for.
 """
 
 from __future__ import annotations
@@ -25,7 +25,9 @@ import pandas as pd
 from pandas.io.formats.style import Styler
 
 from ._errors import public_call
+from ._exceptions import ConfigurationError
 from ._log import dependency_call
+from ._profile import _in_ipython
 
 logger = logging.getLogger("security_notebook_tools.format")
 
@@ -267,6 +269,17 @@ def _check_format_args(df: Any, max_rows: Any, debug: Any) -> None:
     _check_row_limit("max_rows", max_rows)
 
 
+def _display(name: str, item: Any) -> None:
+    """Show ``item`` in the cell output, or raise ``ConfigurationError`` outside IPython."""
+    if not _in_ipython():
+        raise ConfigurationError(
+            f"{name} needs a running IPython kernel, such as a Jupyter notebook."
+        )
+    from IPython.display import display
+
+    display(item)
+
+
 def _row_count(rows: int) -> str:
     """Return the row count as shown above a table, such as ``1,234 rows``."""
     return f"{rows:,} row{'' if rows == 1 else 's'}"
@@ -290,7 +303,7 @@ def _style_dataframe(
     from_end: bool = False,
     log_level: int = logging.INFO,
 ) -> Styler:
-    """Build the ``Styler`` for validated arguments; see :func:`format_dataframe`.
+    """Build the ``Styler`` for validated arguments; see :func:`display_dataframe`.
 
     ``from_end`` shows the last ``max_rows`` rows instead of the first.
     """
@@ -355,13 +368,17 @@ def _style_dataframe(
     return styler
 
 
-def format_dataframe(
+def display_dataframe(
     df: pd.DataFrame,
     *,
+    title: str | None = None,
     max_rows: int | None = DEFAULT_MAX_ROWS,
     debug: bool = False,
-) -> Styler:
-    """Format a query result for display in a notebook.
+) -> None:
+    """Show a query result as a formatted table in the notebook cell's output.
+
+    The table is shown wherever the call is in the cell, so there is no need to wrap it in
+    ``display``; call it several times or in a loop to show several tables.
 
     Values are shown the way Kusto returns them, by each column's KQL type: ``long`` and
     ``int`` as integers (also when nulls made pandas store them as floats), ``real`` as the
@@ -389,8 +406,10 @@ def format_dataframe(
     ``reset_index``) or it is cut off by ``max_rows``.
 
     Args:
-        df: The DataFrame to format, usually the result of :func:`exec_query`. It is not
+        df: The DataFrame to show, usually the result of :func:`exec_query`. It is not
             modified.
+        title: A heading shown above the table, like those of :func:`display_dataframe_by`. It
+            is HTML-escaped. Default none; ``""`` also shows no heading.
         max_rows: Show at most this many rows (default 1000), with the caption giving the total;
             ``None`` shows every row. Rendering very large tables can make a notebook slow:
             pandas' cap of 262,144 cells (``styler.render.max_elements``) is lifted for the
@@ -401,38 +420,43 @@ def format_dataframe(
             with debug output). See the
             logging section of the README.
 
-    Returns:
-        A pandas ``Styler``. Jupyter renders it as an HTML table when it is the last
-        expression in a cell; chain further ``Styler`` methods on it if you like.
-
     Raises:
-        ValueError: ``df`` is not a DataFrame, ``debug`` is not a bool, or ``max_rows`` is not a
-            positive integer or ``None``.
+        ValueError: ``df`` is not a DataFrame, ``title`` is not a string, ``debug`` is not a bool,
+            or ``max_rows`` is not a positive integer or ``None``.
+        ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
 
     Example:
-        >>> from security_notebook_tools import exec_query, format_dataframe
+        >>> from security_notebook_tools import display_dataframe, exec_query
         >>> df = exec_query("SigninLogs | take 100")
-        >>> format_dataframe(df)
-        >>> format_dataframe(df, max_rows=None)  # every row
+        >>> display_dataframe(df)
+        >>> display_dataframe(df, title="Recent sign-ins")
+        >>> display_dataframe(df, max_rows=None)  # every row
     """
     shape = getattr(df, "shape", None)
     with public_call(
         logger,
-        "format_dataframe",
-        rejected=(ValueError,),
+        "display_dataframe",
+        rejected=(ValueError, ConfigurationError),
         debug=debug,
         rows=shape[0] if shape else None,
         columns=shape[1] if shape else None,
         max_rows=max_rows,
     ) as call:
         _check_format_args(df, max_rows, debug)
+        if title is not None and not isinstance(title, str):
+            raise ValueError(f"title must be a string, got {type(title).__name__}.")
         styler = _style_dataframe(df, max_rows)
         call.update(shown_rows=len(styler.data))
-        return styler
+        if title:
+            with dependency_call(logger, "pandas Styler to_html", level=logging.DEBUG):
+                table = styler.to_html()
+            _display("display_dataframe", SplitTables(f"<h3>{html.escape(title)}</h3>{table}", 1))
+        else:
+            _display("display_dataframe", styler)
 
 
 class SplitTables:
-    """The tables of :func:`format_dataframe_by`, rendered by Jupyter as one cell output."""
+    """The tables of :func:`display_dataframe_by`, rendered by Jupyter as one cell output."""
 
     def __init__(self, html_text: str, tables: int = 0) -> None:
         """Hold the already escaped HTML of the headings and ``tables`` tables."""
@@ -471,7 +495,7 @@ def _shown_positions(names: list[Any], key: Any, columns: Any) -> list[int]:
     return [names.index(name) for name in _named_columns(names, "columns", columns)]
 
 
-def format_dataframe_by(
+def display_dataframe_by(
     df: pd.DataFrame,
     key: Any,
     *,
@@ -482,16 +506,19 @@ def format_dataframe_by(
     tail: int | None = None,
     max_rows: int | None = DEFAULT_MAX_ROWS,
     debug: bool = False,
-) -> SplitTables:
+) -> None:
     """Show one headed, formatted table per distinct value of a column, in one cell output.
 
+    The tables are shown wherever the call is in the cell, as by :func:`display_dataframe`.
+
     Each heading is the value, rendered like a cell of its KQL type. Each table holds that value's
-    rows without the ``key`` column, formatted as by :func:`format_dataframe`. Values appear in
+    rows without the ``key`` column, formatted as by :func:`display_dataframe`. Values appear in
     order of first appearance, so a query's ``order by`` decides the order; row order is kept
     unless ``sort_by`` is given. Rows with a null ``key`` are grouped under ``(null)`` and empty
     strings under ``(empty)``, so no row is dropped; a value that is literally the text ``(null)``
     or ``(empty)`` is a group of its own with the same heading. Headings are HTML-escaped. With
-    ``columns=[]`` each table has no columns, only its row count.
+    ``columns=[]`` each table has no columns, only its row count. A ``df`` with no rows shows
+    ``No rows.``.
 
     Args:
         df: The DataFrame to split, usually the result of :func:`exec_query`. It is not modified.
@@ -513,31 +540,27 @@ def format_dataframe_by(
             with debug output). See the
             logging section of the README.
 
-    Returns:
-        An object Jupyter renders as the headings and tables when it is the last expression in a
-        cell (elsewhere, pass it to ``display``). ``to_html()`` returns the HTML. A ``df`` with no
-        rows renders as ``No rows.``.
-
     Raises:
         ValueError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` or ``sort_by``
             does not name exactly one column, a name in ``columns`` or ``sort_by`` is repeated,
             the ``sort_by`` values cannot be compared, ``ascending`` is not a bool or one bool
             per ``sort_by`` column, ``debug`` is not a bool, ``head``, ``tail`` or ``max_rows``
             is not a positive integer or ``None``, or both ``head`` and ``tail`` are given.
+        ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
 
     Example:
         >>> df = exec_query(
         ...     "SigninLogs | summarize n = count() by ResultType, UserPrincipalName"
         ... )
-        >>> format_dataframe_by(df, "ResultType")
-        >>> format_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
-        >>> format_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
+        >>> display_dataframe_by(df, "ResultType")
+        >>> display_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
+        >>> display_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
     """
     shape = getattr(df, "shape", None)
     with public_call(
         logger,
-        "format_dataframe_by",
-        rejected=(ValueError,),
+        "display_dataframe_by",
+        rejected=(ValueError, ConfigurationError),
         debug=debug,
         rows=shape[0] if shape else None,
         columns=shape[1] if shape else None,
@@ -603,7 +626,9 @@ def format_dataframe_by(
             ):
                 parts.append(f"<h3>{heading}</h3>{styler.to_html()}")
         call.update(tables=len(groups))
-        return SplitTables("".join(parts) or "<p>No rows.</p>", len(groups))
+        _display(
+            "display_dataframe_by", SplitTables("".join(parts) or "<p>No rows.</p>", len(groups))
+        )
 
 
 def _html_with_row_count(df: pd.DataFrame) -> str | None:

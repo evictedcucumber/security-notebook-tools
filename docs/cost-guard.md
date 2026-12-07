@@ -37,7 +37,7 @@ What the package refuses to do, and what it trusts.
   non-blank without control characters.
 - **Every call is logged.** INFO and above always go to `notebooks.log`, redacted, with KQL as a
   fingerprint rather than text (see [logging.md](logging.md)). Keep the file out of version control.
-- **Output is escaped.** `format_dataframe` and `format_dataframe_by` HTML-escape cell values,
+- **Output is escaped.** `display_dataframe` and `display_dataframe_by` HTML-escape cell values,
   headings, column headers (all `MultiIndex` levels), index labels and index and column names, because telemetry can control
   them (for example a value that becomes a header through `pivot_dataframe`). `notebooks.log`
   shows control and bidirectional override characters as escapes, and is set to 0600.

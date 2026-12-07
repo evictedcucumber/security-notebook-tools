@@ -3,7 +3,7 @@ import re
 import pandas as pd
 import pytest
 
-from security_notebook_tools import format_dataframe, pivot_dataframe
+from security_notebook_tools import display_dataframe, pivot_dataframe
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import KQL_TYPES_ATTR, PIVOT_TOTALS_ATTR
 
@@ -240,9 +240,10 @@ def test_total_collides_with_key():
 
 @pytest.mark.parametrize("totals", [False, True])
 @pytest.mark.parametrize("values", [None, "Bytes", ["Bytes"]])
-def test_renders_through_format_dataframe(df, totals, values):
+def test_renders_through_display_dataframe(df, totals, values, displayed):
     out = pivot_dataframe(df, "User", "Result", values, totals=totals)
-    html = format_dataframe(out).to_html()
+    display_dataframe(out)
+    html = displayed[-1].to_html()
     assert "<table" in html
     assert re.search(r"<td[^>]*>a</td>", html)
 

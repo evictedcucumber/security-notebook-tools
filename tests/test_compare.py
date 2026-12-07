@@ -364,7 +364,7 @@ def test_index_labels_are_html_escaped():
     assert "a&amp;b" in html
 
 
-def test_uses_format_dataframe_table_styles():
+def test_uses_display_dataframe_table_styles():
     styler = compare_performance(*_pair_frames())
     selectors = [style["selector"] for style in styler.table_styles]
     assert selectors[: len(_TABLE_STYLES)] == [style["selector"] for style in _TABLE_STYLES]

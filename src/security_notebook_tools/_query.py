@@ -880,7 +880,7 @@ def exec_query(
     Returns:
         The first result table as a DataFrame, or an empty DataFrame if the query returned no
         tables. Sentinel datetime columns are UTC-aware. ``df.attrs["kql_types"]`` maps each
-        column to its KQL type (``"long"``, ``"dynamic"`` ...), which ``format_dataframe`` uses.
+        column to its KQL type (``"long"``, ``"dynamic"`` ...), which ``display_dataframe`` uses.
         If the query ends in ``| render <charttype> [with (...)]``, ``df.attrs["visualization"]``
         is a dict of the render spec (and absent otherwise) for ``render_dataframe``: the key
         ``"visualization"`` is the lower-case chart type and, when the render sets them,

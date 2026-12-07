@@ -52,9 +52,9 @@ def pivot_dataframe(
     of the ``index`` columns and the aggregated type of the cells (``count``/``nunique`` are
     ``long``, ``mean``/``median``/``std``/``var`` are ``real``, ``sum``/``min``/``max``/``first``/
     ``last`` keep the value's type; unknown for a callable), so it goes straight into
-    ``format_dataframe``. With ``totals`` its ``pivot_totals`` attr records which column(s) and
+    ``display_dataframe``. With ``totals`` its ``pivot_totals`` attr records which column(s) and
     row are totals (``{"columns": [...], "row": <index label or None>, "label_column": <first
-    index column>}``), so ``format_dataframe`` sets them apart from rows or columns that merely
+    index column>}``), so ``display_dataframe`` sets them apart from rows or columns that merely
     hold the text ``"Total"``. ``df`` is not modified.
 
     Args:
@@ -92,11 +92,11 @@ def pivot_dataframe(
 
     Example:
         >>> df = exec_query("SigninLogs | project UserPrincipalName, ResultType, Duration")
-        >>> format_dataframe(pivot_dataframe(df, "UserPrincipalName", "ResultType"))
+        >>> display_dataframe(pivot_dataframe(df, "UserPrincipalName", "ResultType"))
         >>> by_user = pivot_dataframe(
         ...     df, "UserPrincipalName", "ResultType", "Duration", agg_func="mean", totals=True
         ... )
-        >>> format_dataframe(by_user)
+        >>> display_dataframe(by_user)
     """
     shape = getattr(df, "shape", None)
     with public_call(

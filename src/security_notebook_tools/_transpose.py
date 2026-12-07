@@ -50,7 +50,7 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
 
     Example:
         >>> df = exec_query("SigninLogs | take 2")
-        >>> format_dataframe(transpose_dataframe(df))  # one row per field
+        >>> display_dataframe(transpose_dataframe(df))  # one row per field
         >>> counts = exec_query("SigninLogs | summarize n = count() by UserPrincipalName")
         >>> transpose_dataframe(counts.set_index("UserPrincipalName"))  # one column per user
     """

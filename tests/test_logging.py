@@ -372,15 +372,15 @@ def test_batch_never_logs_kql(sentinel, caplog, backoff):
         assert leak not in caplog.text
 
 
-# --- format_dataframe, pivot_dataframe -----------------------------------------------------------
+# --- display_dataframe, pivot_dataframe -----------------------------------------------------------
 
 
-def test_format_dataframe_logs_entry_and_summary(caplog):
-    snt.format_dataframe(pd.DataFrame({"a": [1, 2, 3]}), max_rows=2)
+def test_display_dataframe_logs_entry_and_summary(caplog, displayed):
+    snt.display_dataframe(pd.DataFrame({"a": [1, 2, 3]}), max_rows=2)
     text = _text(caplog, "format")
-    assert "format_dataframe: started rows=3 columns=1 max_rows=2" in text
+    assert "display_dataframe: started rows=3 columns=1 max_rows=2" in text
     assert "pandas Styler: done in" in text
-    assert "format_dataframe: finished in" in text
+    assert "display_dataframe: finished in" in text
     assert "shown_rows=2" in text
     assert not _at_least(caplog, logging.WARNING)
 
@@ -392,18 +392,18 @@ def test_format_dataframe_logs_entry_and_summary(caplog):
         ({"max_rows": -1}, ValueError),
     ],
 )
-def test_format_dataframe_rejections_are_one_warning(caplog, kwargs, error):
+def test_display_dataframe_rejections_are_one_warning(caplog, kwargs, error):
     with pytest.raises(error):
-        snt.format_dataframe(pd.DataFrame({"a": [1]}), **kwargs)
+        snt.display_dataframe(pd.DataFrame({"a": [1]}), **kwargs)
     record = _only(_at_least(caplog, logging.WARNING))
     assert (record.levelno, record.name) == (logging.WARNING, "security_notebook_tools.format")
-    assert "format_dataframe: rejected" in record.getMessage()
+    assert "display_dataframe: rejected" in record.getMessage()
 
 
-def test_format_dataframe_never_logs_values(caplog):
+def test_display_dataframe_never_logs_values(caplog, displayed):
     caplog.set_level(logging.DEBUG, logger="security_notebook_tools")
     df = pd.DataFrame({"user": ["bob.smith@contoso.com"], "ip": ["203.0.113.77"]})
-    snt.format_dataframe(df)
+    snt.display_dataframe(df)
     for leak in ("bob.smith", "203.0.113.77"):
         assert leak not in caplog.text
 

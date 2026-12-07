@@ -8,8 +8,8 @@ from security_notebook_tools import (
     exec_query_file,
     exec_query_runs,
     exec_batch_query,
-    format_dataframe,
-    format_dataframe_by,
+    display_dataframe,
+    display_dataframe_by,
     pivot_dataframe,
     merge_dataframe,
     transpose_dataframe,
@@ -155,7 +155,7 @@ silently cut a longer lookback in a `let` (such as `ago(14d)`) to one day.
 
 The first result table as a `pandas.DataFrame`, or an empty DataFrame if the query returned no
 tables. Sentinel datetime columns are UTC-aware. `df.attrs["kql_types"]` maps each column name
-to its lowercase KQL type (`"long"`, `"dynamic"` ...), which `format_dataframe` uses.
+to its lowercase KQL type (`"long"`, `"dynamic"` ...), which `display_dataframe` uses.
 `df.attrs["partial"]` is always a bool: True if Sentinel returned only a partial result (a warning
 is issued on every partial query, attributed to the caller's line, and the data received is returned, so the frame may be incomplete), False otherwise,
 including on ADX. A partial result is never cached. Nested `dynamic` values (dicts and lists) are
@@ -638,22 +638,23 @@ Once the package is imported in a notebook, `display(df)` (or `df` as the last e
 cell) shows the row count, such as `1,234 rows`, above the table. This applies to every
 `pandas.DataFrame` in the kernel, not only query results; outside IPython nothing changes. The package does this by replacing the HTML formatter that IPython
 has registered for `pandas.DataFrame`.
-`format_dataframe` and each table of `format_dataframe_by` show the count as a caption above the
+`display_dataframe` and each table of `display_dataframe_by` show the count as a caption above the
 table, or `Showing the first N of M rows.` when `max_rows` cuts it.
 
-## format_dataframe
+## display_dataframe
 
 ```python
-format_dataframe(
+display_dataframe(
     df: pandas.DataFrame,
     *,
+    title: str | None = None,
     max_rows: int | None = 1000,
     debug: bool = False,
-) -> pandas.io.formats.style.Styler
+) -> None
 ```
 
-Format a query result for display in a notebook. Jupyter renders the returned `Styler` as an
-HTML table when it is the last expression in a cell. Values are shown the way Kusto returns
+Show a query result as a formatted HTML table in the notebook cell's output, wherever the call is
+in the cell, so there is no need to wrap it in `display`. Values are shown the way Kusto returns
 them, by each column's KQL type from `df.attrs["kql_types"]` (set by `exec_query`):
 
 - `long` and `int` as integers, also when nulls made pandas store them as floats.
@@ -683,28 +684,31 @@ grouped, and a `real` shown in exponent form (`1e+20`) is left as it is.
 
 | Name | Description |
 | --- | --- |
-| `df` | The DataFrame to format, usually the result of `exec_query`. |
+| `df` | The DataFrame to show, usually the result of `exec_query`. |
+| `title` | A heading shown above the table, like those of `display_dataframe_by`. It is HTML-escaped. Default none; `""` also shows no heading. |
 | `max_rows` | Show at most this many rows (default 1000), with a caption giving the total. `None` shows every row. Rendering very large tables can make a notebook slow. |
 | `debug` | If true, also print this call's log records, at DEBUG and above, to the notebook cell's output while it runs. Default false. The lines are printed unredacted (debug output is not written to the file; be careful when sharing a notebook saved with debug output). See [Debug output](logging.md#debug-output-in-the-cell). |
 
-`max_rows` and `debug` are keyword-only. `ValueError` is raised if `df` is not a DataFrame, `debug` is not a bool, or `max_rows` is not a
-positive integer or `None`.
+`title`, `max_rows` and `debug` are keyword-only. `ValueError` is raised if `df` is not a DataFrame, `title` is not a string, `debug` is not a bool, or `max_rows` is not a
+positive integer or `None`. `ConfigurationError` is raised if no IPython kernel (such as a Jupyter
+notebook) is running.
 
 ```python
-from security_notebook_tools import exec_query, format_dataframe
+from security_notebook_tools import display_dataframe, exec_query
 
 df = exec_query("SigninLogs | take 100")
-format_dataframe(df)  # at most 1000 rows, with a caption
-format_dataframe(df, max_rows=None)  # every row
+display_dataframe(df)  # at most 1000 rows, with a caption
+display_dataframe(df, title="Recent sign-ins")  # with a heading above the table
+display_dataframe(df, max_rows=None)  # every row
 ```
 
 Every cell is rendered: pandas' Styler element cap (`styler.render.max_elements`) is lifted for
-the returned table.
+the table.
 
-## format_dataframe_by
+## display_dataframe_by
 
 ```python
-format_dataframe_by(
+display_dataframe_by(
     df: pandas.DataFrame,
     key,
     *,
@@ -715,18 +719,17 @@ format_dataframe_by(
     tail: int | None = None,
     max_rows: int | None = 1000,
     debug: bool = False,
-) -> SplitTables
+) -> None
 ```
 
-Show one headed, formatted table per distinct value of a column, in one notebook cell output.
-Jupyter renders the returned object when it is the last expression in a cell; elsewhere, pass it
-to `display`. `to_html()` returns the HTML.
+Show one headed, formatted table per distinct value of a column, in one notebook cell output,
+wherever the call is in the cell.
 
 Each heading is the value, rendered like a cell of its KQL type and HTML-escaped. Each table holds
-that value's rows without the `key` column, formatted as by `format_dataframe`. Values appear in
+that value's rows without the `key` column, formatted as by `display_dataframe`. Values appear in
 order of first appearance, so a query's `order by` decides the order, and row order is kept
 unless `sort_by` is given. Rows with a null `key` are grouped under `(null)` and empty strings
-under `(empty)`, so no row is dropped. A `df` with no rows renders as `No rows.`. The DataFrame
+under `(empty)`, so no row is dropped. A `df` with no rows shows `No rows.`. The DataFrame
 is not modified.
 
 | Name | Description |
@@ -739,24 +742,25 @@ is not modified.
 | `head` | Show only the first this many rows of each table, after sorting, with a caption giving that table's total. `None` (default) shows up to `max_rows`. |
 | `tail` | As `head`, but the last rows. |
 | `max_rows` | Show at most this many rows per table (default 1000), with a caption giving that table's total. `None` shows every row. |
-| `debug` | Same as for [`format_dataframe`](#format_dataframe). |
+| `debug` | Same as for [`display_dataframe`](#display_dataframe). |
 
 Every argument after `key` is keyword-only. `ValueError` is raised if `df` is not a DataFrame,
 `key` or a name in `columns` or `sort_by` does not name exactly one column, a name in `columns`
 or `sort_by` is repeated, the `sort_by` values cannot be compared, `ascending` is not a bool or
 one bool per `sort_by` column, `debug` is not a bool, `head`, `tail` or `max_rows` is not a
-positive integer or `None`, or both `head` and `tail` are given.
+positive integer or `None`, or both `head` and `tail` are given. `ConfigurationError` is raised
+if no IPython kernel is running.
 
 ```python
-from security_notebook_tools import exec_query, format_dataframe_by
+from security_notebook_tools import display_dataframe_by, exec_query
 
 df = exec_query("SigninLogs | summarize n = count() by ResultType, UserPrincipalName")
-format_dataframe_by(df, "ResultType")
-format_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
+display_dataframe_by(df, "ResultType")
+display_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
 # the 10 users with the most sign-ins for each ResultType
-format_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
+display_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
 # most sign-ins first, ties by user name
-format_dataframe_by(df, "ResultType", sort_by=["n", "UserPrincipalName"], ascending=[False, True])
+display_dataframe_by(df, "ResultType", sort_by=["n", "UserPrincipalName"], ascending=[False, True])
 ```
 
 ## render_dataframe
@@ -884,9 +888,9 @@ for a null key, several `columns` joined with `_`, and prefixed `<value>_` when 
 `kql_types` carry the `index` columns' original types and the cells' aggregated type (`count` and
 `nunique` are `long`, `mean`, `median`, `std` and `var` are `real`, `sum`, `min`, `max`, `first`
 and `last` keep the value's type, and a callable is left untyped), so it goes straight into
-`format_dataframe`. With `totals=True`, `df.attrs["pivot_totals"]` records the total columns, the
+`display_dataframe`. With `totals=True`, `df.attrs["pivot_totals"]` records the total columns, the
 total row's index label (`None` if there are no rows) and the column holding its `Total` label,
-as `{"columns": [...], "row": ..., "label_column": ...}`; `format_dataframe` uses it to make the
+as `{"columns": [...], "row": ..., "label_column": ...}`; `display_dataframe` uses it to make the
 totals stand out. `df` is not modified, and a `df` with no rows gives just the `index` columns
 (and `Total` if requested). If `df` has `attrs["partial"]` or `attrs["partial_windows"]`, they are
 copied to the result, so a pivot of a partial result stays marked.
@@ -911,11 +915,11 @@ copied to the result, so a pivot of a partial result stays marked.
 collide; or if pandas cannot aggregate.
 
 ```python
-from security_notebook_tools import exec_query, format_dataframe, pivot_dataframe
+from security_notebook_tools import exec_query, display_dataframe, pivot_dataframe
 
 df = exec_query("SigninLogs | project UserPrincipalName, ResultType, AppDisplayName")
-format_dataframe(pivot_dataframe(df, "UserPrincipalName", "ResultType"))  # sign-in counts
-format_dataframe(
+display_dataframe(pivot_dataframe(df, "UserPrincipalName", "ResultType"))  # sign-in counts
+display_dataframe(
     pivot_dataframe(df, "UserPrincipalName", "ResultType", "AppDisplayName", agg_func="nunique")
 )  # distinct apps per user and result
 ```
@@ -1012,10 +1016,10 @@ rows gives just the `Column` column.
 if `debug` is not a bool, or if two index labels give the same column name or one gives `Column`.
 
 ```python
-from security_notebook_tools import exec_query, format_dataframe, transpose_dataframe
+from security_notebook_tools import exec_query, display_dataframe, transpose_dataframe
 
 df = exec_query("SigninLogs | take 2")
-format_dataframe(transpose_dataframe(df))  # one row per field
+display_dataframe(transpose_dataframe(df))  # one row per field
 counts = exec_query("SigninLogs | summarize n = count() by UserPrincipalName")
 transpose_dataframe(counts.set_index("UserPrincipalName"))  # one column per user
 ```
@@ -1051,7 +1055,7 @@ medianed with the other runs. The frames are not modified.
 ### Returns
 
 A pandas `Styler` with the caption "Query performance comparison", styled like
-[`format_dataframe`](#format_dataframe) (right-aligned numbers, borders, zebra rows, escaped
+[`display_dataframe`](#display_dataframe) (right-aligned numbers, borders, zebra rows, escaped
 headers). Its `.data` is the numeric DataFrame: a (Section, Metric) row index and, per query, a `(label, Value)`
 column (the median). A query given as two or more runs also has `(label, Spread)`: max minus min
 across the runs, as a percent of the median, or in percentage points for cache hit rates (NaN with

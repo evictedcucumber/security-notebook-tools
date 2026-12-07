@@ -206,7 +206,7 @@ def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str)
 def _table_to_df(table: LogsTable) -> pd.DataFrame:
     """Convert a result table to a DataFrame, parsing datetime columns as UTC.
 
-    Each column's KQL type is recorded in ``df.attrs["kql_types"]`` for :func:`format_dataframe`.
+    Each column's KQL type is recorded in ``df.attrs["kql_types"]`` for :func:`display_dataframe`.
     """
     df = pd.DataFrame([list(row) for row in table.rows], columns=list(table.columns))
     kql_types = {}

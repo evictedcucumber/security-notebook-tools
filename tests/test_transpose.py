@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from security_notebook_tools import format_dataframe, transpose_dataframe
+from security_notebook_tools import display_dataframe, transpose_dataframe
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import KQL_TYPES_ATTR
 
@@ -66,9 +66,10 @@ def test_repeated_source_column_names():
     assert transpose_dataframe(df).to_numpy().tolist() == [["a", 1], ["a", 2]]
 
 
-def test_result_formats():
+def test_result_formats(displayed):
     df = pd.DataFrame({"a<b>": ["x"], "n": [None]})
-    html = format_dataframe(transpose_dataframe(df)).to_html()
+    display_dataframe(transpose_dataframe(df))
+    html = displayed[-1].to_html()
     assert "a&lt;b&gt;" in html
 
 

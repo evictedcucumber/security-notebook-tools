@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- `format_dataframe` and `format_dataframe_by` are replaced by `display_dataframe` and
+  `display_dataframe_by`, which show the table in the cell output themselves, wherever the call
+  is in the cell, and return `None`. Replace `display(format_dataframe(df))`, or a trailing
+  `format_dataframe(df)`, with `display_dataframe(df)`. They raise `ConfigurationError` when no
+  IPython kernel is running.
+
+### Added
+
+- `display_dataframe` takes `title=`, a heading shown above the table like those of
+  `display_dataframe_by`.
+
 ## 14.5.0 - 2026-12-05
 
 ### Added
