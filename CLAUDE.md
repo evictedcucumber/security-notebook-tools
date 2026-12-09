@@ -59,12 +59,14 @@ Flakes only see git-tracked files; `git add` new files before relying on `nix de
   `functools.lru_cache` functions in `_query.py` (on by default, `cache=False` per call).
   `clear_cache()` resets all of them; `tests/conftest.py` calls it around every test. A new
   cache must be cleared by `clear_cache()` too.
-- Docstrings are the source of truth for behaviour; keep README and docs in line with them.
+- The code is the source of truth for behaviour; keep docstrings, README and docs in line with it.
 
 ## Keeping docs in sync
 
-When the public API changes, update in the same change: `README.md`, `docs/api.md`,
-the `__init__.py` module docstring, and `CHANGELOG.md`. Do not commit unless asked; the release
+Each fact lives in one place: function details in its docstring (`help()`), and `docs/` only for
+what docstrings can't cover. When the public API changes, update in the same change the affected
+docstrings and `CHANGELOG.md`, and any README or `docs/` line it makes wrong. Do not commit
+unless asked; the release
 commit before a merge into `main` is part of a merge you were asked for (see Versioning).
 
 ## Versioning
@@ -87,7 +89,7 @@ the same commit (`chore(release): bump version to X.Y.Z`):
 
 - `pyproject.toml` (`version`) and `uv.lock` (run `nix develop -c uv lock`)
 - `src/security_notebook_tools/__init__.py` (`__version__`)
-- `README.md` and `docs/notebook-setup.md` (install pin `@vX.Y.Z`)
+- `README.md` (install pin `@vX.Y.Z`)
 - `docs/api.md` (`__version__` examples) and the `Version` line in this file
   (`tests/test_version.py` enforces the copies)
 
