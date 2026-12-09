@@ -6,7 +6,7 @@ Guide for AI agents working in this repository.
 
 `security-notebook-tools` is a Python package (>=3.14) for running KQL against Microsoft
 Sentinel and Azure Data Explorer from Jupyter notebooks and getting pandas DataFrames back.
-Version 15.2.1. MIT licence.
+Version 15.2.2. MIT licence.
 
 ## Layout
 
