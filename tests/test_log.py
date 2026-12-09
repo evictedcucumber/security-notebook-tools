@@ -414,7 +414,7 @@ def test_dependency_call_interrupt_is_logged_and_propagates(caplog):
     assert caplog.records[0].levelno == logging.WARNING
 
 
-# --- review fixes: more patterns, quoting, limits, values, files ----------------------------------
+# --- redact: more patterns, quoting, limits, values, files ----------------------------------------
 
 
 @pytest.mark.parametrize(

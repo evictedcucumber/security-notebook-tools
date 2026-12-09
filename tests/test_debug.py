@@ -274,7 +274,7 @@ def test_concurrent_calls_do_not_see_each_others_scope(capsys):
     def run(name, debug):
         try:
             with public_call(child, name, debug=debug):
-                both_in.wait()  # now both calls are running at the same time
+                both_in.wait()  # both calls are running at once
                 for i in range(20):
                     child.debug("%s tick %d", name, i)
                 both_in.wait()

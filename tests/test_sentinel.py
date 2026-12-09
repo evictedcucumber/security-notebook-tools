@@ -233,7 +233,7 @@ def test_timespan_tuple_and_timeout(client):
 
 
 def test_timeout_above_azure_core_default_raises_read_timeout(client):
-    # azure-core's HTTP read timeout defaults to 300 s, which used to cut off timeout=600.
+    # azure-core's HTTP read timeout defaults to 300 s, below a 600 s server_timeout.
     client._mock.query_workspace.return_value = LogsQueryResult(tables=[_table()])
     client.query("T", server_timeout=600)
     assert client._mock.query_workspace.call_args.kwargs["read_timeout"] == 630

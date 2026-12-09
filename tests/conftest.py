@@ -22,11 +22,11 @@ def _log_file(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def azure_profile(tmp_path, monkeypatch):
-    """Point ``$AZURE_CONFIG_DIR`` at a fake Azure CLI profile and return a function to rewrite it.
+    """Point ``$AZURE_CONFIG_DIR`` at a fake Azure CLI profile and return its rewriter.
 
-    ``azure_profile(user="bob@example.com")`` signs in as another account; ``user=None`` deletes
-    the profile (the account becomes unknown). The default account is ``alice@example.com``.
-    Every write sets the same modification time, so only the content tells accounts apart.
+    The rewriter takes ``user``, ``user_type``, ``tenant``, ``assigned`` and ``cloud``.
+    The default user is ``alice@example.com``; ``user=None`` deletes the profile. Every write
+    has the same mtime, so only the content tells accounts apart.
     """
     config_dir = tmp_path / "azure"
     config_dir.mkdir()
@@ -77,10 +77,7 @@ def _clean_env(monkeypatch, _log_file, azure_profile):
 
 @pytest.fixture(autouse=True)
 def _propagate_package_logs():
-    """Let ``caplog`` (a root-logger handler) see package records, as the package itself does not.
-
-    A test of the real default sets ``propagate = False`` itself (or uses a subprocess).
-    """
+    """Let ``caplog`` (a root-logger handler) see package records, unlike the package itself."""
     pkg = logging.getLogger("security_notebook_tools")
     before = pkg.propagate
     pkg.propagate = True

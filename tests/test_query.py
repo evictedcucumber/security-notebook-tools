@@ -2895,7 +2895,7 @@ def test_exec_query_runs_logs_warmup_and_runs_without_kql(sentinel, caplog):
     assert "SecretTable" not in caplog.text
 
 
-# --- review fixes: memory bounds, timeout range, client close, timeout memory ------------------
+# --- memory bounds, timeout range, client close, timeout memory ------------------------------
 
 
 def _big_frame(rows=200):
@@ -2931,7 +2931,7 @@ def test_result_store_drops_the_oldest_past_the_byte_budget(sentinel, monkeypatc
     snt.exec_query("B")
     snt.exec_query("C")
     assert _sdk_calls(cls) == 3
-    snt.exec_query("A")  # was dropped for C
+    snt.exec_query("A")  # A is evicted for C
     assert _sdk_calls(cls) == 4
 
 
@@ -2957,7 +2957,7 @@ def test_batch_store_drops_older_batches_for_the_byte_budget(sentinel, monkeypat
     assert _sdk_calls(cls) == 4
     _batch_n(1, days=2)
     assert _sdk_calls(cls) == 4
-    _batch_n(0, days=2)  # batch 0 was dropped for batch 1
+    _batch_n(0, days=2)  # batch 0 is evicted for batch 1
     assert _sdk_calls(cls) == 6
 
 

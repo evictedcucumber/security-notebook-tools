@@ -413,7 +413,7 @@ def test_pivot_totals_row_dropped_or_relabelled(pivoted):
     assert ("td.row3", "top") not in _total_selectors(_styler(pivoted.iloc[:3]).to_html())
     assert ("td.row3", "top") not in _total_selectors(_styler(pivoted, max_rows=2).to_html())
     moved = pivoted.sort_values("Total", ascending=False).reset_index(drop=True)
-    # Label 3 now holds an ordinary row, so nothing is marked as the total row.
+    # Label 3 is an ordinary row, so no row is marked as the total.
     assert not any(side == "top" for _, side in _total_selectors(_styler(moved).to_html()))
 
 

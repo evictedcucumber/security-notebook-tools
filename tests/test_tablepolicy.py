@@ -872,7 +872,7 @@ REJECTED = [
     ('arg("").Resources | where id in (Foo)', "Foo"),
     ('arg("").Resources | invoke Foo()', "Foo"),
     ('let r = arg("").Resources; r | join (Unknown) on id', "Unknown"),
-    # review round 2: tabular arguments of `let` functions
+    # tabular arguments of `let` functions
     ("let f = (t:(*)) { t | take 10 }; f(t=_Im_NetworkSession)", "_Im_NetworkSession"),
     (
         "let f = (n:int, t:(*)) { t | take n }; f(10, _Im_NetworkSession | take 10)",
@@ -1013,7 +1013,7 @@ REJECTED = [
     ("(let U = print 1; (let V = print 2; print 3) | count; V | take 1) | count", "'V'"),
     ("(let U = print 1; print 2) | count; (let U = print 3; print 4) | count; U", "'U'"),
     ("SigninLogs | where a in (let U = print 1) ; U | take 1", "'U'"),
-    # review round 3: a spaced `project - keep(...)` is a call, not the `project-keep` operator
+    # a spaced `project - keep(...)` is a call, not the `project-keep` operator
     (
         "let keep = (n:long, t:(*)) { toscalar(t | count) + n };"
         " print x = 1 | project - keep(1, _Im_NetworkSession)",

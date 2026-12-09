@@ -706,7 +706,7 @@ def test_no_data_values_in_the_log(caplog):
     assert "secret" not in caplog.text
 
 
-# --- review round -------------------------------------------------------------------------------
+# --- hostile strings ----------------------------------------------------------------------------
 
 TEX = r"$\href{javascript:alert(1)}{x}$"
 HOSTILE = [EVIL, BOLD, TEX, "a&b"]
@@ -729,7 +729,7 @@ HOSTILE = [EVIL, BOLD, TEX, "a&b"]
 )
 def test_no_raw_markup_or_tex_in_any_string(chart):
     data = {
-        TEX: HOSTILE,  # x: hostile category values and column name
+        TEX: HOSTILE,
         EVIL: [1, 2, 3, 4],
         "ser": [TEX, EVIL, BOLD, TEX],
         BOLD: [0, 1, 0, 0],
