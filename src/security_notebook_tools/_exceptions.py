@@ -25,7 +25,7 @@ class QueryTransientError(QueryError):
 
 
 class QueryThrottledError(QueryTransientError):
-    """The service throttled the request (HTTP 429 or a "too many requests" error)."""
+    """The service said to slow down (HTTP 429)."""
 
 
 class QueryConnectionError(QueryTransientError):
@@ -36,14 +36,7 @@ class QueryConnectionError(QueryTransientError):
 
 
 class QueryTimeoutError(QueryError):
-    """A query ran out of time: the service timed it out or the client's deadline passed.
-
-    Raised for HTTP 504 and 408 (``GatewayTimeout``), for a Sentinel request that took longer than
-    ``server_timeout`` plus the client allowance, and by ``exec_batch_query`` for a connection
-    reset after a window ran for at least half of ``timeout`` (the query was cut off for being
-    too slow). It is not transient: the same query would time out again, so it is not retried.
-    ``exec_batch_query`` splits such a window into halves when ``min_interval`` is given.
-    """
+    """The query timed out, on the server or the client. Not retried; see ``min_interval``."""
 
 
 class PartialResultError(QueryError):

@@ -23,7 +23,7 @@ _FOOTER = "All values: df.attrs['profile']"
 
 
 def _normalise(key: str) -> str:
-    """Lowercase ``key`` without ``_`` and spaces and without a leading ``query.``."""
+    """Lowercase ``key`` without ``_``, spaces and a leading ``query.``."""
     text = key.lower().replace("_", "").replace(" ", "")
     return text.removeprefix("query.")
 
@@ -55,7 +55,6 @@ class Stats:
     """A flat profile looked up by normalised key, remembering which keys were read."""
 
     def __init__(self, profile: dict[str, Any], shape: tuple[int, int] | None = None) -> None:
-        """Index ``profile`` (a flat dict) and the optional ``(rows, columns)`` of the result."""
         self.shape = shape
         self.used: set[str] = set()
         self._items: dict[str, tuple[str, Any]] = {}
@@ -63,7 +62,6 @@ class Stats:
             self._items.setdefault(_normalise(key), (key, value))
 
     def get(self, name: str) -> Any:
-        """The value of the normalised key ``name``, or None."""
         if name not in self._items:
             return None
         key, value = self._items[name]
@@ -71,21 +69,19 @@ class Stats:
         return value
 
     def number(self, name: str) -> float | None:
-        """A finite numeric value (not a bool), or None."""
+        """A finite number (bools excluded), or None."""
         value = self.get(name)
         if not isinstance(value, int | float) or isinstance(value, bool):
             return None
         return float(value) if math.isfinite(value) else None
 
     def seconds(self, name: str) -> float | None:
-        """A duration in seconds from a number or a Kusto timespan string, or None."""
         value = self.get(name)
         if (span := _parse_timespan(value)) is not None:
             return span.total_seconds()
         return self.number(name)
 
     def indexes(self, prefix: str) -> list[int]:
-        """The indexes ``i`` of keys that start with ``prefix[i].``, in order."""
         found = [
             k.removeprefix(prefix + "[").split("]", 1)[0]
             for k in self._items
@@ -95,8 +91,6 @@ class Stats:
 
 
 class Row(NamedTuple):
-    """One summary row: section, metric, shown value and share (0-100, or None)."""
-
     section: str
     metric: str
     value: str
@@ -115,7 +109,6 @@ def _value(name: str, fmt: Callable[[float], str], seconds: bool = False) -> Bui
 
 
 def _of_total(part: str, total: str, fmt: Callable[[float], str] = fmt_count) -> Builder:
-    """``part of total`` with the share ``part / total``; nothing when the total is 0."""
 
     def build(stats: Stats):
         a, b = stats.number(part), stats.number(total)
@@ -127,7 +120,6 @@ def _of_total(part: str, total: str, fmt: Callable[[float], str] = fmt_count) ->
 
 
 def _hit_miss(hit: str, miss: str) -> Builder:
-    """Bytes hit and missed, with the hit ratio as share."""
 
     def build(stats: Stats):
         a, b = stats.number(hit), stats.number(miss)
@@ -197,7 +189,6 @@ _SPEC: list[tuple[str, str, Builder]] = [
 
 
 def _table_rows(stats: Stats) -> list[Row]:
-    """One ``Tables`` row per dataset statistics entry."""
     rows = []
     for i in stats.indexes("datasetstatistics"):
         count = stats.number(f"datasetstatistics[{i}].tablerowcount")
@@ -237,7 +228,6 @@ def _summary_styler(rows: list[Row], caption: str):
 
 
 def _text_table(header: list[str], body: list[list[str]]) -> str:
-    """Rows of cells as left-aligned columns."""
     widths = [max(len(row[i]) for row in [header, *body]) for i in range(len(header))]
     return "\n".join(
         "  ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)).rstrip()
@@ -264,7 +254,6 @@ def _unused_html(profile: dict[str, Any], stats: Stats) -> str | None:
 
 
 def _span_label(start: datetime, end: datetime) -> str:
-    """``start → end`` without the clock times when both are midnight."""
     midnight = all(d.hour == d.minute == d.second == 0 for d in (start, end))
     fmt = "%Y-%m-%d" if midnight else "%Y-%m-%d %H:%M"
     return f"{start:{fmt}} → {end:{fmt}}"
@@ -295,7 +284,7 @@ def ratio(hit: float | None, miss: float | None) -> float | None:
 
 
 def window_table(windows: list[dict[str, Any]]) -> tuple[pd.DataFrame, str]:
-    """A numeric table with one row per window (the slowest 200 above that) and its caption."""
+    """A table with a row per window (the slowest ``MAX_WINDOW_ROWS`` at most) and its caption."""
     rows = []
     for w in windows:
         stats = Stats(w)
@@ -360,8 +349,6 @@ def window_chart(windows: list[dict[str, Any]]) -> Any:
 
 
 class _Html:
-    """Raw HTML that IPython's ``display`` renders."""
-
     def __init__(self, html: str) -> None:
         self.html = html
 
@@ -370,7 +357,6 @@ class _Html:
 
 
 def _emit(items: list[Any], text: list[str]) -> None:
-    """Display ``items`` in IPython, or write ``text`` and the footer to stderr."""
     if _in_ipython():
         from IPython.display import display
 

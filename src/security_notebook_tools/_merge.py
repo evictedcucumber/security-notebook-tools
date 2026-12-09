@@ -30,20 +30,14 @@ def merge_dataframe(
     """Merge rows that share a key: group by ``merge_on`` and aggregate ``agg_column``.
 
     This is the ``merge_on``/``agg_column``/``agg_func`` step of ``exec_batch_query`` on data
-    you already have, for example several ``exec_query`` results over different periods or
-    workspaces, a cached batch you want to combine another way, or any DataFrame. No query is
-    run.
+    you already have, such as several ``exec_query`` results over different periods or
+    workspaces. No query is run. A list of DataFrames is concatenated first. Null keys are kept
+    as their own group, as in KQL. Other columns are dropped. ``df`` is not modified.
 
-    A list of DataFrames is first concatenated in order, as the windows of a batch are: frames
-    with no rows are skipped, and ``kql_types`` is combined (the first frame that has a column
-    sets its type). The rows are then grouped by ``merge_on`` and every ``agg_column`` is
-    aggregated with ``agg_func``. Null keys are kept as their own group, as in KQL. Other columns
-    are dropped. ``df`` is not modified.
-
-    The same caveat as for batches applies to rows that are already aggregates: re-combine them
-    only with functions that compose (``"sum"`` of counts or sums, ``"min"`` of mins, ``"max"``
-    of maxes). A mean of means, a sum of ``dcount`` or a ``nunique`` of per-period values is
-    wrong; for an average, aggregate the sum and the count with ``"sum"`` and divide in pandas.
+    Rows that are already aggregates can only be re-combined with functions that compose
+    (``"sum"`` of counts or sums, ``"min"`` of mins, ``"max"`` of maxes). A mean of means, a sum
+    of ``dcount`` or a ``nunique`` of per-period values is wrong; for an average, aggregate the
+    sum and the count with ``"sum"`` and divide in pandas.
 
     Args:
         df: A DataFrame, or a list (any sequence) of DataFrames, usually ``exec_query`` or
@@ -59,17 +53,11 @@ def merge_dataframe(
 
     Returns:
         A new DataFrame with one row per distinct key sorted by the keys, with the ``merge_on``
-        columns then the ``agg_column`` columns and a fresh index. If the (concatenated) input
-        has no columns at all, an empty copy is returned as is. ``kql_types`` keeps the key
-        types; an aggregated column keeps its type for ``sum``, ``min``, ``max``, ``first`` and
-        ``last``, becomes ``long`` for ``count``, ``nunique`` and ``size``, ``real`` for
-        ``mean``, ``median``, ``std`` and ``var``, and has no entry otherwise.
-
-        ``attrs["partial"]`` is True if any input had it True, else False (and
-        ``attrs["partial_windows"]`` is carried over if an input had it). ``attrs["profile"]``:
-        from a list of frames, only the per-window lists of ``exec_batch_query(profile=True)``
-        are combined (sorted by window start) and a flat profile of an ``exec_query`` call is
-        dropped; a single frame keeps its profile as it is. The render spec is dropped.
+        columns then the ``agg_column`` columns and a fresh index. ``attrs["kql_types"]`` keeps
+        the key types; an aggregated column keeps its type for ``sum``, ``min``, ``max``,
+        ``first`` and ``last``, becomes ``long`` for ``count``, ``nunique`` and ``size``,
+        ``real`` for ``mean``, ``median``, ``std`` and ``var``, and has no entry otherwise.
+        ``attrs["partial"]`` is True if any input had it True.
 
     Raises:
         ConfigurationError: ``df`` is not a DataFrame or a non-empty sequence of DataFrames;

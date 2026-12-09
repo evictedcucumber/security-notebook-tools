@@ -1,7 +1,7 @@
 """Cost guard for Sentinel queries: only Analytics-plan tables may be read.
 
 Everything fails closed: if the table plans cannot be verified the query is not sent. Inside
-:func:`batch_check` the guard runs once per batch rather than once per window.
+``batch_check`` the guard runs once per batch rather than once per window.
 """
 
 from __future__ import annotations
@@ -179,22 +179,17 @@ class TablePolicy:
     """The verified table plans and function names of one workspace.
 
     Attributes:
-        customer_id: The workspace GUID (``customerId``) reported by Azure Resource Manager.
-        tables: Lower-case table name -> ``(name, plan)``. A missing plan is ``""``.
+        customer_id: The workspace GUID (``customerId``) from ARM.
+        tables: Lower-case table name -> ``(name, plan)``; a missing plan is ``""``.
         functions: Lower-case saved-function alias -> alias.
-        verified_functions: Aliases of the ASIM tester saved functions (:data:`_TESTERS`) spelled
-            exactly so whose parameters and body pass the guard's analysis (see
-            :func:`_check_tester`); an alias listed twice must pass every time. Only these may be
-            invoked, as ``| invoke Alias()``.
-        tester_errors: Alias -> why a saved ASIM tester function was not verified.
-        retention: Lower-case table name -> ``(retentionInDays, totalRetentionInDays)``: the days
-            kept in Analytics and in total. Either is ``None`` when ARM did not report an integer.
-            Used only for a warning; it never takes part in the cost guard.
-        fetched_at: ``time.monotonic()`` when :func:`get_policy` read this policy from ARM, or
-            ``None`` if it was not read by it (tests). Dates a batch's one-time guard pass.
-        account: The signed-in account's key (see :func:`account_key`) read before the policy was
-            fetched, or ``None`` if it was unknown or changed meanwhile. A batch's one-time guard
-            pass is recorded for this account only.
+        verified_functions: Aliases of the ASIM testers (``_TESTERS``) whose parameters and body
+            pass the guard (an alias listed twice must pass every time); only these may be invoked.
+        tester_errors: Alias -> why a saved ASIM tester was not verified.
+        retention: Lower-case table name -> ``(retentionInDays, totalRetentionInDays)``, each
+            ``None`` if ARM gave no integer. Only for the retention warning, never the guard.
+        fetched_at: ``time.monotonic()`` when ``get_policy`` read it from ARM (None in tests).
+        account: The signed-in account's key read before the fetch, or ``None`` if unknown or
+            changed meanwhile; a batch's one-time guard pass is recorded for it only.
     """
 
     customer_id: str
@@ -213,7 +208,7 @@ def _days(value: object) -> int | None:
 
 
 def _is_analytics(plan: str) -> bool:
-    """True for the Analytics plan (compared case-insensitively); anything else is forbidden."""
+    """Case-insensitive Analytics-plan check; any other plan is forbidden."""
     return plan.lower() == _ANALYTICS
 
 
@@ -223,7 +218,6 @@ def _is_analytics(plan: str) -> bool:
 
 
 def _balanced(tokens: list[Token]) -> bool:
-    """True if every bracket token is closed by its own kind, in order."""
     open_brackets: list[str] = []
     for tok in tokens:
         if tok.is_p(*_CLOSERS):
@@ -359,7 +353,6 @@ def _check_tester(params: object, body: object, policy: TablePolicy) -> None:
 
 
 def _short_reason(exc: ConfigurationError) -> str:
-    """The text of a guard rejection without its ``Cost guard:`` prefix and ``not sent`` suffix."""
     return str(exc).removeprefix("Cost guard: ").removesuffix(f" {_NOT_SENT}")
 
 
@@ -391,7 +384,7 @@ def _verify_testers(policy: TablePolicy, searches: dict[str, list[dict[str, Any]
 
 
 def _arm_client(credential: AzureCliCredential) -> PipelineClient:
-    """Build a pipeline client for Azure Resource Manager (bearer token, retries, no logging)."""
+    """ARM pipeline client: bearer token, retries, no logging."""
     with dependency_call(logger, "ARM pipeline client creation", host=ARM_HOST):
         return PipelineClient(
             ARM_BASE_URL,
@@ -573,7 +566,6 @@ _generation = 0  # bumped by clear_policy_cache so a fetch in flight is not stor
 
 
 def clear_policy_cache() -> None:
-    """Forget every cached table policy so the next query fetches it again."""
     global _generation
     with _lock:
         logger.debug("Clearing %d cached table policy(ies)", len(_cache))
@@ -602,7 +594,6 @@ def _prune_failures(now: float) -> None:
 
 
 def _account_unchanged(account: str | None) -> bool:
-    """Whether the signed-in account is still the known ``account`` (so a fetch may be stored)."""
     return account is not None and account_key() == account
 
 
@@ -732,7 +723,6 @@ def _run_guard(tokens: list[Token], policy: TablePolicy) -> None:
 
 
 def _tables_read(tokens: list[Token], policy: TablePolicy) -> set[str]:
-    """Lower-case names of the workspace tables that appear as identifiers in ``tokens``."""
     return {t.low for t in tokens if t.kind == "id" and t.low in policy.tables}
 
 
@@ -883,21 +873,16 @@ class _Analyzer:
     def __init__(self, tokens: list[Token], policy: TablePolicy) -> None:
         self.t = tokens
         self.policy = policy
-        # Names bound with `let` or as function parameters, one set per bracket group: `( )` and
-        # `[ ]` groups and `{ }` bodies (innermost last). A name is visible in its own scope and
-        # the ones inside it, so a `let` inside `( )` is not seen after the `)`. A function
-        # defined with `let f = (...) { ... }` also adds the marker "f(": only those can be called.
-        # A name bound to a `view` without parameters or to an alias of a function gets "f!" and
-        # cannot be called.
+        # Names bound by `let` or as parameters, one set per bracket group (innermost last); a name
+        # is visible in its own scope and those inside it. Markers: "f(" for a `let` function (the
+        # only callable bound name), "f!" for a parameterless `view` or an alias of a function.
         self.scopes: list[set[str]] = [set()]
-        # The parameters of the functions bound in each scope (parallel to `scopes`): name ->
-        # [(kind, has a default)], kind being "scalar", "table" or "other".
+        # Per scope: function name -> [(kind, has a default)], kind "scalar", "table" or "other".
         self.sigs: list[dict[str, list[tuple[str, bool]]]] = [{}]
         self.as_names: list[tuple[int, str]] = []  # (bracket depth, name) from `| as name`
         self.stack: list[tuple[str, str]] = []  # open brackets: (char, kind)
-        # `let` statements awaiting their `;`: (bracket depth, scope, name, marker, parameters). The
-        # marker is "(" for a function (then the parameters are known), "!" for a view without
-        # parameters or an alias of a function, "" for anything else.
+        # `let` statements awaiting their `;`: (depth, scope, name, marker, parameters); marker is
+        # "(" for a function, "!" for a parameterless view or function alias, "" otherwise.
         self.lets: list[tuple[int, int, str, str, list[tuple[str, bool]] | None]] = []
         self.noncall: set[int] = set()  # identifiers before "(" that are not function calls
         self.call_opens: set[int] = set()  # "(" of function calls (see `open_bracket`)
@@ -918,13 +903,11 @@ class _Analyzer:
         return t is not None and t.is_p(*chars)
 
     def is_bound(self, name: str) -> bool:
-        """True if ``name`` is a `let` name, a parameter or an `as` name in scope here."""
         return any(name in scope for scope in self.scopes) or any(
             name == n for _, n in self.as_names
         )
 
     def match(self, i: int) -> int:
-        """Index of the bracket closing the one at ``i``."""
         depth = 0
         for j in range(i, len(self.t)):
             if self.t[j].is_p("(", "[", "{"):
@@ -980,22 +963,19 @@ class _Analyzer:
             )
 
     def has_marker(self, name: str, marker: str) -> bool:
-        """True if ``name + marker`` is recorded in a scope that is still open."""
         return any(name + marker in scope for scope in self.scopes)
 
     def is_function(self, name: str) -> bool:
-        """True if ``name`` was defined as a function with `let` and is still in scope."""
         return self.has_marker(name, "(")
 
     def forbidden_name(self, t: Token) -> None:
-        """Reject a non-Analytics table or function name wherever it appears."""
         entry = self.policy.tables.get(t.low)
         restricted = entry is not None and not _is_analytics(entry[1])
         if restricted or t.low in self.policy.functions:
             self.check_name(t)
 
     def check_source(self, j: int, *, allow_scalar: bool = False) -> None:
-        """Check the token at ``j``, which is in a tabular source position."""
+        """Check the token at ``j``, in a tabular source position."""
         t = self.tok(j)
         if t is None:
             return
@@ -1014,8 +994,7 @@ class _Analyzer:
         """Check the operand at ``j``: the first name inside any leading "(" is the source.
 
         ``union withsource=hash((U))`` looks like a call of ``hash`` but is a parameter and the
-        operand ``(U)``, so the bracket rule, which exempts a lone name in a scalar position,
-        is not relied on here.
+        operand ``(U)``, so the scalar-position exemption is not relied on here.
         """
         while self.p(j, "("):
             self.reject_list(j)
@@ -1040,10 +1019,9 @@ class _Analyzer:
     def check_call(self, i: int, t: Token) -> None:
         """Every ``name(`` must be a built-in KQL function, a keyword or a `let` function.
 
-        A keyword, an operator name or a plugin name followed by "(" is exempt only while nothing
-        in the query binds that name: a `let` name, parameter or `as` name spelled like one is a
-        call, not the keyword. A bound name that is not a function this analysis recognises
-        (`let f = (...) { ... }`) is rejected, even when it is spelled like a built-in function.
+        A keyword, operator or plugin name before "(" is exempt only while nothing binds that name:
+        a `let` name, parameter or `as` name spelled like one is a call. A bound name that is not a
+        recognised `let` function is rejected, even if spelled like a built-in function.
         """
         bound = self.is_bound(t.text)
         if not bound and (
@@ -1083,15 +1061,10 @@ class _Analyzer:
     def check_bare_arguments(self, i: int) -> None:
         """Arguments of a `let` function: a leading name must be let-bound or an Analytics table.
 
-        For every top-level argument, an optional ``name =`` is skipped and then an identifier
-        that is not a call is checked as a table source, whatever follows it. The one exception
-        is an argument for a parameter declared with a scalar type (``s:string``): it is a
-        value, never a table, so a column may stand there. That needs a certain mapping from
-        arguments to parameters: the function is a `let` function with a known signature, no
-        argument is named, and there are no more arguments than parameters (those left out need a
-        default). After ``invoke`` the piped table takes the first parameter. Otherwise, and for
-        parameters of a table or unknown type, every argument is checked. A restricted name is
-        rejected anywhere regardless (see :meth:`forbidden_name`).
+        Only an argument for a scalar-typed parameter (``s:string``) is exempt, and only when the
+        mapping is certain: a `let` function with a known signature, no named argument and no
+        more arguments than parameters (after ``invoke`` the piped table takes the first one).
+        Every other argument is checked as a table source.
         """
         ranges = self.split_commas(i + 1)
         named = [
@@ -1109,7 +1082,6 @@ class _Analyzer:
                 self.check_source(j)
 
     def split_commas(self, open_i: int) -> list[tuple[int, int]]:
-        """Token ranges ``[a, b)`` of the top-level items of the ``(`` at ``open_i``."""
         close = self.match(open_i)
         if close == open_i + 1:
             return []
@@ -1126,7 +1098,6 @@ class _Analyzer:
         return out
 
     def piped(self, a: int, b: int) -> bool:
-        """True if tokens ``[a, b)`` hold a pipe outside brackets (a tabular expression)."""
         return any(self.t[m].is_p("|") for m in self.depth0(a, b))
 
     def argument_kinds(self, i: int, count: int) -> list[str] | None:
@@ -1221,7 +1192,6 @@ class _Analyzer:
             )
 
     def commit_lets(self) -> None:
-        """Bind the names of `let` statements that end here (at this bracket depth or deeper)."""
         depth = len(self.stack)
         for d, scope, name, marker, params in self.lets:
             if d >= depth:
@@ -1301,17 +1271,7 @@ class _Analyzer:
         self.check_bare_arguments(i - 1)
 
     def scalar_group(self, i: int) -> bool:
-        """True if the ``(`` at ``i`` certainly opens a scalar expression, not a sub-query.
-
-        That is the case after a comparison or arithmetic operator (``a == (b)``, ``a + (b)``),
-        after a word that takes a scalar (``where (a)``, ``and (a)``, ``by (a)``), after the ``=``
-        of a column assigned in ``extend``, ``project`` or ``summarize``, and as an argument of a
-        built-in function or inside another scalar group. Everything else is treated as a
-        possible sub-query: statement and `let` starts, ``union`` / ``join`` / ``lookup``
-        operands, ``in`` / ``!in`` / ``in~`` / ``!in~`` / ``has_any`` / ``has_all``,
-        ``toscalar`` / ``materialize`` / ``view``, arguments of `let` functions and any word or
-        punctuation not named here.
-        """
+        """True only if certainly scalar; anything else is treated as a sub-query (fail closed)."""
         prev = self.tok(i - 1)
         before = self.tok(i - 2)
         if prev is None or self.p(self.match(i) + 1, "("):  # `(f)(x)` might be a call
@@ -1363,7 +1323,6 @@ class _Analyzer:
         return None
 
     def enclosing_open(self, i: int) -> int | None:
-        """Index of the bracket that is open at token ``i``, or None at the top level."""
         depth = 0
         for j in range(i - 1, -1, -1):
             if self.t[j].is_p(")", "]", "}"):
@@ -1395,7 +1354,6 @@ class _Analyzer:
         raise _reject("unbalanced brackets; the query cannot be analysed safely.")
 
     def bind_params(self, open_i: int, close_i: int) -> None:
-        """Bind ``name:`` parameters of ``(a:int, t:(x:string)) { ... }`` in the body's scope."""
         depth = 0
         for j in range(open_i, close_i + 1):
             if self.t[j].is_p("(", "[", "{"):
@@ -1431,10 +1389,9 @@ class _Analyzer:
         elif word == "invoke":
             self.do_invoke(i)
         elif word == "as" and self.p(i - 1, "|"):
-            # Only the `| as name` operator binds a name. Other `as` (`parse-kv ... as (...)`,
-            # `graph-to-table nodes as N`) names an output column or result, not a table.
-            # The only parameter is `hint.materialized=true`, so its value is never a call and
-            # must not be exempted from the call check (`hint.x=_Im_Dns() t` is rejected).
+            # Only `| as name` binds a name; other `as` names an output column or result. Its only
+            # parameter is `hint.materialized=true`, so a value is never exempt from the call check
+            # (`hint.x=_Im_Dns() t` is rejected).
             j, _ = skip_params(self.t, i + 1)
             name = self.tok(j)
             if name is not None and name.kind == "id":
@@ -1602,7 +1559,6 @@ class _Analyzer:
         )
 
     def operator_at(self, j: int) -> tuple[str, int] | None:
-        """The longest allowed operator name starting at ``j`` and the index after it."""
         t = self.tok(j)
         if t is None or t.kind != "id" or t.quoted:
             return None
@@ -1666,7 +1622,6 @@ class _Analyzer:
             self.check_source(j)
 
     def clause_end(self, k: int) -> int:
-        """Index of the pipe, `;` or closing bracket that ends the clause starting at ``k``."""
         depth = 0
         for m in range(k, len(self.t)):
             tk = self.t[m]
@@ -1681,7 +1636,6 @@ class _Analyzer:
         return len(self.t)
 
     def depth0(self, start: int, end: int) -> list[int]:
-        """Indices in ``[start, end)`` that are not inside brackets."""
         depth, out = 0, []
         for m in range(start, end):
             tk = self.t[m]

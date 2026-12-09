@@ -7,12 +7,8 @@ Run ``az login`` first, set the connection environment variables (``SENTINEL_WOR
     >>> from security_notebook_tools import exec_query
     >>> df = exec_query("SigninLogs | take 100")
 
-Cost guard: Sentinel queries may only read Analytics-plan tables, checked client-side before the
-query is sent. It is a best-effort check, not a guarantee (see ``docs/cost-guard.md``).
-
-Logging: records at INFO and above go, redacted, to ``notebooks.log`` in the project root;
-``debug=True`` on a call also prints its DEBUG records, unredacted, to the cell (see
-``docs/logging.md``).
+Sentinel queries may only read Analytics-plan tables (see ``docs/cost-guard.md``). Logs go to
+``notebooks.log`` in the project root (see ``docs/logging.md``).
 
 In a notebook, importing the package makes every displayed DataFrame show its row count above
 the table.
@@ -60,5 +56,5 @@ __all__ = [
 
 
 def __dir__() -> list[str]:
-    # Keep tab completion / dir() limited to the public API (hides private submodules).
+    # Hide private submodules from dir() and tab completion.
     return [*__all__, "__version__"]

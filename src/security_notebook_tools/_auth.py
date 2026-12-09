@@ -49,14 +49,13 @@ def get_credential(tenant_id: str | None = None) -> AzureCliCredential:
 
 
 def clear_credential_cache() -> None:
-    """Forget all cached credentials."""
     with _lock:
         logger.debug("Clearing %d cached credential(s)", len(_cache))
         _cache.clear()
 
 
 def _profile_path() -> Path:
-    """The Azure CLI profile: in ``$AZURE_CONFIG_DIR``, else ``~/.azure`` (as the CLI does)."""
+    """Locate the Azure CLI profile the way the CLI does."""
     return Path(os.environ.get("AZURE_CONFIG_DIR") or Path.home() / ".azure") / _PROFILE_NAME
 
 
@@ -83,10 +82,7 @@ def _read_profile(path: Path) -> bytes | None:
 
 
 def _parse_account(data: bytes) -> str | None:
-    """The key of the default subscription's account in the profile, or None if there is none.
-
-    The assigned identity is hashed too: a managed identity's name is a fixed literal.
-    """
+    """Hash the default account, assigned identity included (a managed identity's name is fixed)."""
     try:
         profile = json.loads(data.decode("utf-8-sig"))
         default = next(sub for sub in profile["subscriptions"] if sub.get("isDefault") is True)
@@ -142,7 +138,6 @@ def account_key() -> str | None:
 
 
 def clear_account_cache() -> None:
-    """Forget the parsed Azure CLI profile, so the next call reads it again."""
     global _account, _unknown_logged
     with _account_lock:
         _account = None

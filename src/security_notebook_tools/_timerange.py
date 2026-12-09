@@ -33,7 +33,7 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def validate_timespan(timespan: object) -> None:
-    """Raise ``ConfigurationError`` unless ``timespan`` is None or a positive, valid time range."""
+    """Raise ``ConfigurationError`` unless ``timespan`` is None or a valid range."""
     if timespan is None:
         return
     shapes = "a timedelta, (start, end) datetimes or (start, timedelta)"
@@ -57,7 +57,7 @@ def validate_timespan(timespan: object) -> None:
 
 
 def validate_window_args(start: object, end: object, interval: object) -> None:
-    """Raise ``ConfigurationError`` if ``start``, ``end`` or ``interval`` has the wrong type."""
+    """Raise ``ConfigurationError`` if an argument has the wrong type."""
     if not isinstance(start, datetime | timedelta):
         raise ConfigurationError(
             f"start must be a datetime or a timedelta, got {type(start).__name__}."
@@ -94,11 +94,7 @@ def has_time_filter(kql: str) -> bool:
 
 
 def resolve_timespan(kql: str, timespan: Timespan | None) -> Timespan | None:
-    """Pick the API time range for ``kql`` the way the portal does (see module docstring).
-
-    Returns ``timespan`` if given (warning when the query also filters on time), else ``None``
-    if the query filters on time, else the one-day default.
-    """
+    """Return ``timespan``, else ``None`` if ``kql`` filters on time, else the default."""
     in_query = has_time_filter(kql)
     if timespan is not None:
         if in_query:

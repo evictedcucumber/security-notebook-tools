@@ -1,7 +1,7 @@
 """Notebook display formatting for query results.
 
 ``exec_query`` records each column's KQL type in ``df.attrs["kql_types"]``;
-:func:`display_dataframe` uses it to show values the way Kusto returns them, falling back to the
+``display_dataframe`` uses it to show values the way Kusto returns them, falling back to the
 column's dtype and values for columns it has no type for.
 """
 
@@ -70,7 +70,6 @@ def _is_null(value: Any) -> bool:
 
 
 def _fraction(ticks: int) -> str:
-    """Render sub-second 100 ns ticks as ``.fffffff`` with trailing zeros dropped."""
     return f".{ticks:07d}".rstrip("0") if ticks else ""
 
 
@@ -153,11 +152,7 @@ _FORMATTERS: dict[str, Callable[[Any], str]] = {
 
 
 def _group_digits(text: str) -> str:
-    """Split the integer part of a plain decimal number into groups of three with spaces.
-
-    ``1000000000.00000`` becomes ``1 000 000 000.00000``; the fraction is left alone. Anything
-    else (exponent form such as ``1e+20``, ``Infinity``, text) is returned unchanged.
-    """
+    """Group the integer part of a plain decimal in threes (``1 000.50``); leave anything else."""
     match = _PLAIN_NUMBER.fullmatch(text)
     if match is None:
         return text
@@ -168,7 +163,6 @@ def _group_digits(text: str) -> str:
 
 
 def _infer_type(column: pd.Series) -> str:
-    """Guess the KQL type of a column with no recorded type from its dtype and values."""
     dtype = column.dtype
     if pd.api.types.is_bool_dtype(dtype):
         return "bool"
@@ -199,7 +193,6 @@ def _infer_type(column: pd.Series) -> str:
 
 
 def _cell_formatter(kql_type: str) -> Callable[[Any], str]:
-    """Return a formatter that renders one cell as escaped HTML, nulls as empty."""
     fmt = _FORMATTERS.get(kql_type, str)
     group = kql_type in _NUMERIC_TYPES
 
@@ -241,7 +234,6 @@ def _pivot_totals(df: pd.DataFrame, view: pd.DataFrame) -> tuple[list[Any], Any]
 
 
 def _kql_type(frame: pd.DataFrame, position: int, name: Any, recorded: dict[Any, Any]) -> str:
-    """Return a column's lowercase KQL type: the recorded one, else inferred from its values."""
     kql_type = recorded.get(name)
     if not isinstance(kql_type, str):
         kql_type = _infer_type(frame.iloc[:, position])
@@ -249,13 +241,11 @@ def _kql_type(frame: pd.DataFrame, position: int, name: Any, recorded: dict[Any,
 
 
 def _check_row_limit(name: str, value: Any) -> None:
-    """Raise ``ValueError`` unless ``value`` is a positive integer or ``None``."""
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
         raise ValueError(f"{name} must be a positive integer or None, got {value!r}.")
 
 
 def _check_display_args(df: Any, max_rows: Any, debug: Any) -> None:
-    """Raise ``ValueError`` for an invalid ``df``, ``max_rows`` or ``debug``."""
     if not isinstance(df, pd.DataFrame):
         raise ValueError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
     if not isinstance(debug, bool):
@@ -264,7 +254,6 @@ def _check_display_args(df: Any, max_rows: Any, debug: Any) -> None:
 
 
 def _display(name: str, item: Any) -> None:
-    """Show ``item`` in the cell output, or raise ``ConfigurationError`` outside IPython."""
     if not _in_ipython():
         raise ConfigurationError(
             f"{name} needs a running IPython kernel, such as a Jupyter notebook."
@@ -296,11 +285,6 @@ def _style_dataframe(
     from_end: bool = False,
     log_level: int = logging.INFO,
 ) -> Styler:
-    """Build the ``Styler`` for validated arguments; see :func:`display_dataframe`.
-
-    ``from_end`` shows the last ``max_rows`` rows instead of the first; ``log_level`` is the level
-    of the Styler build's log record.
-    """
     if max_rows is None or len(df) <= max_rows:
         view = df
     else:
@@ -379,20 +363,15 @@ def display_dataframe(
     shortest float that round-trips, ``bool`` as ``true``/``false``, ``datetime`` as ISO 8601
     with ``Z`` for UTC, ``timespan`` as ``[d.]hh:mm:ss[.fffffff]`` and ``dynamic`` as
     single-line JSON (a list stays a list, an object an object). Nulls are shown as empty
-    cells. The types come from ``df.attrs["kql_types"]``, which :func:`exec_query` sets;
+    cells. The types come from ``df.attrs["kql_types"]``, which ``exec_query`` sets;
     columns without a recorded type (for example ones you added) are typed from their dtype
     and values. A caption above the table gives the row count.
 
-    Numbers (``int``, ``long``, ``real``, ``decimal``) have the integer part split into groups of
-    three digits with spaces, so ``1000000000.00000`` is shown as ``1 000 000 000.00000``. The
-    fraction is not grouped, and a ``real`` that Kusto shows in exponent form (``1e+20``) is left
-    as it is.
+    Numbers have the integer part grouped in threes with spaces (``1 000 000.5``).
 
-    Text is left-aligned and numbers right-aligned, headers included. Cells never wrap and columns
-    have no maximum width; wide tables scroll horizontally. All text is HTML-escaped. An unnamed
-    index is hidden.
+    Text is left-aligned and numbers right-aligned; wide tables scroll horizontally.
 
-    The total row and columns of a :func:`pivot_dataframe` result with ``totals=True`` are shown
+    The total row and columns of a ``pivot_dataframe`` result with ``totals=True`` are shown
     bold and set off by a rule (and the row by a shaded background). They are found from
     ``df.attrs["pivot_totals"]``, not by name, so an ordinary row or column that happens to be
     called or contain ``"Total"`` is formatted like any other. The marking survives filtering and
@@ -400,9 +379,9 @@ def display_dataframe(
     ``reset_index``) or it is cut off by ``max_rows``.
 
     Args:
-        df: The DataFrame to show, usually the result of :func:`exec_query`. It is not
+        df: The DataFrame to show, usually the result of ``exec_query``. It is not
             modified.
-        title: A heading shown above the table, like those of :func:`display_dataframe_by`. It
+        title: A heading shown above the table, like those of ``display_dataframe_by``. It
             is HTML-escaped. Default none; ``""`` also shows no heading.
         max_rows: Show at most this many rows (default 1000), with the caption giving the total;
             ``None`` shows every row. Rendering very large tables can make a notebook slow:
@@ -470,21 +449,21 @@ def display_dataframes(
     max_rows: int | None = DEFAULT_MAX_ROWS,
     debug: bool = False,
 ) -> None:
-    """Show each DataFrame of a list with :func:`display_dataframe`, in order.
+    """Show each DataFrame of a list with ``display_dataframe``, in order.
 
-    Use it on the list :func:`exec_query_replace` or :func:`exec_query_runs` returns. Each frame is
-    shown as :func:`display_dataframe` shows it; the arguments are checked before any is shown.
+    Use it on the list ``exec_query_replace`` or ``exec_query_runs`` returns. Each frame is
+    shown as ``display_dataframe`` shows it; the arguments are checked before any is shown.
 
     Args:
         dfs: A list or tuple of DataFrames. An empty one shows nothing.
         titles: One heading per frame, in the same order, each a string or None (no heading).
             Default none: no headings.
-        max_rows: As for :func:`display_dataframe`, applied to every frame.
-        debug: As for :func:`display_dataframe`.
+        max_rows: As for ``display_dataframe``, applied to every frame.
+        debug: As for ``display_dataframe``.
 
     Raises:
         ValueError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with one
-            entry per frame, or :func:`display_dataframe` raises it for a frame.
+            entry per frame, or ``display_dataframe`` raises it for a frame.
         ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
 
     Example:
@@ -528,7 +507,6 @@ class SplitTables:
 
 
 def _named_columns(names: list[Any], argument: str, value: Any) -> list[Any]:
-    """Return ``value`` as a list of column names, each naming one column of ``names``, once."""
     try:
         requested = [value] if isinstance(value, str) else list(value)
     except TypeError:
@@ -542,7 +520,6 @@ def _named_columns(names: list[Any], argument: str, value: Any) -> list[Any]:
 
 
 def _shown_positions(names: list[Any], key: Any, columns: Any) -> list[int]:
-    """Return the positions of the columns to show, by default all but ``key``."""
     if columns is None:
         return [position for position, name in enumerate(names) if name != key]
     return [names.index(name) for name in _named_columns(names, "columns", columns)]
@@ -562,10 +539,8 @@ def display_dataframe_by(
 ) -> None:
     """Show one headed, formatted table per distinct value of a column, in one cell output.
 
-    The tables are shown wherever the call is in the cell, as by :func:`display_dataframe`.
-
     Each heading is the value, rendered like a cell of its KQL type. Each table holds that value's
-    rows without the ``key`` column, formatted as by :func:`display_dataframe`. Values appear in
+    rows without the ``key`` column, formatted as by ``display_dataframe``. Values appear in
     order of first appearance, so a query's ``order by`` decides the order; row order is kept
     unless ``sort_by`` is given. Rows with a null ``key`` are grouped under ``(null)`` and empty
     strings under ``(empty)``, so no row is dropped; a value that is literally the text ``(null)``
@@ -574,7 +549,7 @@ def display_dataframe_by(
     ``No rows.``.
 
     Args:
-        df: The DataFrame to split, usually the result of :func:`exec_query`. It is not modified.
+        df: The DataFrame to split, usually the result of ``exec_query``. It is not modified.
         key: The column to split on.
         columns: The column name(s) to show in each table, in this order. ``None`` (default) shows
             every column but ``key``.
@@ -599,6 +574,7 @@ def display_dataframe_by(
         ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
 
     Example:
+        >>> from security_notebook_tools import display_dataframe_by, exec_query
         >>> df = exec_query(
         ...     "SigninLogs | summarize n = count() by ResultType, UserPrincipalName"
         ... )
@@ -682,7 +658,6 @@ def display_dataframe_by(
 
 
 def _html_with_row_count(df: pd.DataFrame) -> str | None:
-    """Return the notebook HTML of ``df`` with its row count above the table."""
     table = df._repr_html_()
     if table is None:
         return None
@@ -690,7 +665,6 @@ def _html_with_row_count(df: pd.DataFrame) -> str | None:
 
 
 def show_row_counts() -> None:
-    """Make a running IPython shell show the row count above every displayed DataFrame."""
     with contextlib.suppress(Exception):
         shell = sys.modules["IPython"].get_ipython()
         shell.display_formatter.formatters["text/html"].for_type(pd.DataFrame, _html_with_row_count)

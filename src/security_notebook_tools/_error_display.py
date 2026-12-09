@@ -1,6 +1,6 @@
 """Show an exception that escapes a public function as an HTML card in the notebook cell.
 
-The exception is raised unchanged: :func:`attach_cell_display` only gives it a
+The exception is raised unchanged: ``attach_cell_display`` only gives it a
 ``_render_traceback_`` method, and outside a notebook, or if the card fails, the standard
 traceback is used. Nothing here raises.
 """
@@ -61,7 +61,7 @@ def _title(exc: BaseException) -> str:
 
 
 def error_html(exc: BaseException) -> str:
-    """The HTML card for ``exc``: title, message, notes and a collapsed traceback."""
+    """The HTML card for ``exc``."""
     title = _title(exc)
     parts = [
         f'<div style="{_CARD_STYLE}">',

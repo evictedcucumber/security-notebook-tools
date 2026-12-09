@@ -82,7 +82,6 @@ _STATUS_HINTS = {
 
 
 def _chain(exc: BaseException) -> list[BaseException]:
-    """The exception and its causes/contexts, outermost first, without cycles, capped."""
     seen: set[int] = set()
     out: list[BaseException] = []
     todo: deque[BaseException | None] = deque([exc])
@@ -97,7 +96,6 @@ def _chain(exc: BaseException) -> list[BaseException]:
 
 
 def find_os_error(exc: BaseException) -> OSError | None:
-    """Return the innermost ``OSError`` in ``exc``'s chain, or None."""
     found = [e for e in _chain(exc) if isinstance(e, OSError)]
     return found[-1] if found else None
 
@@ -143,7 +141,6 @@ def describe_network_error(exc: BaseException) -> str:
 
 
 def describe_status(status: int | None) -> str | None:
-    """Return a short hint for an HTTP status, or None when there is nothing useful to say."""
     if not isinstance(status, int) or isinstance(status, bool):
         return None
     if status in _STATUS_HINTS:
@@ -194,7 +191,6 @@ _CODE_HINTS = (
 
 
 def _odata_codes(error: Any, depth: int = 0) -> Iterator[str]:
-    """Yield the codes in an ``ODataV4Format``-like object, outermost first."""
     if error is None or depth > 5:
         return
     code = getattr(error, "code", None)
@@ -212,7 +208,6 @@ def _odata_codes(error: Any, depth: int = 0) -> Iterator[str]:
 
 
 def azure_error_codes(exc: BaseException) -> list[str]:
-    """The service error codes of an Azure ``HttpResponseError`` (``exc.error`` and nested)."""
     try:
         return list(dict.fromkeys(_odata_codes(getattr(exc, "error", None))))
     except Exception:
@@ -220,7 +215,6 @@ def azure_error_codes(exc: BaseException) -> list[str]:
 
 
 def kusto_error_codes(exc: BaseException, attr: str = "code") -> list[str]:
-    """The ``OneApiError`` codes (or another ``attr``) of a Kusto API error."""
     try:
         if hasattr(exc, "get_api_errors"):
             errors = list(exc.get_api_errors())
@@ -266,10 +260,10 @@ _QUERY_COST_HINT = (
 
 
 def hints_for(status: int | None, codes: Iterable[str]) -> str:
-    """Join the status and code hints, then ``service error code: ...``, as `` (...)``, or "".
+    """Format the hints for a status and error codes as `` (...)``, or "".
 
-    A ``QueryCostError`` comes wrapped in a ``BadArgumentError`` (HTTP 400) whose hints would
-    point at the KQL, so its own hint replaces them.
+    A Log Analytics ``QueryCostError`` arrives wrapped in a ``BadArgumentError`` (HTTP 400), so its
+    own hint replaces the generic "check the KQL" one.
     """
     codes = list(codes)
     if any("querycost" in code.lower() for code in codes):
@@ -307,18 +301,15 @@ _POSITIONS = (
 
 
 def _kql_kind(codes: Iterable[str]) -> str | None:
-    """``"syntax"`` or ``"semantic"`` when a service error code says so, else None."""
     return next((kind for code in codes for needle, kind in _KINDS if needle in code.lower()), None)
 
 
 def _as_position(line: Any, column: Any) -> tuple[int | None, int | None]:
-    """The position when both parts are positive integers (1-based), else ``(None, None)``."""
     ok = all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in (line, column))
     return (line, column) if ok else (None, None)
 
 
 def _parse_position(message: str) -> tuple[int | None, int | None]:
-    """The position a service message states, as ``[line:position=1:5]`` or ``on line [1,5]``."""
     for pattern, _ in _POSITIONS:
         if found := pattern.search(message):
             return _as_position(int(found[1]), int(found[2]))
@@ -355,12 +346,7 @@ def azure_kql_error(exc: BaseException) -> KqlError | None:
 
 
 def kusto_kql_error(exc: BaseException) -> KqlError | None:
-    """The KQL error in a Kusto API error, or None when it is another one.
-
-    The kind comes from the error's ``code``, its ``@type`` (``...SyntaxException``), or the
-    ``Syntax error:``/``Semantic error:`` in its ``description`` (else ``message``), which is the
-    message from there on. The position is parsed from it when present.
-    """
+    """The KQL error in a Kusto API error, or None when it is another one."""
     try:
         errors = exc.get_api_errors() if hasattr(exc, "get_api_errors") else [exc.get_api_error()]
         for error in errors:
@@ -393,7 +379,6 @@ def _user_position(kql: str, error: KqlError) -> tuple[str, int | None, int | No
 
 
 def _excerpt(kql: str, line: int, column: int) -> str | None:
-    """The numbered query line with a caret under the column, or None when out of range."""
     lines = kql.splitlines()
     if not 1 <= line <= len(lines) or column > len(lines[line - 1]) + 1:
         return None
@@ -424,14 +409,12 @@ def kql_query_error(prefix: str, error: KqlError, codes: Iterable[str], kql: str
 
 
 def _rewrite_position(message: str, line: int, column: int) -> str:
-    """Replace the position the service states in ``message`` with the user's query numbers."""
     for pattern, template in _POSITIONS:
         message = pattern.sub(template.format(line, column), message)
     return message
 
 
 def log_unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> None:
-    """Log an unanticipated error at ERROR with its redacted traceback."""
     logger.error(
         "Unexpected %s during %s; this case is not handled yet, please report it with the "
         "traceback",
@@ -457,11 +440,9 @@ def unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> Qu
 
 @contextmanager
 def unexpected_errors(logger: logging.Logger, operation: str) -> Iterator[None]:
-    """Turn any ``Exception`` raised inside the block into :func:`unexpected`'s ``QueryError``.
+    """Turn any ``Exception`` in the block into ``unexpected``'s ``QueryError``.
 
-    Package errors (``SecurityNotebookToolsError``, including ``ConfigurationError``) pass
-    through unchanged, and so do ``KeyboardInterrupt``, ``SystemExit`` and other
-    ``BaseException`` that are not ``Exception``. Wrap only SDK calls, never the cost guard.
+    Package errors pass through unchanged. Wrap only SDK calls, never the cost guard.
     """
     try:
         yield
@@ -480,19 +461,10 @@ def public_call(
     debug: bool = False,
     **fields: Any,
 ) -> Iterator[dict[str, Any]]:
-    """Log a public function: entry, result summary and its failure, once.
+    """Log a public call's entry, result and failure once; the yielded dict takes result facts.
 
-    Failures are re-raised unchanged and logged at WARNING if in ``rejected`` or interrupted,
-    ERROR otherwise, unless they or their cause were already logged. The yielded dict takes
-    result facts (``call["rows"] = 10``).
-
-    Args:
-        logger: The public function's module logger.
-        name: The public name, e.g. ``"exec_query"``.
-        rejected: Exception types that mean "refused", logged at WARNING.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-        **fields: Facts about the call (never KQL, values or environment variable values).
+    A failure is re-raised unchanged, logged at WARNING if it is in ``rejected`` (a refusal) or an
+    interrupt, else at ERROR. ``**fields`` must never carry KQL or values.
     """
     with (
         debug_scope(debug is True),

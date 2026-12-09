@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Docs
+
+- Each fact in the README and `docs/` now lives in one place; `docs/api.md` drops its cost guard
+  section and points to `docs/cost-guard.md`.
+- Trimmed docstrings to what users need, removed Sphinx roles that `help()` shows as raw text,
+  and fixed `exec_batch_query`'s description of when windows run in parallel.
+
 ## 15.2.1 - 2026-12-07
 
 ### Fixed

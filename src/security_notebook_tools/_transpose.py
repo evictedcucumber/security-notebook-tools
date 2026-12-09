@@ -22,12 +22,9 @@ _NAMES_COLUMN = "Column"
 def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFrame:
     """Rotate a table: every column becomes a row and every row becomes a column.
 
-    Nothing is grouped, aggregated or sorted, unlike :func:`pivot_dataframe`. The result has a new
-    ``RangeIndex``. Its first column, ``"Column"``, holds the old column names as text; each
-    further column is one old row, named by its index label as text (``"0"``, ``"1"``, ... for a
-    query result). To name the new columns by a column's values, make it the index first with
-    ``df.set_index(name)``. Cells keep their values, so a new column can hold mixed types. ``df``
-    is not modified.
+    The first column, ``"Column"``, holds the old column names; each further column is one old
+    row, named by its index label. To name the new columns by a column's values, make it the
+    index first with ``df.set_index(name)``. ``df`` is not modified.
 
     Args:
         df: The DataFrame to rotate, usually the result of ``exec_query``.
@@ -36,9 +33,7 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
 
     Returns:
         A new DataFrame as described above. If ``df`` has no rows, only the ``"Column"`` column.
-        If all columns of ``df`` have the same recorded KQL type, the cells keep it in
-        ``kql_types``. ``attrs["partial"]`` and ``attrs["partial_windows"]`` are copied from
-        ``df`` when it has them.
+        ``attrs["partial"]`` is copied from ``df`` when it has it.
 
     Raises:
         ConfigurationError: ``df`` is not a DataFrame, ``debug`` is not a bool, or two index
@@ -46,6 +41,7 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
             ``ValueError``.
 
     Example:
+        >>> from security_notebook_tools import display_dataframe, exec_query, transpose_dataframe
         >>> df = exec_query("SigninLogs | take 2")
         >>> display_dataframe(transpose_dataframe(df))  # one row per field
         >>> counts = exec_query("SigninLogs | summarize n = count() by UserPrincipalName")

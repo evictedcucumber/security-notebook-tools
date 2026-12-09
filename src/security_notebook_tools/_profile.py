@@ -16,7 +16,6 @@ PROFILE_ATTR = "profile"
 
 
 def _in_ipython() -> bool:
-    """Whether an IPython shell (a notebook kernel) is running, without importing IPython."""
     get_ipython = getattr(sys.modules.get("IPython"), "get_ipython", None)
     return get_ipython is not None and get_ipython() is not None
 
@@ -41,7 +40,6 @@ def adx_statistics(response: Any) -> dict | None:
 
 
 def _flatten(value: Any, path: str = "") -> list[tuple[str, Any]]:
-    """Every leaf of nested dicts and lists as ``(dotted.path[0], value)``."""
     if isinstance(value, dict):
         return [leaf for k, v in value.items() for leaf in _flatten(v, f"{path}.{k}".lstrip("."))]
     if isinstance(value, list | tuple):

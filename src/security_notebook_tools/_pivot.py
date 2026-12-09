@@ -49,10 +49,8 @@ def pivot_dataframe(
     string-named column per distinct ``columns`` key (``"(null)"`` for a null key, several
     ``columns`` joined with ``"_"``, prefixed ``"<value>_"`` when several ``values`` are given).
     ``kql_types`` keeps the ``index`` types and types the cells by ``agg_func`` as
-    ``merge_dataframe`` does (unknown for a callable). With ``totals`` its ``pivot_totals`` attr
-    (``{"columns": [...], "row": <index label or None>, "label_column": <first index column>}``)
-    lets ``display_dataframe`` set the totals apart from data that merely says ``"Total"``.
-    ``df`` is not modified.
+    ``merge_dataframe`` does (unknown for a callable). With ``totals``, ``display_dataframe``
+    marks the totals. ``df`` is not modified.
 
     Args:
         df: The DataFrame to pivot, usually the result of ``exec_query``.
@@ -85,6 +83,7 @@ def pivot_dataframe(
             or pandas cannot aggregate.
 
     Example:
+        >>> from security_notebook_tools import display_dataframe, exec_query, pivot_dataframe
         >>> df = exec_query("SigninLogs | project UserPrincipalName, ResultType, Duration")
         >>> display_dataframe(pivot_dataframe(df, "UserPrincipalName", "ResultType"))
         >>> by_user = pivot_dataframe(
@@ -282,7 +281,7 @@ def _finish(
     total_columns: list[str],
     source: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Reset ``out.attrs`` to ``kql_types``, ``pivot_totals`` and the partial flags of ``source``.
+    """Reset ``out.attrs`` to the pivot's own: types, totals and ``source``'s partial flags.
 
     ``pairs`` maps each cell column to its source value. If ``total_columns`` is non-empty, the
     last row of ``out`` (if it has rows) is the total row.

@@ -42,22 +42,19 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 Target = Literal["sentinel", "adx"]
 DEFAULT_TIMEOUT = 300
-# Largest timeout (seconds) every use accepts: it must fit a ``timedelta`` (the ADX request option)
-# and, with the Sentinel deadline margin added, a thread wait (``threading.TIMEOUT_MAX``, which is
-# about 292 years on Linux and macOS and about 49 days on Windows).
+# Largest timeout (seconds) a ``timedelta`` and a thread wait (``threading.TIMEOUT_MAX``, 49 days
+# on Windows) can hold, with the Sentinel deadline margin added.
 MAX_TIMEOUT = min(
     timedelta.max // timedelta(seconds=1), int(threading.TIMEOUT_MAX) - _CLIENT_SERVER_DELTA
 )
 RESULT_CACHE_SIZE = 32
-# Memory bounds of the result and batch window stores, measured with ``memory_usage(deep=True)``
-# (a nested ``dynamic`` value counts as one object). A result over MAX_ENTRY_BYTES is returned but
-# not cached; past MAX_STORE_BYTES in one store, its oldest entries are dropped.
+# Cache memory bounds, by ``memory_usage(deep=True)``: a larger result is returned but not
+# cached; past MAX_STORE_BYTES in one store, its oldest entries are dropped.
 MAX_ENTRY_BYTES = 128 * 1024**2
 MAX_STORE_BYTES = 512 * 1024**2
-# Batch windows are kept apart from the result cache, all windows of each of this many most
-# recently used batch queries, so a long batch cannot evict its own windows (see _cached_call).
-# Keyed by the batch query, then by the signed-in account's key and the window's fetch arguments;
-# each window holds its size in bytes.
+# Batch windows are stored apart from the result cache, for this many most recently used batch
+# queries, so a long batch cannot evict its own windows. Keyed by batch query, then by account key
+# and fetch arguments; each window holds its size in bytes.
 BATCH_CACHE_SIZE = 4
 _Tables = tuple[pd.DataFrame, ...]
 _batch_results: OrderedDict[tuple, dict[tuple, tuple[_Tables, int]]] = OrderedDict()
@@ -108,7 +105,6 @@ def _check_kql(kql: object) -> None:
 
 
 def _append_kql(kql: object, append: object) -> object:
-    """Return ``kql`` with ``append`` on a new line after it, or ``kql`` if ``append`` is None."""
     if append is None:
         return kql
     _check_kql(kql)
@@ -120,7 +116,6 @@ def _append_kql(kql: object, append: object) -> object:
 
 
 def _check_timeout(timeout: object) -> None:
-    """Raise ``ConfigurationError`` unless ``timeout`` is a positive ``int`` a timedelta holds."""
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise ConfigurationError(
             f"timeout must be a positive integer number of seconds, got {timeout!r}."
@@ -139,7 +134,6 @@ _clients_lock = threading.Lock()
 
 
 def _tracked(client: Any) -> Any:
-    """Remember ``client`` for :func:`_clear_clients` and return it."""
     with _clients_lock:
         _clients.append(client)
     return client
@@ -148,21 +142,19 @@ def _tracked(client: Any) -> Any:
 def _new_sentinel_client(
     workspace_id: str, resource_id: str, tenant_id: str | None
 ) -> SentinelClient:
-    """Build a Sentinel client for this workspace, resource ID and tenant."""
     with unexpected_errors(logger, "Sentinel client setup"):
         credential = get_credential(tenant_id)
     return SentinelClient(workspace_id, credential, resource_id=resource_id, tenant_id=tenant_id)
 
 
 def _new_adx_client(cluster_uri: str, tenant_id: str | None) -> ADXClient:
-    """Build an ADX client for this cluster and tenant (one serves every database on it)."""
+    """One ADX client serves every database on the cluster."""
     with unexpected_errors(logger, "ADX client setup"):
         credential = get_credential(tenant_id)
     return ADXClient(cluster_uri, credential=credential, tenant_id=tenant_id)
 
 
 def _close_client(client: Any) -> None:
-    """Close ``client`` if it can be; a failure is only logged."""
     try:
         if close := getattr(client, "close", None):
             close()
@@ -181,12 +173,7 @@ def _cached_client(account: str, build, *args):
 
 @contextmanager
 def _client(account: str | None, build, args: tuple, *, note_reuse: bool = False):
-    """Yield the client ``build(*args)`` makes for ``account``, the account read for this call.
-
-    A known account has one cached client per connection, closed by :func:`_clear_clients`;
-    ``note_reuse`` logs at DEBUG that it was reused. With an unknown account (None) nothing is
-    reused: the client serves this one block and is closed after it.
-    """
+    """Yield the cached client for ``account``; with None, a one-off client closed after use."""
     if account is None:
         client = build(*args)
         try:
@@ -202,7 +189,7 @@ def _client(account: str | None, build, args: tuple, *, note_reuse: bool = False
 
 
 def _clear_clients() -> None:
-    """Drop the cached Sentinel and ADX clients, closing those that can be, so new ones are made."""
+    """Drop the cached clients, closing those that can be."""
     _cached_client.cache_clear()
     with _clients_lock:
         clients = _clients[:]
@@ -221,10 +208,7 @@ def _sentinel_tables(
     timeout: int,
     profile: bool = False,
 ) -> tuple[pd.DataFrame, ...]:
-    """Fetch all tables of a Sentinel query; a partial result raises ``_PartialResult``.
-
-    ``account`` is the signed-in account read at the start of the call (see :func:`_client`).
-    """
+    """Fetch all tables of a Sentinel query; a partial result raises ``_PartialResult``."""
     logger.info("Result cache miss; running the query on Sentinel")
     try:
         with _client(
@@ -260,13 +244,7 @@ def _adx_tables(
     timeout: int,
     profile: bool = False,
 ) -> tuple[pd.DataFrame, ...]:
-    """Fetch all result tables of an ADX query or ``.show`` command.
-
-    A query is sent with the result limit raised to :data:`ADX_MAX_ROWS` rows and
-    :data:`ADX_MAX_BYTES` bytes and, unless the caller asked for fresh data, with
-    ``query_results_cache_max_age`` (see :func:`_server_cache_age`). ``account`` is the signed-in
-    account read at the start of the call (see :func:`_client`).
-    """
+    """Fetch all result tables of an ADX query or ``.show`` command."""
     logger.info("Result cache miss; running the query on ADX")
     props: dict[str, Any] = {"servertimeout": timedelta(seconds=timeout)}
     is_command = kql.lstrip().startswith(".")
@@ -282,12 +260,9 @@ def _adx_tables(
         return tuple(client.query_tables(kql, database, properties=props, **extra))
 
 
-# Windows of a batch that timed out, so a re-run goes straight to splitting them instead of
-# waiting a full timeout again. Keyed like the result cache (signed-in account, target,
-# connection, exact query text with the window's let-prefix, API time range, timeout); the value
-# is how long the attempt ran and when (time.monotonic()). Oldest entries are dropped past this
-# size, and an entry is forgotten after TIMED_OUT_TTL seconds, so a transient timeout does not
-# split the window for good. Cleared by clear_cache().
+# Batch windows that timed out, so a re-run splits them at once instead of waiting a full timeout.
+# Keyed like the result cache; the value is (elapsed seconds, time.monotonic()). Entries expire
+# after TIMED_OUT_TTL so a transient timeout does not split the window for good.
 TIMED_OUT_SIZE = 512
 TIMED_OUT_TTL = 30 * 60
 _timed_out: dict[tuple, tuple[float, float]] = {}
@@ -295,7 +270,6 @@ _timed_out_lock = threading.Lock()
 
 
 def _query_key(target: Target, kql: str, timespan: Timespan | None, timeout: int) -> tuple:
-    """The connection settings and arguments of a query, as the result cache sees them."""
     if target == "sentinel":
         return (
             "sentinel",
@@ -319,24 +293,18 @@ def window_key(target: Target, kql: str, timespan: Timespan | None, timeout: int
 class BatchRun:
     """One run of a batch query: its key in the window store and the windows it has used.
 
-    The key names the batch query only. Each stored window is keyed by the signed-in account too
-    (see :func:`_cached_call`), read per window, so an account switch during the run is seen.
-    ``generation`` is the cache generation at the start of the run: a window still running
-    after ``clear_cache()`` stores nothing and remembers no timeout.
+    ``generation`` is the cache generation at the start: a window still running after
+    ``clear_cache()`` stores nothing and remembers no timeout.
     """
 
     def __init__(self, target: Target, kql: str, timeout: int) -> None:
-        """Key the run by the batch query: ``kql`` without a window's prefix (reads the env)."""
+        """Key the run by ``kql`` without a window's prefix (reads the env)."""
         self.key = _query_key(target, kql, None, timeout)
         self.used: set[tuple] = set()
         self.generation = _generation
 
     def keep_only_used(self) -> None:
-        """Drop the stored windows of this batch query that this run did not use.
-
-        Called when the run succeeds, so the store holds one run per batch query, not every
-        range it was ever run over; a failed run keeps them all for the re-run.
-        """
+        """Drop the windows this run did not use; called on success, so a failed run keeps all."""
         with _batch_lock:
             windows = _batch_results.get(self.key, {})
             for window in windows.keys() - self.used:
@@ -344,7 +312,7 @@ class BatchRun:
 
 
 def remember_timed_out(key: tuple, elapsed: float, generation: int) -> None:
-    """Note that the window with this :func:`window_key` timed out after ``elapsed`` seconds.
+    """Note that the window with this key timed out after ``elapsed`` seconds.
 
     Nothing is noted if ``clear_cache()`` ran since ``generation`` was read, or if the account
     is unknown (the key starts with None).
@@ -377,12 +345,7 @@ _CONTAINERS = (dict, list, set)
 
 
 def _detach_containers(df: pd.DataFrame) -> None:
-    """Replace dict, list and set cells of object columns of ``df`` by deep copies, in place.
-
-    KQL ``dynamic`` values arrive as Python containers, which ``DataFrame.copy()`` would share
-    with the cached frame. Only object columns are scanned (when ``attrs["kql_types"]`` knows the
-    column, only a ``dynamic`` one), and only container cells are copied.
-    """
+    """Deep-copy dict, list and set cells of ``df`` in place: ``DataFrame.copy()`` shares them."""
     types = df.attrs.get("kql_types") or {}
     for position in range(df.shape[1]):
         kql_type = types.get(df.columns[position])
@@ -419,12 +382,10 @@ def _flag_partial(tables: list[pd.DataFrame], partial: bool) -> list[pd.DataFram
 
 
 def _nbytes(tables: _Tables) -> int:
-    """The memory the tables use, including the strings they hold."""
     return sum(int(df.memory_usage(index=True, deep=True).sum()) for df in tables)
 
 
 def _too_large(size: int) -> bool:
-    """Whether a result of ``size`` bytes is too large to cache (logs it at INFO)."""
     if size <= MAX_ENTRY_BYTES:
         return False
     logger.info(
@@ -436,7 +397,6 @@ def _too_large(size: int) -> bool:
 
 
 def _result_lookup(key: tuple) -> _Tables | None:
-    """The cached tables of a query, or None; marks the query as most recently used."""
     with _results_lock:
         entry = _results.get(key)
         if entry is None:
@@ -446,10 +406,7 @@ def _result_lookup(key: tuple) -> _Tables | None:
 
 
 def _result_store(key: tuple, tables: _Tables, size: int, generation: int) -> None:
-    """Keep the tables of a query, dropping the least recently used past the count or byte limit.
-
-    Nothing is kept if ``clear_cache()`` ran since ``generation`` was read.
-    """
+    """Keep the tables, dropping the least recently used past a limit; none after a clear."""
     with _results_lock:
         if generation != _generation:
             return
@@ -461,10 +418,7 @@ def _result_store(key: tuple, tables: _Tables, size: int, generation: int) -> No
 
 
 def _batch_lookup(run: BatchRun, window: tuple) -> _Tables | None:
-    """The stored tables of a batch window, or None; marks the batch as most recently used.
-
-    ``window`` is the signed-in account's key and the window's fetch arguments.
-    """
+    """The stored tables of a batch window, or None; marks the batch as most recently used."""
     with _batch_lock:
         run.used.add(window)
         windows = _batch_results.get(run.key)
@@ -554,7 +508,6 @@ def _warn_retention(kql: str, timespan: Timespan | None) -> None:
 
 
 def _with_profile(tables: list[pd.DataFrame], started: float, profile: bool) -> list[pd.DataFrame]:
-    """With ``profile``, set ``attrs["profile"]`` on the first table (adding one if none)."""
     if not profile:
         return tables
     tables = tables or [pd.DataFrame()]
@@ -577,13 +530,8 @@ def _query_sentinel(
 ) -> list[pd.DataFrame]:
     """Run ``kql`` on Sentinel with the API time range ``timespan`` and return all tables.
 
-    The retention warning is issued here, before the result cache, so a cached repeat warns too.
-    A batch passes ``check_retention=False`` and warns once for its whole range instead, and
-    ``warn_partial=False`` to summarise partial windows itself. Every returned table has
-    ``attrs["partial"]``. A partial result raises ``PartialResultError`` with ``raise_on_partial``;
-    otherwise it is returned (an empty table stands in if none arrived) and not cached. A batch
-    window passes ``batch`` (see :func:`_cached_call`). ``profile`` keeps the statistics in
-    ``attrs`` and always runs fresh, like ``cache=False``.
+    The retention warning comes before the cache lookup, so a cached repeat warns too; a batch
+    warns once for its whole range instead. A partial result is not cached.
     """
     cache = cache and not profile
     if check_retention:
@@ -627,11 +575,7 @@ def _query_adx(
     batch: BatchRun | None = None,
     profile: bool = False,
 ) -> list[pd.DataFrame]:
-    """Run ``kql`` (a query or ``.show`` command) on ADX and return all result tables.
-
-    A batch window passes ``batch`` (see :func:`_cached_call`). ``profile`` keeps the statistics
-    in ``attrs`` and always runs fresh, like ``cache=False``.
-    """
+    """Run ``kql`` (a query or ``.show`` command) on ADX and return all result tables."""
     cache = cache and not profile
     tenant_id = resolve_tenant_id()
     cluster_uri = resolve_cluster_uri()
@@ -691,7 +635,6 @@ def _run_query(
     debug: bool,
     profile: bool,
 ) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
-    """Validate the arguments, run the query and return its first table and all tables."""
     _check_kql(kql)
     _check_timeout(timeout)
     _check_bool("cache", cache)
@@ -741,18 +684,13 @@ def exec_query(
       ``SENTINEL_RESOURCE_GROUP`` and ``SENTINEL_WORKSPACE_NAME`` (the last three locate the
       workspace in Azure for the cost guard below).
     * ADX: ``ADX_CLUSTER_URI`` and ``ADX_DATABASE``. To use ADX features on a Sentinel workspace
-      (such as ``render anomalychart``, which Log Analytics does not offer), set
-      ``ADX_CLUSTER_URI`` to the workspace URL, ``https://adx.monitor.azure.com/subscriptions/
-      <GUID>/resourcegroups/<group>/providers/microsoft.operationalinsights/workspaces/<name>``
-      (or the same path on ``https://ade.loganalytics.io``). ``ADX_DATABASE`` is then not needed
-      and, if set, must name that workspace. These queries pass the cost guard below and need its
-      ARM permissions; the ``SENTINEL_*`` variables are not used.
+      (such as ``render anomalychart``), set ``ADX_CLUSTER_URI`` to its workspace URL and leave
+      ``ADX_DATABASE`` unset; see docs/notebook-setup.md.
     * Both: ``AZURE_TENANT_ID`` (optional; defaults to the Azure CLI's current tenant).
 
     Cost guard (Sentinel, and ADX on a workspace URL): a query may only read Analytics-plan
-    tables, because other plans bill per GB scanned. The KQL is checked before it is sent and a
-    query that fails, or whose table plans cannot be read, is never sent. This is a best-effort
-    check, not a guarantee; see docs/cost-guard.md.
+    tables, because other plans bill per GB scanned. A query that fails the check, or whose table
+    plans cannot be read, is never sent. Best effort, not a guarantee; see docs/cost-guard.md.
 
     Time range (Sentinel only) works like the Log Analytics portal's time picker:
 
@@ -763,26 +701,14 @@ def exec_query(
     * ``timespan`` is given and the KQL also has a time filter: both apply (so the narrower
       range wins) and a warning is logged.
 
-    A query counts as having a time filter when a ``where`` or ``filter`` clause references
-    ``TimeGenerated`` or ``Timestamp``, a time function (``ago()``, ``now()``, ``datetime()``,
-    ``todatetime()``, ``startofday()`` and the other ``startof*``/``endof*`` functions), or a
-    ``let`` variable assigned from one of those. Comments and string literals are ignored.
-    This is a heuristic: a filter it cannot see, such as one inside a stored function or saved
-    query, is not detected, so the 1-day default is applied on top of it. Pass ``timespan``
-    explicitly in that case. The filter may be anywhere, even in one ``let`` statement or a
-    ``join`` subquery: it counts for the whole query, so the other tables it reads are not
-    bounded by the 1-day default. Filter every table the query reads, or pass ``timespan``.
+    A time filter is a ``where`` or ``filter`` clause on ``TimeGenerated``, ``Timestamp`` or a
+    time function such as ``ago()``. One the check cannot see (in a stored function, say) is
+    missed, and one anywhere in the query counts for the whole query, so filter every table the
+    query reads or pass ``timespan``.
 
-    Caching: identical queries are answered from memory (keyed by target, connection settings,
-    KQL, time range, timeout and the signed-in Azure CLI account). A relative time range is not
-    re-evaluated on a hit, so the data is from when the query first ran. Failures, partial
-    results and very large results are not cached. Use ``cache=False`` or ``clear_cache()`` for
-    fresh data. The windows of ``exec_batch_query`` are cached apart from these.
-
-    An ADX query may return up to 10,000,000 rows and 2 GB (the service default is 500,000
-    rows and 64 MB), and with ``cache=True`` the service may answer from its own query results
-    cache: at most 5 minutes old, never from before the last ``clear_cache()``. Sentinel results
-    are limited by the service to 500,000 rows and 64 MB.
+    Caching: identical queries are answered from memory, so a relative time range is not
+    re-evaluated on a hit. Failures, partial results and very large results are not cached. Use
+    ``cache=False`` or ``clear_cache()`` for fresh data.
 
     Args:
         kql: The KQL query, a non-blank string. With ``target="adx"``, text starting with ``.``
@@ -817,48 +743,22 @@ def exec_query(
             response cache (``Cache-Control: no-cache``). Default false.
 
     Returns:
-        The first result table as a DataFrame, or an empty DataFrame if the query returned no
-        tables. Sentinel datetime columns are UTC-aware. ``df.attrs["kql_types"]`` maps each
-        column to its KQL type (``"long"``, ``"dynamic"`` ...), which ``display_dataframe`` uses.
-        If the query ends in ``| render <charttype> [with (...)]``, ``df.attrs["visualization"]``
-        is a dict of the render spec (and absent otherwise) for ``render_dataframe``:
-        ``"visualization"`` is the lower-case chart type, plus whichever render properties the
-        query sets (``"title"``, ``"xcolumn"``, ``"ycolumns"``, ``"series"``, ``"kind"``,
-        ``"ymin"`` ...). It is a copy, also from the cache. It is
-        set on the table it applies to (the first one on Sentinel), also for a partial result.
-        ``df.attrs["partial"]`` is always a bool: True if Sentinel returned only a partial result
-        (a warning is emitted and the data received is returned, so the frame may be incomplete),
-        False otherwise, including on ADX. A partial result is never cached. Nested ``dynamic``
-        values (dicts and lists) are copies: changing them does not alter the cached result. On
-        Sentinel, a ``UserWarning`` is also emitted (on cached repeats too) when the time range
-        starts before the Analytics retention of a table the query reads: the older rows are in
-        long-term retention, which these queries cannot read. Nothing is skipped.
+        The first result table, or an empty DataFrame if the query returned none. Sentinel
+        datetime columns are UTC-aware and nested ``dynamic`` values are copies.
+        ``df.attrs["kql_types"]``: each column's KQL type (``"long"``, ``"dynamic"`` ...).
+        ``df.attrs["visualization"]``: the render spec (``"visualization"`` is the lower-case chart
+        type, plus the query's render properties), only if the query ends in ``| render ...``.
+        ``df.attrs["partial"]``: True if Sentinel returned only partial data (with a warning),
+        False otherwise, including on ADX.
+        A Sentinel ``UserWarning`` is emitted when the time range starts before a table's
+        Analytics retention: older rows are in long-term retention and are not read.
 
     Raises:
-        ConfigurationError: ``kql`` or ``append`` is not a string or is blank (``append`` may
-            also be None), ``timeout`` is not a positive
-            integer or is above the largest allowed (about 292 years, 49 days on Windows),
-            ``cache``, ``raise_on_partial``, ``debug`` or ``profile`` is not a bool, ``target`` is
-            unknown, ``timespan`` is not one of the accepted forms (a positive ``timedelta``, or a
-            ``(start, end)`` / ``(start, timedelta)`` tuple of datetimes with a positive length),
-            ``timespan`` is combined with ``target="adx"``, a required environment variable is
-            unset or invalid (workspace ID not a GUID, workspace resource ID not an
-            ``/subscriptions/.../workspaces/<name>`` ID, tenant not a GUID or domain name,
-            cluster URI not a plain ``https://host`` URI on a Kusto cluster domain or the URL
-            of one workspace, blank database, ``ADX_DATABASE`` not the workspace in that URL),
-            the workspace ID and resource ID name different workspaces, an ADX management
-            command is not ``.show``, ADX KQL uses ``cluster()``, ``external_table()``,
-            ``externaldata`` or a data-reading plugin, or the cost guard rejects the query. It
-            is also a ``ValueError``.
-        QueryError: The service rejected or failed the query (bad KQL, authorisation, ...), or
-            the workspace's table plans could not be verified (the query was then not sent).
-            The message adds a hint for common HTTP statuses (401, 403, 504, ...). Subclasses
-            mark failures that may succeed if retried: ``QueryThrottledError`` (HTTP 429) and
-            ``QueryConnectionError`` (the connection failed before a response arrived: reset,
-            refused, timed out, DNS), both under ``QueryTransientError`` (also raised for HTTP
-            502/503). None of them is exported. An error nobody anticipated is logged at ERROR
-            with its traceback (to the ``security_notebook_tools`` logger) and raised as a
-            ``QueryError`` that chains the original.
+        ConfigurationError: Invalid arguments, environment variables or KQL, or the cost guard
+            rejects the query. Also a ``ValueError``.
+        QueryError: The service rejected or failed the query, or the table plans could not be
+            verified (the query is then not sent). ``QueryThrottledError``, ``QueryConnectionError``
+            and ``QueryTransientError`` mark failures worth retrying; none is exported.
         PartialResultError: Only with ``raise_on_partial=True``, on Sentinel: the result was
             partial. A ``QueryError``; ``partial_error`` holds the service error and
             ``partial_data`` the list of DataFrames received so far (each with
@@ -1012,17 +912,10 @@ def exec_query_runs(
 ) -> list[pd.DataFrame]:
     """Run the same query several times, profiled, and return one DataFrame per run.
 
-    Use it to measure a query reliably: pass the list to ``compare_performance``, which takes the
-    median of the runs and shows their spread. The runs go one after another, never in parallel.
-    Each run is profiled like ``exec_query(..., profile=True)``: it skips the local result cache,
-    on ADX the service's results cache, and on Sentinel the Log Analytics response cache, so every
-    run executes on the service. The service's own data caches still warm up, so ``warmup``
-    unmeasured runs go first and are discarded: they fill those caches so cold-cache runs do not
-    skew the measurements. No profile table is shown per run. The arguments, cost guard and time
-    range rules are those of ``exec_query``.
-
-    Warm-up runs count against the service and, for Sentinel, its query limits like any run;
-    ``runs`` and ``warmup`` are each capped at 100.
+    Pass the list to ``compare_performance`` for the median and spread. Runs go one after another
+    and, as with ``exec_query(..., profile=True)``, bypass every cache and show no profile table.
+    The ``warmup`` runs go first and are discarded; they count against the service's query limits
+    like any run. Other arguments, the cost guard and time range rules are those of ``exec_query``.
 
     Args:
         kql: The KQL query, as for ``exec_query``.
@@ -1034,7 +927,7 @@ def exec_query_runs(
         warmup: How many unmeasured runs to do first, an ``int`` from 0 to 100. Default 2.
         raise_on_partial: As for ``exec_query``. Default true: a partial run would skew the
             timings, and Log Analytics counts it as a failure, so repeating it can get the query
-            blocked for several minutes (``QueryCostError``).
+            blocked for several minutes.
         debug: If true, also print this call's DEBUG log records to the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
 
@@ -1044,9 +937,8 @@ def exec_query_runs(
         run, warm-up included, fails, its error is raised and no list is returned.
 
     Raises:
-        ConfigurationError: ``runs`` is not an ``int`` from 1 to 100, ``warmup`` is not an
-            ``int`` from 0 to 100, or any error
-            ``exec_query`` raises for the other arguments. It is also a ``ValueError``.
+        ConfigurationError: ``runs`` or ``warmup`` is out of range, or as for ``exec_query``.
+            Also a ``ValueError``.
         QueryError: As for ``exec_query``.
         PartialResultError: As for ``exec_query``.
 

@@ -39,9 +39,8 @@ _STRING = (
     r"[hH]?@\"(?:[^\"\r\n]|\"\")*\"|[hH]?@'(?:[^'\r\n]|'')*'"
     r"|[hH]?\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|[hH]?'(?:\\[^\r\n]|[^'\\\r\n])*'"
 )
-# What ``_refuse_hiding_literal`` looks at: the text between ``datetime`` or ``guid`` and the first
-# ``)`` after it, a plain string literal (which the scan reads correctly), and the characters
-# that make a body able to hide code.
+# For ``_refuse_hiding_literal``: the body of a datetime/guid call up to the first ``)``, a plain
+# string literal, and the characters that can hide code in a body.
 _CALL_BODY = re.compile(r"[ \t\r\n]*\(([^)]*)")
 _SIMPLE_STRING = re.compile(rf"\s*(?:{_STRING})\s*")
 _HIDING = re.compile(r"[\"'`~;|\r\n]|//")
@@ -125,10 +124,9 @@ ALLOWED_PLUGINS = frozenset(
     geo_polygon_lookup geo_line_lookup
     """.split()  # noqa: SIM905 (a word list is easier to maintain than many quoted strings)
 )
-# Built-in scalar, aggregate and window functions that may be called in Sentinel queries, by
-# exact name. A call to any other name must be a function bound with ``let`` in the query. In
-# particular the built-in Sentinel parsers (``_Im_*``, ``_ASim_*``), ``_GetWatchlist`` and saved
-# functions are not on this list. Case-sensitive, like the service.
+# Built-in functions that Sentinel queries may call, by exact name. Other names must be
+# ``let``-bound in the query (so parsers, ``_GetWatchlist`` and saved functions are out).
+# Case-sensitive.
 BUILTIN_CALLS = frozenset(
     """
     ago now datetime time timespan dynamic guid int long real double decimal bool boolean string
@@ -248,11 +246,11 @@ class Token(NamedTuple):
 
     @property
     def low(self) -> str:
-        """The lower-cased text, for case-insensitive comparison."""
+        """The lower-cased text."""
         return self.text.lower()
 
     def is_p(self, *chars: str) -> bool:
-        """True for a punctuation token whose text is one of ``chars``."""
+        """True for a punctuation token whose text is in ``chars``."""
         return self.kind == "p" and self.text in chars
 
     def is_kw(self, *names: str) -> bool:
@@ -322,14 +320,7 @@ def strip_noise(kql: str) -> str:
 def tokenize(kql: str) -> list[Token]:
     """Split ``kql`` into tokens, dropping whitespace and comments.
 
-    String literals become ``"str"`` tokens holding their inner text. A string literal that is
-    the only thing between ``[`` and ``]`` is an escaped identifier (``['My Table']``) and is
-    returned as a quoted ``"id"`` token instead, unless the brackets are clearly not a name (see
-    :func:`_indexes`): ``Props['key']``, ``datatable(a:string)['x']``, ``dynamic(['x'])``.
-    ``datetime(2026-01-01T00:00:00Z)`` and
-    ``guid(74be27de-1e4e-49d9-b579-fe0b331d3642)`` (a strictly matching unquoted body, see
-    ``_LITERAL_CALL``) give the tokens of ``datetime("2026-01-01T00:00:00Z")``: the name, ``(``,
-    a ``"str"`` token and ``)``.
+    String literals become ``"str"`` tokens holding their inner text.
 
     Raises:
         ConfigurationError: The text cannot be tokenized with certainty (see module docstring).
@@ -415,7 +406,7 @@ def tokenize(kql: str) -> list[Token]:
 
 
 def _string_run(tokens: list[Token], start: int) -> int:
-    """The number of string tokens in a row from ``start``."""
+    """Count the string tokens in a row from ``start``."""
     end = start
     while end < len(tokens) and tokens[end].kind == "str":
         end += 1
@@ -456,7 +447,7 @@ def _indexes(tokens: list[Token], in_dynamic: bool) -> bool:
 
 def _after_operator_params(tokens: list[Token]) -> bool:
     """True if ``tokens`` end with ``union|join|lookup`` and ``name = value`` parameters."""
-    j = len(tokens) - 1  # the last parameter's value
+    j = len(tokens) - 1
     while j >= 2 and tokens[j - 1].is_p("=") and tokens[j - 2].kind == "id":
         k = j - 2
         while k >= 2 and tokens[k - 1].is_p(".") and tokens[k - 2].kind == "id":

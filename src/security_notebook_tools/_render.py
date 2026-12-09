@@ -1,14 +1,7 @@
-"""Charts for queries that end in ``| render <charttype>``.
+"""Charts for queries that end in ``| render <charttype>``, drawn with Plotly (optional extra).
 
-``exec_query`` stores the render spec in ``df.attrs["visualization"]`` (see
-:func:`normalise_visualization`); :func:`render_dataframe` draws it with Plotly, which is an
-optional dependency (``pip install "security-notebook-tools[charts]"``) imported only when a chart
-is drawn.
-
-Everything that reaches Plotly as text (column names, category and series values, the render
-title and axis titles) is HTML-escaped first: Plotly interprets a small HTML subset (``<a href>``,
-``<b>``, ``<br>``, ``<span style>``) in titles, tick labels, legend entries and hover text, and
-query results are untrusted.
+Text that reaches Plotly (column names, series values, titles) is HTML-escaped, because Plotly
+interprets a small HTML subset and query results are untrusted.
 """
 
 from __future__ import annotations
@@ -91,9 +84,8 @@ DRACULA_TEMPLATE = {
         ],
     },
 }
-# Measured from the figure's edge, so Plotly reserves room for it below the x axis title. Past
-# maxheight (a share of the figure) it scrolls, so many series cannot squash the plot; traceorder
-# keeps a stacked chart's entries in query order, which Plotly would reverse.
+# Measured from the figure's edge so Plotly reserves room below the x axis title; scrolls past
+# maxheight; traceorder keeps stacked entries in query order (Plotly reverses them).
 LEGEND_BELOW = {
     "orientation": "h",
     "x": 0,
@@ -146,11 +138,8 @@ def normalise_visualization(raw: Any) -> dict[str, Any] | None:
     the dict or its JSON text.
 
     Returns:
-        A dict with ``visualization`` (the chart type, lower case) and, only when set, ``title``,
-        ``xtitle``, ``ytitle``, ``xcolumn``, ``ycolumns`` / ``series`` / ``anomalycolumns``
-        (lists of column names), ``kind``, ``legend``, ``xaxis``, ``yaxis``, ``ysplit`` (lower
-        case), ``accumulate`` (only when true), and ``ymin``, ``ymax``, ``xmin``, ``xmax``.
-        ``None`` if there is no chart type (the query had no ``render``).
+        A dict with ``visualization`` (the lower-case chart type) and the properties the render
+        sets, or ``None`` if there is no chart type.
     """
     if isinstance(raw, str | bytes):
         try:
@@ -208,7 +197,7 @@ def _esc(value: Any) -> str:
 
 
 def _load_plotly() -> Any:
-    """Import ``plotly.graph_objects`` or raise :class:`PlotlyMissingError`."""
+    """Import ``plotly.graph_objects`` or raise ``PlotlyMissingError``."""
     try:
         import plotly.graph_objects as go
     except ImportError as exc:
@@ -219,7 +208,6 @@ def _load_plotly() -> Any:
 
 
 def _template() -> dict[str, Any] | None:
-    """The Dracula template unless the user changed Plotly's default template, then ``None``."""
     import plotly.io as pio
 
     return DRACULA_TEMPLATE if pio.templates.default == "plotly" else None
@@ -456,7 +444,6 @@ def _groups(df: pd.DataFrame, plan: _Plan) -> list[tuple[str | None, pd.DataFram
 
 
 def _trace_name(group: str | None, column: str, many_columns: bool) -> str:
-    """Legend text for a series value and a y column (both escaped)."""
     if group is None:
         return _esc(column)
     return f"{group}: {_esc(column)}" if many_columns else group
@@ -558,7 +545,6 @@ def _card(go: Any, df: pd.DataFrame) -> Any:
 
 
 def _table(go: Any, df: pd.DataFrame) -> Any:
-    """A Plotly table of every column."""
     cells = [
         _labels(df.iloc[:, i], "numeric" if _kind_of(df, i) == "numeric" else "other")
         for i in range(df.shape[1])
@@ -580,7 +566,6 @@ def _axis_range(spec: dict[str, Any], low: str, high: str, log: bool) -> list[An
 
 
 def _style(fig: Any, spec: dict[str, Any], plan: _Plan, chart: str) -> None:
-    """Apply title, axis titles, legend, axis type and limits."""
     horizontal = chart == "barchart"
     layout: dict[str, Any] = {}
     if spec.get("title"):
@@ -620,7 +605,7 @@ def _style(fig: Any, spec: dict[str, Any], plan: _Plan, chart: str) -> None:
 
 
 def _hidden_keys(hidden: Any) -> list[str]:
-    """``hidden`` as a list of legend entries, or raise ``ValueError``."""
+    """``hidden`` as a list of entries, or raise ``ValueError``."""
     if hidden is None:
         return []
     if isinstance(hidden, str):
@@ -633,12 +618,7 @@ def _hidden_keys(hidden: Any) -> list[str]:
 
 
 def _hide(fig: Any, chart: str, keys: list[str]) -> None:
-    """Start the legend entries ``keys`` switched off, so that clicking one draws it.
-
-    Plotly leaves the legend out of a chart with one trace, and ``legend=hidden`` removes it, but a
-    switched-off entry needs it to be clicked back on, so the legend is turned on here. A key that
-    is not in the legend warns: a series value can be absent from one run of a query.
-    """
+    """Start the legend entries ``keys`` switched off; a key not in the legend warns."""
     if chart == "piechart":
         labels = fig.data[0].labels
         entries = [] if labels is None else list(labels)
@@ -708,7 +688,7 @@ def render_dataframe(
 ) -> Any:
     """Draw the chart a query asked for with ``| render <charttype>``.
 
-    :func:`exec_query` and :func:`exec_batch_query` store the render operator's chart type and
+    ``exec_query`` and ``exec_batch_query`` store the render operator's chart type and
     properties in ``df.attrs["visualization"]``; this draws them with Plotly. It needs the optional
     ``charts`` extra: ``pip install "security-notebook-tools[charts]"``.
 
@@ -741,20 +721,15 @@ def render_dataframe(
     ``3Dchart``, ``treemap``, ``sankey``, ``plotly`` ...) is refused; figure JSON in the data is
     never interpreted.
 
-    Charts use a dark theme with the Dracula colours. If ``plotly.io.templates.default`` has been
-    changed from Plotly's own ``"plotly"``, that template is used instead; for one chart,
-    ``fig.update_layout(template="plotly")`` switches it back to light. The legend sits underneath
-    the chart whichever template is used; ``fig.update_layout(legend=...)`` moves it.
+    Charts use a dark theme with the Dracula colours (a changed ``plotly.io.templates.default``
+    is used instead) and the legend sits below the chart; both can be changed on the figure.
 
     ``title`` sets the chart's title, replacing any ``title`` in the render properties, and is
     escaped like them. ``title=""`` draws no title.
 
-    ``hidden`` starts legend entries switched off: they are left out of the chart but stay in the
-    legend, and clicking one draws it. Name an entry exactly as the legend shows it: a y column
-    (``Count``), a series value (``fail``), both when there are several y columns (``fail: Count``),
-    or a slice of a ``piechart``. The legend is always shown when an entry is hidden, even with
-    ``legend=hidden``. A name the legend does not have warns and is otherwise ignored, because a
-    series value can be absent from one run of a query. ``card`` and ``table`` have no legend.
+    ``hidden`` starts legend entries switched off (a click draws them): a y column, a series
+    value, ``series: column`` when there are several y columns, or a ``piechart`` slice. A name
+    the legend lacks warns. The legend is shown whenever an entry is hidden.
 
     Args:
         df: A result with ``attrs["visualization"]``. It is not modified.
@@ -820,9 +795,9 @@ def render_dataframes(
     hidden: Sequence[str | Iterable[str] | None] | None = None,
     debug: bool = False,
 ) -> None:
-    """Draw the chart of each DataFrame of a list with :func:`render_dataframe`, in order.
+    """Draw the chart of each DataFrame of a list with ``render_dataframe``, in order.
 
-    Use it on the list :func:`exec_query_replace` or :func:`exec_query_runs` returns. Every chart
+    Use it on the list ``exec_query_replace`` or ``exec_query_runs`` returns. Every chart
     is built before any is shown, so an error shows none, and each is then shown in the cell's
     output (a list of figures returned from a cell would not be drawn).
 
@@ -830,15 +805,15 @@ def render_dataframes(
         dfs: A list or tuple of DataFrames, each with ``attrs["visualization"]``. An empty one
             shows nothing.
         titles: One chart title per frame, in the same order, each as ``title`` of
-            :func:`render_dataframe` (None keeps the render's title). Default none.
+            ``render_dataframe`` (None keeps the render's title). Default none.
         hidden: One entry per frame, in the same order, each as ``hidden`` of
-            :func:`render_dataframe`: a legend entry, a list of them, or None. Default none.
-        debug: As for :func:`render_dataframe`.
+            ``render_dataframe``: a legend entry, a list of them, or None. Default none.
+        debug: As for ``render_dataframe``.
 
     Raises:
         ValueError: ``dfs`` is not a list or tuple, ``titles`` or ``hidden`` is not a list or
-            tuple with one entry per frame, or :func:`render_dataframe` raises it for a frame.
-        ConfigurationError: :func:`render_dataframe` raises it for a frame, or no IPython kernel
+            tuple with one entry per frame, or ``render_dataframe`` raises it for a frame.
+        ConfigurationError: ``render_dataframe`` raises it for a frame, or no IPython kernel
             (such as a Jupyter notebook) is running.
 
     Example:

@@ -449,7 +449,6 @@ _debug: contextvars.ContextVar[_DebugScope | None] = contextvars.ContextVar(
 
 
 def debug_active() -> bool:
-    """Whether the calling context is inside a :func:`debug_scope`."""
     scope = _debug.get()
     return scope is not None and scope.active
 
@@ -536,7 +535,6 @@ def project_root(start: Path | None = None) -> Path:
 
 
 def log_file_path() -> Path:
-    """Return the path of ``notebooks.log`` in the current project root."""
     return project_root() / LOG_FILE_NAME
 
 
@@ -659,7 +657,6 @@ class _UtcFormatter(logging.Formatter):
     converter = time.gmtime
 
     def formatMessage(self, record: logging.LogRecord) -> str:
-        """Format the line, filling in `` [<notebook>]`` (empty when it is unknown)."""
         name = notebook_name()
         setattr(record, _NOTEBOOK_ATTR, f" [{name}]" if name else "")
         return super().formatMessage(record)
@@ -673,7 +670,6 @@ class _RedactingFormatter(_UtcFormatter):
     """UTC formatter that escapes line breaks (no forged records) and redacts every line."""
 
     def formatMessage(self, record: logging.LogRecord) -> str:
-        """Format the line and escape carriage returns and line feeds in it."""
         return super().formatMessage(record).replace("\r", "\\r").replace("\n", "\\n")
 
     def formatException(self, ei: Any) -> str:
@@ -684,7 +680,7 @@ class _RedactingFormatter(_UtcFormatter):
             return "<traceback unavailable>"
 
     def format(self, record: logging.LogRecord) -> str:
-        """Format ``record`` and redact the result (message, traceback and stack alike)."""
+        """Redact the whole result: message, traceback and stack."""
         cached = record.exc_text
         if record.exc_info:
             record.exc_text = None  # never reuse text another handler rendered unredacted
@@ -724,7 +720,7 @@ class _ProjectFileHandler(logging.Handler):
         return _is_package_record(record) or record.levelno >= logging.WARNING
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Append one formatted record; if the file is unusable, warn once and drop it."""
+        """Warn once and drop the record if the file is unusable."""
         path = None
         try:
             path = log_file_path()
@@ -742,7 +738,7 @@ class _ProjectFileHandler(logging.Handler):
             self._warn_once(path, exc)
 
     def _truncate_if_stale(self) -> None:
-        """Truncate the open file if it was last modified on an earlier UTC date."""
+        """Start a new file each UTC day."""
         assert self._stream is not None
         fd = self._stream.fileno()
         info = os.fstat(fd)
@@ -750,7 +746,7 @@ class _ProjectFileHandler(logging.Handler):
             os.ftruncate(fd, 0)
 
     def _replaced(self, path: Path) -> bool:
-        """Whether ``path`` no longer names the file we have open (deleted or replaced)."""
+        """Whether the open file was deleted or replaced."""
         try:
             info = os.stat(path, follow_symlinks=False)
         except OSError:
@@ -776,7 +772,6 @@ class _ProjectFileHandler(logging.Handler):
                 stream.close()
 
     def close(self) -> None:
-        """Close the open file, if any."""
         self._close_stream()
         super().close()
 
@@ -791,11 +786,9 @@ class _CellHandler(logging.Handler):
         self.setFormatter(_UtcFormatter(LOG_FORMAT, DATE_FORMAT))
 
     def filter(self, record: logging.LogRecord) -> bool:  # type: ignore[override]
-        """Pass records at the handler level while a debug scope is active."""
         return debug_active() and super().filter(record)
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Write one formatted line to the cell, silently dropping it on any error."""
         try:
             scope = _debug.get()
             stream = scope.stream if scope is not None else None
@@ -839,5 +832,5 @@ _install(file_handler, cell_handler)
 
 
 def close_log_file() -> None:
-    """Close the log file's stream; it is reopened on the next record."""
+    """Reopened on the next record."""
     file_handler._close_stream()

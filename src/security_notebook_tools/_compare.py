@@ -295,7 +295,6 @@ def _summary_html(summary: _Summary) -> str:
 
 
 def _join(names: list[str]) -> str:
-    """Names as "A", "A and B" or "A, B and C"."""
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
@@ -485,7 +484,6 @@ def _runs_of(number: int, query: object) -> list[pd.DataFrame]:
 
 
 def _labels_for(labels: Sequence[str] | None, count: int) -> list[str]:
-    """The validated labels, or "Query 1" ... "Query N"."""
     if labels is None:
         return [f"Query {k}" for k in range(1, count + 1)]
     if isinstance(labels, str) or not isinstance(labels, Sequence):
@@ -513,13 +511,9 @@ def compare_performance(
 
     Run each query with ``profile=True`` first, or with ``exec_query_runs`` for several runs. Each
     argument is one query: a DataFrame (one run) or a list of DataFrames (several runs). The table
-    has one row per metric (time, CPU, memory, data scanned, cache, network, result size) and a
-    "Value" column per query, the median over its runs. With two or more runs a query also has a
-    "Spread" column (the run range as a percent of the median). "vs best" is the change from the
-    best query's median in that row; it is red only when the run ranges do not overlap. In a
-    notebook a short analysis follows the table: the best query per category and overall, by
-    clear wins outside run-to-run noise. A batch result is totalled over its windows. The frames
-    are not modified.
+    has one row per metric and a "Value" column per query (the median over its runs). "vs best" is
+    the change from the best query in that row, red only when the run ranges do not overlap. In a
+    notebook a short analysis names the best query per category and overall.
 
     Args:
         *queries: Two or more queries. Each is a DataFrame or a non-empty list or tuple of

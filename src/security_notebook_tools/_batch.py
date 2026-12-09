@@ -78,21 +78,16 @@ _COMPARISONS = frozenset({"<", ">", "<=", ">=", "==", "!=", "<>", "=~", "!~"})
 _OP_CHARS = frozenset("<>=!~")
 _ARITHMETIC = frozenset("+-*/%")
 
-# Log Analytics runs 5 queries per user at once and queues the rest on the server, where the
-# wait counts against the timeout; more workers than that gain nothing. ADX shares its limit
-# with everyone using the cluster.
+# Log Analytics runs 5 queries per user at once and queues the rest, counting the wait against
+# the timeout. ADX shares its limit with everyone using the cluster.
 MAX_WORKERS = 5
 # Most windows one batch may be cut into: a tiny ``interval`` over a long range is a mistake.
 MAX_WINDOWS = 10_000
-# A window that fails transiently (throttled, connection dropped) is retried this many times,
-# waiting a random time (full jitter) between 0 and
-# min(_BACKOFF_CAP, _BACKOFF_BASE * 2 ** retries_so_far) seconds.
+# Transient failures are retried with full-jitter exponential backoff.
 _MAX_RETRIES = 4
 _BACKOFF_BASE = 2.0
 _BACKOFF_CAP = 30.0
-# When the service says how long to wait (a ``Retry-After`` header), wait that long instead, at
-# most _RETRY_AFTER_CAP seconds, plus a random 0 to _RETRY_AFTER_JITTER seconds so that the
-# workers do not all resume together.
+# A ``Retry-After`` header overrides the backoff; the jitter keeps workers from resuming together.
 _RETRY_AFTER_CAP = 300.0
 _RETRY_AFTER_JITTER = 5.0
 # One top-level window, split tree included, may run for at most this many times ``timeout``
@@ -120,7 +115,6 @@ class _WindowTimeout(QueryTimeoutError):
     """
 
     def __init__(self, message: str, elapsed: float, detail: str = "") -> None:
-        """Store how long the attempt ran, and what happened, alongside the message."""
         super().__init__(message)
         self.elapsed = elapsed
         self.detail = detail or f"the query timed out after {elapsed:.0f} s"
@@ -282,12 +276,10 @@ class _Concurrency:
     """How many windows may run at once; a throttled window halves it (down to 1) for good."""
 
     def __init__(self, limit: int) -> None:
-        """Start at ``limit`` windows at once."""
         self.limit = limit
         self._lock = threading.Lock()
 
     def throttled(self) -> None:
-        """Halve the limit, rounded down to at least 1, and log the change."""
         with self._lock:
             before = self.limit
             self.limit = max(1, before // 2)
@@ -309,12 +301,7 @@ def _wait_seconds(value: object) -> float | None:
 
 
 def _retry_after(exc: BaseException) -> float | None:
-    """The seconds the service asked to wait, from a ``Retry-After`` header, or None.
-
-    The package error is mapped from an SDK error that is chained to it: azure-core's
-    ``HttpResponseError`` (Sentinel) has ``.response``, Kusto's ``KustoServiceError`` (ADX) has
-    ``.http_response``; both hold the response headers.
-    """
+    """The ``Retry-After`` seconds from the chained SDK error (Sentinel or ADX), or None."""
     for error in _chain(exc):
         for attribute in ("response", "http_response"):
             headers = getattr(getattr(error, attribute, None), "headers", None)
@@ -334,7 +321,6 @@ def _retry_delay(exc: BaseException, retries: int) -> float:
 
 
 def _sleep(delay: float, stop: threading.Event) -> bool:
-    """Wait ``delay`` seconds; return True if ``stop`` was set meanwhile."""
     return stop.wait(delay)
 
 
@@ -808,56 +794,26 @@ def exec_batch_query(
 ) -> pd.DataFrame:
     """Run the same KQL once per consecutive time window and merge the results.
 
-    Use it when a query is too big for one run or needs a longer period than one query allows.
-    The period from ``start`` to ``end`` is split into windows of ``interval``, the last clipped
-    to ``end``. When the period is relative to now (``start`` is a ``timedelta`` and ``end`` is
-    not given), windows are instead cut at multiples of ``interval`` from 1970-01-01 UTC
-    (midnight UTC for the default 1 day), so the first window is clipped to ``start`` and there
-    may be one window more. Each run goes through the same checks as ``exec_query``, including
-    the Sentinel cost guard.
+    Use it when a query is too big for one run. Each window goes through the same checks as
+    ``exec_query``, including the Sentinel cost guard, and is cached separately, so a re-run
+    after a failure reuses the windows that succeeded. Partial windows and windows ending less
+    than 30 minutes before now are not cached. The first window runs alone (so a bad query
+    fails once); the rest run in parallel when ``max_workers`` is above 1 and there are more
+    than 2 windows. The first failure stops the batch. Transient errors are retried a few times.
 
-    Each window is cached separately (see ``exec_query``), so re-running a batch after a failure
-    or an interrupt reuses the windows that succeeded. Partial windows, and windows ending less
-    than 30 minutes before now (their last rows may still be arriving), are not cached.
-
-    By default the windows run one after another, oldest first. With ``max_workers`` above 1 the
-    first window runs alone (so a bad query fails once), then the rest run in parallel. The
-    first failure stops the batch: windows not yet started are skipped and that window's error
-    is raised.
-
-    A window that fails with a transient error (throttling, a dropped connection, HTTP 502/503)
-    is retried a few times with a growing wait, and a warning names the reason; throttling also
-    lowers how many windows run at once. Other errors are not retried. A timeout fails with a
-    ``QueryTimeoutError`` naming the window; use a smaller ``interval`` or a larger ``timeout``,
-    or ``min_interval`` to split the slow windows automatically.
-
-    Window bounds reach the query in three ways:
+    Gotchas:
 
     * ``BatchStart`` and ``BatchEnd`` are ``datetime`` values defined in front of your KQL. The
-      window is half-open, so the KQL must filter with
-      ``TimeGenerated >= BatchStart and TimeGenerated < BatchEnd`` (any column or expression in
-      place of ``TimeGenerated``; ``BatchStart <= x`` and ``BatchEnd > x`` also work). Both
-      comparisons must appear, and any other comparison of the two variables is rejected before
-      any query is sent, so a row on a boundary is counted in one window only. Other uses, such
-      as ``extend WindowStart = BatchStart``, are fine.
-    * Sentinel also sends each window as the API time range. The 1-day default and the "set in
-      query" rules of ``exec_query`` do not apply; the window is the time range.
-    * ADX has no API time range; the filter above is what windows the query.
-
-    Aggregations (``summarize``, ``count``, ``dcount``, ``top`` ...) run per window, so by
-    default they are NOT combined: a ``count()`` gives one row per window, and ``dcount`` or
-    ``top`` results can overlap between windows. To combine them, pass ``merge_on`` (the columns
-    to group by), ``agg_column`` (the columns to aggregate) and optionally ``agg_func``; the
-    merged rows are then grouped and aggregated, which replaces the manual pandas step. This is
-    correct for raw rows with any function. For per-window ``summarize`` output use only
-    functions that can be re-combined: ``"sum"`` of counts or sums, ``"min"`` of mins, ``"max"``
-    of maxes. A mean of means, a sum of ``dcount`` or a ``nunique`` of per-window values is
-    wrong. For an average, ``summarize`` the sum and the count per window, re-aggregate both with
-    ``"sum"``, then divide in pandas. Null keys are kept as their own group, as in KQL.
-
-    The window check is a text heuristic: it cannot tell whether the filter restricts every table
-    the query reads. A ``union`` or ``join`` side that is not filtered on the window returns all
-    of its rows once per window, so filter every side. Only the first result table is kept.
+      window is half-open, so filter with
+      ``TimeGenerated >= BatchStart and TimeGenerated < BatchEnd``. Both comparisons must
+      appear and any other comparison of the two is rejected before any query is sent. The
+      check is a text heuristic: it cannot tell whether every table the query reads is
+      filtered, so filter every ``union`` or ``join`` side.
+    * Aggregations (``summarize``, ``count``, ``top`` ...) run per window and are NOT combined
+      by default. Pass ``merge_on``, ``agg_column`` and ``agg_func`` to combine them, using only
+      functions that can be re-combined (``"sum"`` of counts or sums, ``"min"``, ``"max"``). A
+      mean of means or a sum of ``dcount`` is wrong.
+    * Only the first result table is kept.
 
     Args:
         kql: The KQL query, a non-blank string. It must not begin with ``.`` on ADX (management
@@ -868,17 +824,13 @@ def exec_batch_query(
             aligns the windows to ``interval`` as described above.
         end: The end of the period (exclusive); defaults to now in UTC. A naive datetime is
             taken to be UTC.
-        append: As for ``exec_query``: KQL added after ``kql`` on a new line, and the combined
-            text is what every window runs and every check sees. It applies per window, so
-            ``"| sample 10"`` gives up to 10 rows per window before they are merged.
+        append: As for ``exec_query``. It applies per window, so ``"| sample 10"`` gives up to
+            10 rows per window.
         interval: The length of each window (default 1 day); must be positive and give at most
             10,000 windows.
-        min_interval: Split a window that times out into two halves, run oldest first, and again
-            down to this length, instead of failing the batch. A window shorter than this that
-            times out fails with ``QueryTimeoutError``. Default None (no splitting). Must be
-            positive and not longer than ``interval``. Every split is logged at WARNING. With
-            ``cache=True`` a window that timed out is remembered until ``clear_cache()``, so a
-            re-run splits it at once.
+        min_interval: Split a window that times out in halves, down to this length, instead of
+            failing the batch. Default None (no splitting). Must be positive and not longer
+            than ``interval``.
         target: ``"sentinel"`` (default) or ``"adx"``.
         timeout: Server-side timeout in seconds for each window (default 300); must be a
             positive ``int``.
@@ -894,19 +846,14 @@ def exec_batch_query(
             ``agg_column`` is an error.
         cache: If true (default), each window may be served from, and kept in, the in-memory
             result cache (see above). Pass false to run every window and keep none.
-        raise_on_partial: Sentinel only. If true, a window whose result is partial (the service
-            returned some data and an error) fails the batch with ``PartialResultError`` naming
-            the window; it is not retried or split. Default false: the partial data is kept, the
-            frame is marked (see Returns) and one notice summarises the partial windows.
+        raise_on_partial: Sentinel only. If true, a partial window fails the batch with
+            ``PartialResultError``. Default false: the partial data is kept and marked (see
+            Returns).
         debug: If true, also print this call's DEBUG log records to the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
-        profile: If true, run every window fresh (as with ``cache=False``) and collect each
-            query's performance statistics (see ``exec_query``). ``df.attrs["profile"]`` is
-            then a list with one dict per window that returned a result (split halves count
-            separately), sorted by start: ``{"window_start", "window_end", "client_elapsed_seconds",
-            <service metrics>}``. One total table is shown in the cell: the window count, the
-            wall time of the whole call, and each metric summed over the windows (timespans as
-            durations; ``peak`` metrics take the maximum). Default false.
+        profile: If true, run every window fresh (as with ``cache=False``) and collect
+            performance statistics as for ``exec_query``: ``df.attrs["profile"]`` is a list with
+            one dict per window, sorted by start, and a total table is shown. Default false.
 
     Returns:
         The window results concatenated in window order with a fresh index. Windows with no
@@ -914,7 +861,7 @@ def exec_batch_query(
         returned. ``df.attrs["kql_types"]`` is taken from the windows' results, adding columns
         that only later windows have.
 
-        ``df.attrs["visualization"]`` (the ``| render`` spec; see :func:`exec_query`) is set when
+        ``df.attrs["visualization"]`` (the ``| render`` spec; see ``exec_query``) is set when
         every window that returned a table has the same one, and absent otherwise (no render, or
         windows that disagree). It is dropped when ``merge_on`` and ``agg_column`` re-aggregate
         the rows, because the columns change.
@@ -936,25 +883,13 @@ def exec_batch_query(
         ``mean``, ``median``, ``std`` and ``var``, and has no entry otherwise.
 
     Raises:
-        ConfigurationError: ``kql`` is not a string or is blank, ``append`` is neither None
-            nor a non-blank string, ``start`` is not a datetime or timedelta, ``end`` is not a
-            datetime or ``None``, ``interval`` is not a positive
-            ``timedelta``, ``min_interval`` is not a positive ``timedelta`` or is longer than
-            ``interval``, ``timeout`` is not a positive integer, ``cache``, ``raise_on_partial``,
-            ``debug`` or ``profile`` is not a bool, ``max_workers`` is not an
-            integer from 1 to 5, ``start`` is not before ``end``, ``interval`` cuts the range
-            into more than 10,000 windows, ``target`` is unknown, the ADX
-            KQL is a management command, the KQL does not filter with ``>= BatchStart`` and
-            ``< BatchEnd`` (checked before any query, on both targets), defines ``BatchStart`` or
-            ``BatchEnd``, compares them in any other form,
-            ``merge_on`` and ``agg_column`` are not given together, are empty, not column names,
-            repeated or overlapping, ``agg_func`` is not a name or callable or is given without
-            ``agg_column``, a named column is not in the result (checked after the first
-            window, before the rest run), or any error ``exec_query`` raises for configuration
-            or the cost guard. It is also a ``ValueError``. If the aggregation of the merged rows
-            fails after the windows ran (for example keys of mixed types), the error also has
-            the merged, not aggregated DataFrame (with ``attrs`` as in Returns) as its
-            ``partial_data`` attribute, so the data of a long batch is not lost.
+        ConfigurationError: An argument is invalid (type, range, or more than 10,000 windows),
+            the KQL does not filter on ``>= BatchStart`` and ``< BatchEnd`` or defines or
+            otherwise compares them, the ADX KQL is a management command, ``merge_on`` and
+            ``agg_column`` are inconsistent or name a column missing from the result, or
+            ``exec_query`` raises a configuration or cost-guard error. It is also a ``ValueError``.
+            If aggregating the merged rows fails after the windows ran, the error's
+            ``partial_data`` attribute holds the merged, not aggregated DataFrame.
         PartialResultError: Only with ``raise_on_partial=True``, on Sentinel: a window's result
             was partial. The message names the window; ``partial_error`` and ``partial_data``
             are those of the window's error. Not retried.

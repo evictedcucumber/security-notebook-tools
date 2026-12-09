@@ -17,7 +17,7 @@ logger = logging.getLogger("security_notebook_tools.agg")
 
 
 class _DefaultAgg(str):
-    """The default ``agg_func``; a ``str`` that equals "sum" but tells "not passed" by identity."""
+    """A "sum" that is told apart from a passed ``"sum"`` by identity."""
 
     __slots__ = ()
 
@@ -29,12 +29,10 @@ _REAL_TYPE = {"mean", "median", "std", "var"}
 
 
 def agg_name(func: str | Callable[..., Any]) -> str:
-    """The name of an ``agg_func`` for messages and logs: the string, or the callable's name."""
     return func if isinstance(func, str) else getattr(func, "__name__", repr(func))
 
 
 def _names(value: str | Sequence[str], label: str) -> list[str]:
-    """Return ``value`` as a list of column names, or raise ``ConfigurationError``."""
     items = [value] if isinstance(value, str) else list(value)
     if not items:
         raise ConfigurationError(f"{label} must not be empty.")
@@ -47,7 +45,6 @@ def _names(value: str | Sequence[str], label: str) -> list[str]:
 
 
 def _check_columns(df: pd.DataFrame, needed: list[str], where: str = "the query result") -> None:
-    """Raise ``ConfigurationError`` if ``df`` lacks any of the ``needed`` columns."""
     missing = [name for name in needed if name not in df.columns]
     if missing:
         raise ConfigurationError(
@@ -59,7 +56,6 @@ def _check_columns(df: pd.DataFrame, needed: list[str], where: str = "the query 
 def _check_agg_args(
     merge_on: str | Sequence[str], agg_column: str | Sequence[str], agg_func: Any
 ) -> tuple[list[str], list[str]]:
-    """Validate ``merge_on``, ``agg_column`` and ``agg_func``; return the key and value names."""
     keys = _names(merge_on, "merge_on")
     cols = _names(agg_column, "agg_column")
     both = [name for name in keys if name in cols]
@@ -73,7 +69,6 @@ def _check_agg_args(
 
 
 def _agg_type(func: str | Callable[..., Any], original: str | None) -> str | None:
-    """The KQL type of an aggregated column, or None when it cannot be known."""
     if not isinstance(func, str):
         return None
     if func in _SAME_TYPE:

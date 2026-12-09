@@ -115,16 +115,14 @@ def _keepalive_options() -> list[tuple[int, int, int]]:
 
 
 class _KeepAliveAdapter(HTTPAdapter):
-    """A requests adapter whose connections send TCP keepalive probes while they wait."""
+    """Requests adapter whose connections send TCP keepalive probes while they wait."""
 
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        """Create the pool with the keepalive options and azure-core's read block size."""
         kwargs["socket_options"] = [*HTTPConnection.default_socket_options, *_keepalive_options()]
         kwargs["blocksize"] = 32768
         super().init_poolmanager(*args, **kwargs)
 
     def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
-        """Give connections to a proxy the same keepalive options."""
         kwargs["socket_options"] = [*HTTPConnection.default_socket_options, *_keepalive_options()]
         return super().proxy_manager_for(proxy, **kwargs)
 
@@ -152,10 +150,9 @@ def _deadline_for(server_timeout: int | None) -> float | None:
 def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str) -> T:
     """Run ``func`` on a helper thread and give up on it after ``deadline`` seconds.
 
-    The transport's read timeout restarts with every socket read, so it cannot bound the total
-    time. A timed-out call is not cancelled: the daemon helper thread (a copy of the caller's
-    context, never shared) and its socket stay busy until the SDK call ends. The shared client is
-    not closed to abort it, which would break other requests.
+    The read timeout restarts with every socket read, so it cannot bound the total time. A timed-out
+    call is not cancelled (its daemon thread and socket stay busy until the SDK call ends), and
+    the shared client is deliberately not closed to abort it, which would break other requests.
 
     Raises:
         QueryTimeoutError: ``func`` did not finish within ``deadline`` seconds.
@@ -233,21 +230,10 @@ class SentinelClient:
         resource_id: str | None = None,
         tenant_id: str | None = None,
     ) -> None:
-        """Create a client.
-
-        Args:
-            workspace_id: Log Analytics workspace ID. Defaults to ``$SENTINEL_WORKSPACE_ID``.
-            credential: Credential to use. Defaults to :func:`get_credential`.
-            resource_id: ARM resource ID of the same workspace, used to read table plans for
-                the cost guard. Defaults to the ID built from
-                ``$SENTINEL_SUBSCRIPTION_ID``, ``$SENTINEL_RESOURCE_GROUP`` and
-                ``$SENTINEL_WORKSPACE_NAME``.
-            tenant_id: Tenant, used for the credential and the policy cache. Defaults to
-                ``$AZURE_TENANT_ID``.
+        """Create a client; unset arguments default to the ``SENTINEL_*`` and tenant variables.
 
         Raises:
-            ConfigurationError: No workspace ID or resource ID was given or set, or one is
-                malformed.
+            ConfigurationError: A workspace ID or resource ID is missing or malformed.
         """
         self.workspace_id = resolve_workspace_id(workspace_id)
         self.resource_id = resolve_workspace_resource_id(resource_id)
@@ -278,6 +264,7 @@ class SentinelClient:
         Raises:
             QueryTimeoutError: The request took longer than ``server_timeout`` plus
                 ``_CLIENT_SERVER_DELTA`` seconds in total.
+            QueryError: The client is closed.
         """
         transport: dict[str, Any] = {}
         if profile:
@@ -397,10 +384,7 @@ class SentinelClient:
     def warn_retention(self, kql: str, timespan: Timespan | None) -> None:
         """Warn if ``timespan`` reaches back past what the tables ``kql`` reads keep in Analytics.
 
-        Logs at WARNING (table names, never the query) and issues a ``UserWarning``. Nothing is
-        said without a known start (``timespan`` of ``None``) or a known retention. This is
-        advice only: it never raises and never changes what a query does, so any problem here
-        (such as the policy not being readable) is left to the query itself to report.
+        Logs at WARNING (table names, never the query). Advice only; never raises.
         """
         try:
             now = datetime.now(UTC)
@@ -436,28 +420,16 @@ class SentinelClient:
     ) -> list[pd.DataFrame]:
         """Run ``kql`` and return every result table as a DataFrame.
 
-        The query may only read Analytics-plan tables (see :func:`check_sentinel_query`).
-
-        Args:
-            kql: The KQL query.
-            timespan: A ``timedelta``, a ``(start, end)`` / ``(start, timedelta)`` tuple, or
-                ``None`` (no time restriction beyond the query itself).
-            raise_on_partial: Raise instead of warning when the result is partial.
-            server_timeout: Server-side timeout in seconds. The HTTP read timeout is raised to
-                match (plus 30 seconds), so a value above azure-core's 300-second default
-                takes effect.
-            profile: Ask the service for query statistics and keep them in
-                ``attrs["_statistics"]`` of the first table.
+        The query may only read Analytics-plan tables. ``server_timeout`` also raises the HTTP read
+        timeout, so a value above azure-core's default takes effect. ``profile`` keeps the service
+        statistics in ``attrs[STATISTICS_ATTR]`` of the first table.
 
         Raises:
-            ConfigurationError: The cost guard rejects the query, or the workspace ID does not
-                match the resource ID.
-            QueryError: The table plans could not be verified, or the service returned an error.
-            QueryTimeoutError: HTTP 504/408 or no answer within ``server_timeout`` plus 30
-                seconds (the request is then abandoned).
-            QueryTransientError: A failure that may succeed if retried (HTTP 502/503).
-            QueryThrottledError: The service throttled the request (HTTP 429).
-            QueryConnectionError: The connection failed before a response arrived.
+            ConfigurationError: The cost guard rejects the query, or the workspace and resource
+                IDs differ.
+            QueryError: The table plans could not be verified or the service returned an error;
+                subclasses cover timeouts, throttling, connection failures and other transient
+                errors.
             PartialResultError: The result was partial and ``raise_on_partial`` is set.
         """
         ids = (self.resource_id, self.workspace_id, self.tenant_id)
@@ -536,8 +508,7 @@ class SentinelClient:
     ) -> pd.DataFrame:
         """Run ``kql`` and return the first result table (empty DataFrame if none).
 
-        Takes the same arguments as :meth:`query_tables`, except ``profile``, and raises the same
-        errors.
+        Takes the arguments of ``query_tables`` except ``profile``, and raises the same errors.
         """
         tables = self.query_tables(
             kql,

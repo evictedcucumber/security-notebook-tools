@@ -1,14 +1,4 @@
-"""Azure Data Explorer (Kusto) queries via ``azure-kusto-data``.
-
-Handles both KQL queries and management commands (``.show ...``). Access is read-only and cannot
-reach the Sentinel data lake or Log Analytics workspaces (which bill per GB scanned): such cluster
-URIs are rejected on construction and ``cluster()``, ``external_table()``, ``externaldata`` and
-data-reading ``evaluate`` plugins are rejected in queries and commands.
-
-The exception is the URL of one Log Analytics workspace on the ADX proxy, for ADX features such as
-``render anomalychart``. Every query sent to it passes the Sentinel cost guard first
-(:mod:`._tablepolicy`): only Analytics-plan tables of that workspace may be read.
-"""
+"""Read-only Azure Data Explorer queries and ``.show`` commands; the Sentinel cost guard applies."""
 
 from __future__ import annotations
 
@@ -71,18 +61,13 @@ logger = logging.getLogger("security_notebook_tools.adx")
 
 
 def _table_to_df(table: Any) -> pd.DataFrame:
-    """Convert a primary result table, recording its column types under ``KQL_TYPES_ATTR``."""
     df = dataframe_from_result_table(table)
     df.attrs[KQL_TYPES_ATTR] = {c.column_name: str(c.column_type).lower() for c in table.columns}
     return df
 
 
 def _visualizations(response: Any) -> dict[Any, Any]:
-    """Map ``TableId`` to the raw render spec of every ``Visualization`` row of the response.
-
-    The ``QueryProperties`` table holds ``(TableId, Key, Value)`` rows; ``Value`` is JSON text (or
-    already a dict) with PascalCase keys. Anything unexpected is skipped.
-    """
+    """Map ``TableId`` to the raw render spec from the ``QueryProperties`` table."""
     found: dict[Any, Any] = {}
     tables = getattr(response, "tables", None)
     if not isinstance(tables, list | tuple):
@@ -101,7 +86,6 @@ def _visualizations(response: Any) -> dict[Any, Any]:
 
 
 def _attach_visualizations(response: Any, dfs: list[pd.DataFrame]) -> None:
-    """Store each render spec in ``attrs`` of the primary table it belongs to (else the first)."""
     specs = _visualizations(response)
     if not specs or not dfs:
         return
@@ -125,11 +109,6 @@ _READONLY_OPTION = "request_readonly"
 
 def _check_read_only_command(text: str) -> None:
     """Refuse a management command that is not one plain ``.show`` statement.
-
-    Ignoring comments, the text must start with ``.show`` followed by a space, ``|`` or the end,
-    hold no ``;``, and use ``.`` only for member access, unspaced between a name, ``)`` or ``]``
-    and a name (``db.T``, ``parse_json(x).Foo``, ``a[0].b``). A pipe after the command is still
-    allowed.
 
     Raises:
         ConfigurationError: The command is not a single read-only ``.show``.
@@ -158,7 +137,7 @@ def _check_read_only_command(text: str) -> None:
 
 
 def _check_not_a_command(text: str) -> None:
-    """Refuse query text whose first token is ``.`` (a command hidden behind a comment).
+    """Refuse a command hidden behind a comment in query text.
 
     Raises:
         ConfigurationError: The query starts with a management command.
@@ -184,7 +163,6 @@ def _throttled(exc: KustoError, status: int | None, codes: list[str]) -> bool:
 
 
 def _status(exc: KustoServiceError) -> int | None:
-    """The HTTP status of a Kusto error's response, or None if absent or not an int."""
     status = getattr(getattr(exc, "http_response", None), "status_code", None)
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
@@ -203,20 +181,10 @@ class ADXClient:
         *,
         tenant_id: str | None = None,
     ) -> None:
-        """Create a client.
-
-        Args:
-            cluster_uri: Cluster URI (``https`` only) or workspace URL. Defaults to
-                ``$ADX_CLUSTER_URI``.
-            database: Default database. Defaults to ``$ADX_DATABASE``; may be left unset if
-                every call passes a database, or on a workspace URL.
-            credential: Credential to use. Defaults to :func:`get_credential`.
-            tenant_id: Tenant, used for the credential and the policy cache. Defaults to
-                ``$AZURE_TENANT_ID``.
+        """Create a client; arguments default to the ``ADX_*`` and ``AZURE_TENANT_ID`` variables.
 
         Raises:
-            ConfigurationError: No cluster URI was given or set, or the cluster URI or
-                database name is invalid.
+            ConfigurationError: No cluster URI, or the cluster URI or database name is invalid.
         """
         self.cluster_uri = resolve_cluster_uri(cluster_uri)
         self.database = resolve_database(database)
@@ -240,20 +208,11 @@ class ADXClient:
         self._client.close()
 
     def _db(self, database: str | None) -> str:
-        """Resolve the database: argument, then client default, then ``$ADX_DATABASE``.
-
-        On a workspace URL it is always the workspace (see :func:`resolve_adx_database`).
-        """
+        """Resolve the database; on a workspace URL it is always the workspace."""
         return resolve_adx_database(self.cluster_uri, database or self.database)
 
     def _check_workspace(self, kind: str, text: str) -> None:
-        """Apply the cost guard to a request for a workspace URL (no-op on a real cluster).
-
-        Raises:
-            ConfigurationError: A command is more than plain words after ``.show``, or the cost
-                guard rejects the query.
-            QueryError: The table plans could not be verified, so the query must not be sent.
-        """
+        """Apply the cost guard to a workspace-URL request (no-op on a real cluster)."""
         resource_id = self.workspace_resource_id
         if resource_id is None:
             return
@@ -272,10 +231,9 @@ class ADXClient:
 
     @staticmethod
     def _props(properties: Properties) -> ClientRequestProperties:
-        """Copy ``properties`` into a plain ``ClientRequestProperties`` with read-only forced on.
+        """Copy ``properties`` with read-only forced on, in any spelling.
 
-        The caller's object is left alone (and a subclass, which could change how the options are
-        serialised, is not kept), and any spelling of the option is replaced.
+        A plain copy, not the caller's object or subclass, so serialisation cannot be altered.
         """
         props = ClientRequestProperties()
         if isinstance(properties, ClientRequestProperties):
@@ -293,10 +251,7 @@ class ADXClient:
 
     @staticmethod
     def _call(kind: str, execute: Any, db: str, text: str, props: Any) -> Any:
-        """Send the request and map every known SDK failure to a ``QueryError`` that explains it.
-
-        Anything not mapped here propagates; the caller turns it into an "unexpected" error.
-        """
+        """Send the request and map known SDK failures to a ``QueryError``."""
         try:
             with dependency_call(
                 logger, f"Kusto {kind}", database=mask_name(db), kql=fingerprint(text)
@@ -353,12 +308,7 @@ class ADXClient:
         properties: Properties,
         profile: bool = False,
     ) -> list[pd.DataFrame]:
-        """Run a ``"query"`` or ``"command"`` and return its primary result tables.
-
-        Every request is sent with ``request_readonly`` set, commands must be ``.show``, and
-        text that could reach the data lake or other services is refused before any request. On
-        a workspace URL the cost guard runs too (see :meth:`_check_workspace`).
-        """
+        """Run a ``"query"`` or ``"command"`` read-only and return its primary result tables."""
         if kind == "command":
             _check_read_only_command(text)
         else:
@@ -402,10 +352,9 @@ class ADXClient:
 
         Args:
             kql: The KQL query.
-            database: Database to run against. Defaults to the client's database.
+            database: Defaults to the client's database.
             properties: Request options, as a dict or ``ClientRequestProperties``.
-            profile: Keep the query's resource statistics in ``attrs["_statistics"]`` of the
-                first table (None if the service sent none).
+            profile: Keep resource statistics in ``attrs["_statistics"]`` of the first table.
 
         Raises:
             ConfigurationError: No database, the KQL uses a construct that could reach the Sentinel
@@ -413,7 +362,7 @@ class ADXClient:
                 workspace or the cost guard rejects the query.
             QueryError: The table plans of a workspace URL could not be verified, or the service
                 returned an error.
-            QueryTransientError: A failure that may succeed if retried (see ``TRANSIENT_STATUS``).
+            QueryTransientError: A failure that may succeed if retried.
             QueryConnectionError: The connection failed before a response arrived.
             QueryThrottledError: The service throttled the request (HTTP 429 or a throttling
                 error).
@@ -428,11 +377,7 @@ class ADXClient:
         *,
         properties: Properties = None,
     ) -> pd.DataFrame:
-        """Run ``kql`` and return the first primary result table (empty DataFrame if none).
-
-        Takes the same arguments as :meth:`query_tables`, except ``profile``, and raises the same
-        errors.
-        """
+        """Run ``kql`` like ``query_tables`` (no ``profile``); return the first table."""
         tables = self.query_tables(kql, database, properties=properties)
         return tables[0] if tables else pd.DataFrame()
 
@@ -443,12 +388,6 @@ class ADXClient:
         *,
         properties: Properties = None,
     ) -> pd.DataFrame:
-        """Run a ``.show`` management command (e.g. ``".show tables"``), return its first table.
-
-        Any other management command raises ``ConfigurationError`` before a request is made.
-
-        Takes the same arguments as :meth:`query_tables`, except ``profile``, and raises the same
-        errors.
-        """
+        """Run a ``.show`` command like ``query``; any other command is refused."""
         tables = self._execute("command", command, database, properties)
         return tables[0] if tables else pd.DataFrame()

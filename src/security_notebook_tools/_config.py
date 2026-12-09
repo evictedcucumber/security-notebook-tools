@@ -1,9 +1,4 @@
-"""Environment-variable names and lookup helpers.
-
-Variables are read at call time, never cached. An explicit value takes precedence over the
-variable. Resolved values are validated, so a malformed setting fails early with a
-:class:`ConfigurationError`. Logging here is DEBUG only and never includes values.
-"""
+"""Environment-variable names, lookup and validation; a malformed setting fails early."""
 
 from __future__ import annotations
 
@@ -42,12 +37,8 @@ _RESOURCE_ID_RE = re.compile(
     rf"/workspaces/{_WORKSPACE_NAME_PATTERN}",
     re.IGNORECASE | re.ASCII,
 )
-# Kusto cluster domains, taken from the trusted-endpoint list of azure-kusto-data
-# (wellKnownKustoEndpoints.json): public, US government, China, and the other sovereign clouds.
-# The Sentinel data lake (``api.securityplatform.microsoft.com``) and the Log Analytics /
-# Application Insights / Azure Monitor ADX proxies (``ade.*``, ``adx.*``) are on that list too but
-# reach Basic, Auxiliary and data lake data, which bill per GB scanned, so they are deliberately
-# absent here (for the one exception see ``_WORKSPACE_PROXY_HOSTS``).
+# Host list copied from azure-kusto-data. The data lake and the Log Analytics ADX proxies are
+# left out because they bill per GB scanned (exception: ``_WORKSPACE_PROXY_HOSTS``).
 _KUSTO_SUFFIXES = (
     ".kusto.windows.net",
     ".kustomfa.windows.net",
@@ -90,14 +81,7 @@ _HOST_RE = re.compile(r"\[[^\]]*\]|[^:]+")
 
 
 def _shown(value: str) -> str:
-    """Describe ``value`` for an error message without echoing a possible secret.
-
-    A URL shows its scheme and host only (no user info, port, path, query or fragment), and
-    only its scheme if the value holds an ``@`` anywhere, since a password can contain ``/``,
-    ``?`` and ``#``. A short value of plain characters (letters, digits and ``space _ . ( ) / :
-    -``) with no run of more than 12 letters or digits is quoted. Anything else shows its length
-    and first few characters.
-    """
+    """Describe ``value`` for an error message without echoing a possible secret."""
     url = _URL_RE.match(value)
     if url:
         if "@" in value:
@@ -111,7 +95,6 @@ def _shown(value: str) -> str:
 
 
 def from_env(value: str | None, var: str) -> str | None:
-    """Return ``value`` if given, else the (non-empty) environment variable ``var``, else None."""
     if value:
         logger.debug("%s: using the value passed in", var)
         return value
@@ -121,7 +104,6 @@ def from_env(value: str | None, var: str) -> str | None:
 
 
 def require(value: str | None, var: str, what: str) -> str:
-    """Like :func:`from_env`, but raise :class:`ConfigurationError` when neither is set."""
     resolved = from_env(value, var)
     if not resolved:
         raise ConfigurationError(f"No {what} configured: set the ${var} environment variable.")
@@ -129,7 +111,6 @@ def require(value: str | None, var: str, what: str) -> str:
 
 
 def validate_guid(value: str, var: str) -> str:
-    """Return ``value`` stripped, if it is a GUID in the 8-4-4-4-12 hex form."""
     value = value.strip()
     if not _GUID_RE.fullmatch(value):
         raise ConfigurationError(f"Invalid ${var}: expected a GUID, got {_shown(value)}.")
@@ -137,7 +118,6 @@ def validate_guid(value: str, var: str) -> str:
 
 
 def validate_resource_group(value: str, var: str = RESOURCE_GROUP_VAR) -> str:
-    """Return ``value`` stripped, if it is a resource group name (1-90 ASCII characters)."""
     value = value.strip()
     if not _RESOURCE_GROUP_RE.fullmatch(value):
         raise ConfigurationError(
@@ -148,7 +128,6 @@ def validate_resource_group(value: str, var: str = RESOURCE_GROUP_VAR) -> str:
 
 
 def validate_workspace_name(value: str, var: str = WORKSPACE_NAME_VAR) -> str:
-    """Return ``value`` stripped, if it is a workspace name (4-63 ASCII letters, digits, ``-``)."""
     value = value.strip()
     if not _WORKSPACE_NAME_RE.fullmatch(value):
         raise ConfigurationError(
@@ -158,7 +137,6 @@ def validate_workspace_name(value: str, var: str = WORKSPACE_NAME_VAR) -> str:
 
 
 def validate_workspace_resource_id(value: str, var: str | None = None) -> str:
-    """Return ``value`` stripped, if it is a Log Analytics workspace resource ID."""
     value = value.strip()
     if not _RESOURCE_ID_RE.fullmatch(value):
         subject = f"${var}" if var else "workspace resource ID"
@@ -170,7 +148,6 @@ def validate_workspace_resource_id(value: str, var: str | None = None) -> str:
 
 
 def validate_tenant_id(value: str, var: str = TENANT_ID_VAR) -> str:
-    """Return ``value`` stripped, if it is a tenant GUID or a DNS-style domain name."""
     value = value.strip()
     if not _DOMAIN_RE.fullmatch(value):
         raise ConfigurationError(
@@ -234,20 +211,7 @@ def validate_cluster_uri(value: str, var: str = CLUSTER_URI_VAR) -> str:
 
 
 def validate_database(value: str, var: str = DATABASE_VAR) -> str:
-    """Check that ``value`` is a usable ADX database name.
-
-    Permissive: only empty or whitespace-only names and control characters are rejected.
-
-    Args:
-        value: The candidate name; surrounding whitespace is ignored.
-        var: Environment variable name, used in the error message.
-
-    Returns:
-        The name with surrounding whitespace removed.
-
-    Raises:
-        ConfigurationError: The name is blank or contains control characters.
-    """
+    """Return ``value`` stripped; only blank names and control characters are rejected."""
     stripped = value.strip()
     if not stripped:
         raise ConfigurationError(f"Invalid ${var}: the database name is blank.")
@@ -262,16 +226,7 @@ def resolve_workspace_id(value: str | None = None) -> str:
 
 
 def resolve_workspace_resource_id(value: str | None = None) -> str:
-    """Return the validated workspace ARM resource ID.
-
-    An explicit ``value`` (internal and test use) is validated as a full resource ID. Otherwise
-    the ID is assembled from ``$SENTINEL_SUBSCRIPTION_ID``, ``$SENTINEL_RESOURCE_GROUP`` and
-    ``$SENTINEL_WORKSPACE_NAME``, all three required and each validated; the assembled string is
-    validated again as defense in depth.
-
-    Raises:
-        ConfigurationError: A variable is missing or invalid.
-    """
+    """Return the validated workspace resource ID, from ``value`` or ``SENTINEL_*`` variables."""
     if value:
         return validate_workspace_resource_id(value)
     subscription = validate_guid(
@@ -303,10 +258,7 @@ def resolve_database(value: str | None = None) -> str | None:
 
 
 def workspace_of_cluster(cluster_uri: str) -> str | None:
-    """Return the workspace resource ID of a validated cluster URI, or None for a real cluster.
-
-    :func:`validate_cluster_uri` allows a path only on a workspace URL, where it is that ID.
-    """
+    """Return the workspace resource ID in a validated cluster URI, or None for a real cluster."""
     return urlsplit(cluster_uri).path or None
 
 
