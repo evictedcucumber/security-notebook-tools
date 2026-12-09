@@ -2,10 +2,9 @@
 
 ## Logging
 
-Every log record at INFO and above is appended to `notebooks.log` in your project root (the
-first directory, walking up from the working directory, that contains `.git` or
-`pyproject.toml`). The file is created with permissions 0600 and keeps only the current UTC day.
-Nothing is printed to the notebook cell unless you ask for it with `debug=True` (see
+Every log record at INFO and above is appended to `notebooks.log` in your project root (found by
+walking up to the nearest `.git` or `pyproject.toml`). Only the current UTC day is kept. Nothing
+is printed to the notebook cell unless you ask for it with `debug=True` (see
 [Debug output](#debug-output-in-the-cell)). Add `notebooks.log` to your `.gitignore`.
 
 Each line is an RFC 3339 UTC timestamp, the level, the logger name, the notebook in brackets and
@@ -22,9 +21,9 @@ query. Warnings and errors from the Azure SDK (`azure.*`) go to the file too.
 | Level | Meaning |
 | --- | --- |
 | DEBUG | Internal detail. Never written to the file. |
-| INFO | An operation starting or completing: entry and result summary (rows, columns, duration), cache hit or miss, each dependency call, cost guard passed. |
-| WARNING | Recoverable or refused: a failed dependency call, a batch retry, partial results, a call rejected by validation or the cost guard. |
-| ERROR | The operation failed and an exception reaches you; an unexpected error also logs a traceback. |
+| INFO | An operation starting or completing, with a result summary. |
+| WARNING | Recoverable or refused: a failed dependency call, partial results, a rejected query. |
+| ERROR | The operation failed and an exception reaches you. |
 
 **Never logged:** KQL text (only a fingerprint, `kql=hmac:<12 hex> len=<n>`), result values,
 environment variable values, HTTP headers, tokens and credentials. Workspace, cluster and

@@ -8,14 +8,10 @@ developing this repository itself, see the README and `.vscode/` in the repo.
 ```sh
 uv init --python 3.14 my-sec-notebooks
 cd my-sec-notebooks
-uv add git+https://github.com/evictedcucumber/security-notebook-tools@<full-commit-sha>
 uv add --dev ipykernel
 ```
 
-Pin to a full commit SHA, since tags can be moved and an install without a ref takes whatever
-`main` is. A release tag also works, for example `@v15.2.1`. Other install options (editable
-checkout, pip, the `notebook` extra that brings `ipykernel`) are in the
-[README](../README.md#install).
+Install the package as described in the [README](../README.md#install), pinned to a commit SHA.
 
 ## 2. Pick a kernel
 
@@ -35,18 +31,14 @@ uv run python -m ipykernel install --user --name my-sec-notebooks --display-name
 az login
 ```
 
-Set the variables listed in [api.md](api.md#environment-variables). For Sentinel, the
-subscription, resource group and workspace name let the [cost guard](cost-guard.md#cost-guard)
-read the workspace's table plans, so your identity needs
-`Microsoft.OperationalInsights/workspaces/tables/read` and `.../savedSearches/read` on the
-workspace (Log Analytics Reader includes both). If the plans cannot be read, queries are not
-sent.
+Set the variables listed in [api.md](api.md#environment-variables). Sentinel also needs two
+permissions; see [cost-guard.md](cost-guard.md#cost-guard).
 
 Put the variables in a `.env` file in the project root (copy
 [.env.example](../.env.example) and add `.env` to `.gitignore`). VS Code loads it into notebook
 kernels through `python.envFile` (below); restart the kernel after editing it. Jupyter outside
-VS Code does not read it. Or set them with `os.environ[...] = ...` in a cell; they are read on
-every call. Treat `.env` as trusted input; see [cost-guard.md](cost-guard.md#security).
+VS Code does not read it. Or set them with `os.environ[...] = ...` in a cell. Only load a `.env`
+you trust; see [cost-guard.md](cost-guard.md#security).
 
 ### Find the values with the Azure CLI
 
@@ -84,10 +76,8 @@ df = exec_query("SigninLogs | take 100")
 df.head()
 ```
 
-A query that reads a non-Analytics table (or uses `search`, `union *`, saved functions and so on)
-raises an error naming the reason and is not sent. What runs is logged to `notebooks.log` in the
-project root (gitignore it); notebook files store their outputs, so see
-[Notebook outputs](logging.md#notebook-outputs) before sharing one.
+See [cost-guard.md](cost-guard.md) for which queries are refused, and
+[logging.md](logging.md) for the log and for stripping notebook outputs before sharing.
 
 ## VS Code workspace settings
 

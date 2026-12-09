@@ -8,10 +8,8 @@ Prerequisites:
 - Python 3.14 or newer.
 - The [Azure CLI](https://learn.microsoft.com/cli/azure/) signed in with `az login`.
   Authentication uses the Azure CLI credential only.
-- Read access to the Sentinel workspace and/or ADX database you want to query. For Sentinel you
-  also need `Microsoft.OperationalInsights/workspaces/tables/read` and
-  `Microsoft.OperationalInsights/workspaces/savedSearches/read` on the workspace (for example
-  the Log Analytics Reader role), which the cost guard uses (see [docs/cost-guard.md](docs/cost-guard.md)).
+- Read access to the Sentinel workspace and/or ADX database you want to query. Sentinel also needs
+  two extra permissions; see [docs/cost-guard.md](docs/cost-guard.md#cost-guard).
 
 ## Install
 
@@ -39,13 +37,8 @@ With pip (append `@<full-commit-sha>` to pin it):
 pip install git+https://github.com/evictedcucumber/security-notebook-tools
 ```
 
-To register a Jupyter kernel from the project's environment, add the `notebook` extra
-(it installs `ipykernel`): `uv add "security-notebook-tools[notebook] @ git+https://github.com/evictedcucumber/security-notebook-tools"`.
-See [docs/notebook-setup.md](docs/notebook-setup.md) for kernel and VS Code setup.
-
-Charts (`render_dataframe`) need Plotly, an optional extra:
-`uv add "security-notebook-tools[charts] @ git+https://github.com/evictedcucumber/security-notebook-tools"`
-or `pip install "security-notebook-tools[charts] @ git+https://github.com/evictedcucumber/security-notebook-tools"`.
+Optional extras, installed as `"security-notebook-tools[extra] @ git+<url>"`: `notebook`
+(`ipykernel`, for a Jupyter kernel) and `charts` (Plotly, for `render_dataframe`).
 
 ## Quick start
 
@@ -67,26 +60,21 @@ df = exec_query("SigninLogs | take 100")  # last 1 day by default
 df.head()
 ```
 
-Importing the package attaches the `notebooks.log` handler (see [docs/logging.md](docs/logging.md))
-and, in IPython, makes every displayed DataFrame show a row count above the table (see
-[docs/api.md](docs/api.md#row-count)).
-
 Sentinel queries may only read Analytics-plan tables. This cost guard is a best-effort
 client-side check, not a guarantee; see [docs/cost-guard.md](docs/cost-guard.md#limits).
 
 ## Configuration
 
-Set the four `SENTINEL_*` variables above (Sentinel is the default target), or
-`ADX_CLUSTER_URI` and `ADX_DATABASE` for Azure Data Explorer. They are read on every call. Every
-variable is described in [docs/api.md](docs/api.md#environment-variables), and
-[docs/notebook-setup.md](docs/notebook-setup.md) shows how to look the values up with the Azure
-CLI and load them from a `.env` file (copy [.env.example](.env.example)). Do not load a `.env`
-you do not trust; see [docs/cost-guard.md](docs/cost-guard.md#security).
+Set the four `SENTINEL_*` variables above (the default target), or `ADX_CLUSTER_URI` and
+`ADX_DATABASE` for Azure Data Explorer. Variables are listed in
+[docs/api.md](docs/api.md#environment-variables); [docs/notebook-setup.md](docs/notebook-setup.md)
+shows how to look the values up and load them from a `.env` file (copy
+[.env.example](.env.example)). Never load a `.env` you do not trust; see [docs/cost-guard.md](docs/cost-guard.md#security).
 
 ## Usage
 
 Every function is documented in its docstring: run `help(exec_query)` in a notebook. The
-functions are listed in [docs/api.md](docs/api.md).
+functions are listed in the [API reference](docs/api.md).
 
 ## Development
 
