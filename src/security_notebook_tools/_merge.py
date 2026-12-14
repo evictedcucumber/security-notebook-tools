@@ -25,6 +25,7 @@ def merge_dataframe(
     agg_column: str | Sequence[str],
     agg_func: str | Callable[..., Any] = _DEFAULT_AGG,
     *,
+    ignore_empty: bool = False,
     debug: bool = False,
 ) -> pd.DataFrame:
     """Merge rows that share a key: group by ``merge_on`` and aggregate ``agg_column``.
@@ -48,21 +49,25 @@ def merge_dataframe(
         agg_func: How to aggregate every ``agg_column`` (default ``"sum"``): any pandas
             ``GroupBy.agg`` function name (``"sum"``, ``"min"``, ``"max"``, ``"mean"``,
             ``"count"``, ``"first"``, ``"last"`` ...) or a callable.
+        ignore_empty: If true, an empty list or tuple for ``df`` is accepted and gives an empty
+            DataFrame with the ``merge_on`` then ``agg_column`` columns. Default false: it raises.
         debug: If true, also print this call's DEBUG log records to the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A new DataFrame with one row per distinct key sorted by the keys, with the ``merge_on``
-        columns then the ``agg_column`` columns and a fresh index. ``attrs["kql_types"]`` keeps
-        the key types; an aggregated column keeps its type for ``sum``, ``min``, ``max``,
-        ``first`` and ``last``, becomes ``long`` for ``count``, ``nunique`` and ``size``,
-        ``real`` for ``mean``, ``median``, ``std`` and ``var``, and has no entry otherwise.
+        columns then the ``agg_column`` columns and a fresh index (no rows for an empty ``df``).
+        ``attrs["kql_types"]`` keeps the key types; an aggregated column keeps its type for
+        ``sum``, ``min``, ``max``, ``first`` and ``last``, becomes ``long`` for
+        ``count``, ``nunique`` and ``size``, ``real`` for ``mean``, ``median``, ``std`` and ``var``,
+        and has no entry otherwise.
         ``attrs["partial"]`` is True if any input had it True.
 
     Raises:
-        ConfigurationError: ``df`` is not a DataFrame or a non-empty sequence of DataFrames;
-            ``merge_on`` or ``agg_column`` is empty, not column names, repeated or overlapping;
-            ``agg_func`` is not a name or callable; ``debug`` is not a bool; a named column is
+        ConfigurationError: ``df`` is not a DataFrame or a non-empty sequence of DataFrames (an
+            empty list or tuple is allowed with ``ignore_empty``); ``merge_on`` or ``agg_column``
+            is empty, not column names, repeated or overlapping; ``agg_func`` is not a name or
+            callable; ``debug`` or ``ignore_empty`` is not a bool; a named column is
             not in the DataFrame; or pandas cannot aggregate. It is also a ``ValueError``.
 
     Example:
@@ -85,10 +90,11 @@ def merge_dataframe(
         agg_column=agg_column,
         agg_func=agg_name(agg_func) if callable(agg_func) or isinstance(agg_func, str) else None,
     ) as call:
+        _check_bool("ignore_empty", ignore_empty)
         if (
             isinstance(frames, str)
             or not isinstance(frames, Sequence)
-            or not frames
+            or not (frames or (ignore_empty and isinstance(frames, (list, tuple))))
             or not all(isinstance(item, pd.DataFrame) for item in frames)
         ):
             raise ConfigurationError(
@@ -97,6 +103,8 @@ def merge_dataframe(
             )
         keys, cols = _check_agg_args(merge_on, agg_column, agg_func)
         _check_bool("debug", debug)
+        if not frames:
+            return pd.DataFrame(columns=[*keys, *cols])
         merged = _merge(list(frames)) if len(frames) > 1 else frames[0]
         if not len(merged.columns):
             out = merged.copy()

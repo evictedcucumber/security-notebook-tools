@@ -254,6 +254,34 @@ def test_bad_df(bad):
         merge_dataframe(bad, "K", "V")
 
 
+@pytest.mark.parametrize("empty", [[], ()])
+def test_ignore_empty_returns_empty_frame_with_columns(empty):
+    out = merge_dataframe(empty, ["K", "J"], ["V"], ignore_empty=True)
+    assert list(out.columns) == ["K", "J", "V"]
+    assert out.empty
+
+
+@pytest.mark.parametrize("empty", [[], ()])
+def test_empty_df_raises_by_default(empty):
+    with pytest.raises(ConfigurationError, match="df must be"):
+        merge_dataframe(empty, "K", "V", ignore_empty=False)
+
+
+def test_ignore_empty_still_validates_other_arguments():
+    with pytest.raises(ConfigurationError, match="both merge_on and agg_column"):
+        merge_dataframe([], "K", "K", ignore_empty=True)
+    with pytest.raises(ConfigurationError, match="agg_func"):
+        merge_dataframe([], "K", "V", "", ignore_empty=True)
+    with pytest.raises(ConfigurationError, match="df must be"):
+        merge_dataframe("text", "K", "V", ignore_empty=True)
+
+
+@pytest.mark.parametrize("bad", [1, "yes", None])
+def test_ignore_empty_must_be_bool(bad):
+    with pytest.raises(ConfigurationError, match="ignore_empty"):
+        merge_dataframe([], "K", "V", ignore_empty=bad)
+
+
 def test_list_with_non_dataframe():
     with pytest.raises(ConfigurationError, match="df must be"):
         merge_dataframe([pd.DataFrame({"K": [1], "V": [1]}), "oops"], "K", "V")
