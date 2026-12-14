@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `ignore_empty=True` on `display_dataframes`, `render_dataframes`, `merge_dataframe`,
+  `exec_query_replace` and `compare_performance` accepts an empty list that would otherwise raise
+  (empty `titles`, `df=[]`, no `values`, empty query lists) and shows nothing or returns an empty
+  result. Default false keeps the current errors.
+
 ## 16.0.0 - 2026-12-14
 
 ### Breaking
