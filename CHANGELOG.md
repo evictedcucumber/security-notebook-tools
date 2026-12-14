@@ -1,5 +1,95 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- Sentinel `long` and `int` columns that contain nulls are now nullable `Int64`, not `float64`,
+  so large values stay exact.
+- `exec_query_file` raises `ConfigurationError` for a file over 4 MiB or one that is not a
+  regular file.
+- `merge_dataframe` raises `ConfigurationError` when a frame lacks the named columns; a frame
+  with no columns used to give an empty copy.
+- `transpose_dataframe` uses at most the first 1000 rows, with a warning.
+- The cost guard rejects a wildcard inside a parenthesised `union` operand, such as
+  `union (Sec*)`, which it used to allow.
+- A Sentinel table-plan lookup that waits on another lookup for the same workspace raises
+  `QueryError` after 2 minutes instead of waiting without a limit; the query is not sent.
+
+### Added
+
+- `pivot_dataframe` supports `agg_func="size"`.
+- Azure Data Explorer queries have a client-side deadline of the server timeout plus 30 seconds,
+  raising `QueryTimeoutError`.
+
+### Changed
+
+- `notebooks.log` also starts over when it passes 10 MiB.
+- `requests` and `urllib3`, which the Sentinel client imports directly, are now declared
+  dependencies; `ipykernel`, `pytest` and `ruff` have upper bounds.
+- `exec_batch_query` stops at the first failure: no new window starts, running windows give up
+  before their next query or retry, and the earliest failure is raised.
+- `exec_batch_query` retry waits now total at most `timeout` seconds per window.
+- The batch profile's total client time covers only the window runs.
+- A failure to show a profile is logged as a redacted WARNING.
+- A truncated or partly failed Azure Data Explorer result is flagged `attrs["partial"]` with a
+  warning, like Sentinel, and `raise_on_partial=True` raises `PartialResultError` for it; in
+  `exec_batch_query` a truncated window is listed in `attrs["partial_windows"]`.
+- Charts and tables draw at most 10,000 rows, and `display_dataframe_by` shows at most 100
+  groups, each with a warning.
+- Tables show the index unless it is an unnamed default `RangeIndex`.
+- `pivot_dataframe` keeps integer cells as `Int64` when some cells are missing.
+- The hidden-legend warning gives a count of series instead of their names.
+- `clear_cache` is logged like other public calls and clears every cache even if one step fails.
+
+### Fixed
+
+- The KQL error position now comes from the deepest `innererror` that has one.
+- A whitespace-only environment variable is treated as unset, and set values are stripped.
+- `logging.config.dictConfig` can no longer disable the package loggers or the log file.
+- A missing working directory now warns once instead of dropping log records silently.
+- A missing home directory no longer breaks Azure CLI account detection.
+- `KeyboardInterrupt`, `SystemExit` and cancellation are logged as interrupts, not failures.
+- The error card for a `TypeError` suggests checking argument types before reporting a bug.
+- `exec_batch_query` raises `ConfigurationError`, not `OverflowError`, for a `start` or `end`
+  outside the supported date range.
+- `profile=True` no longer fails on Kusto timespans too long for a `timedelta`.
+- `exec_query_replace` checks placeholders the same way it replaces them (longest first), so
+  `TEST` no longer matches inside `TEST1`.
+- The result cache's size estimate counts nested dynamic values.
+- The client cache is bounded (16 clients), and one query uses one Azure CLI account key for
+  every cache key.
+- A naive and a UTC-aware `datetime` for the same instant share one cache entry.
+- `exec_query_file` maps `PermissionError` to `ConfigurationError`.
+- Charts sort NaN and NaT last without repeating or dropping rows.
+- Years below 1000 and repeated column labels are formatted correctly.
+- A `None` `kql_types` attribute no longer breaks `pivot_dataframe` or `merge_dataframe`;
+  `pivot_dataframe` rejects repeated column names.
+- `merge_dataframe` no longer shares stale attributes or one profile between results.
+- The ARM table-plan lookup is bounded by its deadline, with retry pauses capped at 10 seconds.
+- Retention values above 36,500 days or that are not integers are treated as unknown instead of
+  raising `OverflowError`.
+- `clear_cache()` resets the per-workspace table-plan lookup locks.
+
+### Security
+
+- The traceback in the error card is now redacted.
+- More credential keys (`assertion`, `jwt`, `cookie`, `session_id`, `session=`) and single-case
+  opaque tokens of 32 or more characters are masked in the log.
+- Closed a cost guard bypass: `union (Table*)` could read Basic or Auxiliary tables.
+- Cost guard rejection messages quote the user's table and function names, so they are redacted
+  in `notebooks.log`, even when a name contains a backtick; the INFO line for a passed check
+  gives only a table count.
+
+### Docs
+
+- `docs/logging.md` covers the log file's location, mode and size cap, the unredacted `azure`
+  records, and the `dictConfig` guard.
+- The `exec_batch_query` docstring explains window alignment, fail-fast and the retry bound.
+- The `display_dataframe_by` docstring says `columns` may include `key`.
+- `docs/cost-guard.md` covers the 10-second failure memory, the plan-cache limit, the
+  function-call rules and the ASIM tester exception.
+
 ## 15.2.2 - 2026-12-09
 
 ### Docs

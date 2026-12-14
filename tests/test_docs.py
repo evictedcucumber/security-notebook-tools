@@ -16,7 +16,15 @@ def _slug(heading: str) -> str:
 
 def _anchors(path: Path) -> set[str]:
     text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
-    return {_slug(m) for m in re.findall(r"^#+ (.+)$", text, re.MULTILINE)}
+    anchors: set[str] = set()
+    for heading in re.findall(r"^#+ (.+)$", text, re.MULTILINE):
+        slug = base = _slug(heading)
+        n = 0
+        while slug in anchors:  # GitHub suffixes repeated headings: x, x-1, x-2
+            n += 1
+            slug = f"{base}-{n}"
+        anchors.add(slug)
+    return anchors
 
 
 def _relative_links(path: Path) -> list[str]:
@@ -38,3 +46,9 @@ def test_docstring_doc_paths_exist():
     for source in (ROOT / "src").rglob("*.py"):
         for path in DOC_PATH.findall(source.read_text(encoding="utf-8")):
             assert (ROOT / path).exists(), f"{source.name}: {path}"
+
+
+def test_every_doc_is_linked_from_the_readme():
+    linked = {(ROOT / link.partition("#")[0]).resolve() for link in _relative_links(DOCS[0])}
+    for doc in DOCS[1:]:
+        assert doc.resolve() in linked, doc.name

@@ -82,7 +82,7 @@ With Nix, `nix develop` provides Python 3.14 and uv. Flakes only see git-tracked
 `git add` new files first. Contributor notes are in [CLAUDE.md](CLAUDE.md).
 
 ```sh
-nix develop -c uv sync
+nix develop -c uv sync --locked
 nix develop -c uv run pytest
 nix develop -c uv run ruff check . && nix develop -c uv run ruff format --check .
 nix develop -c uv build
