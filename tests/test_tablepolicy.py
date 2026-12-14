@@ -1,98 +1,52 @@
+import contextlib
 import errno
 import logging
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import requests
 from azure.core.credentials import AccessToken
+from azure.core.exceptions import AzureError, ClientAuthenticationError
+from azure.identity import CredentialUnavailableError
+from conftest import RID, SEARCHES_URL, TABLES, TABLES_URL, WORKSPACE_URL, WS, _arm, _policy
 
+from security_notebook_tools import _query
 from security_notebook_tools import _tablepolicy as tp
 from security_notebook_tools._auth import account_key
+from security_notebook_tools._batch import _prefix
 from security_notebook_tools._exceptions import (
     ConfigurationError,
     QueryConnectionError,
     QueryError,
 )
-from security_notebook_tools._kql import ARG_TABLE_NAMES
+from security_notebook_tools._kql import ARG_TABLE_NAMES, BATCH_PREFIX_RE
+from security_notebook_tools._log import failure_logged, redact_exception_text
 from security_notebook_tools._tablepolicy import TablePolicy, check_sentinel_query
 
-WS = "11111111-1111-1111-1111-111111111111"
-RID = (
-    "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg"
-    "/providers/Microsoft.OperationalInsights/workspaces/sentinel-ws"
-)
-BASE = f"https://management.azure.com{RID}"
-WORKSPACE_URL = f"{BASE}?api-version=2025-07-01"
-TABLES_URL = f"{BASE}/tables?api-version=2025-07-01"
-SEARCHES_URL = f"{BASE}/savedSearches?api-version=2020-08-01"
 
-TABLES = [
-    ("SigninLogs", "Analytics"),
-    ("AuditLogs", "Analytics"),
-    ("SecurityEvent", "Analytics"),
-    ("DeviceEvents", "Analytics"),  # a Defender XDR table streamed into the workspace
-    ("Basic_CL", "Basic"),
-    ("Aux_CL", "Auxiliary"),
-    ("AuxT", "Auxiliary"),
-    ("Lake_CL", "DataLake"),
-    ("NoPlan_CL", None),
-]
-FUNCTIONS = ["MyFunc"]  # built-in parsers such as _Im_NetworkSession are NOT saved searches
+def _clock(clock):
+    """Patch only this module's clock: ``clock[0]`` is the monotonic time in ``_tablepolicy``."""
+    return mock.patch.object(tp, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
 
-def _table_item(name, plan, extra=None):
-    props = ({} if plan is None else {"plan": plan}) | (extra or {})
-    return {"name": name, "properties": props}
-
-
-def _arm(tables=TABLES, functions=FUNCTIONS, customer_id=WS, table_pages=None, searches=None):
-    """A fake ``_get_json``: URL -> payload. ``table_pages`` splits the tables over pages.
-
-    ``searches`` are the properties of the saved searches; it replaces ``functions``.
-    """
-    pages = table_pages or [tables]
-    if searches is None:
-        searches = [{"functionAlias": f} for f in functions]
-    answers = {
-        WORKSPACE_URL: {"properties": {"customerId": customer_id}},
-        SEARCHES_URL: {
-            "value": [{"properties": props} for props in searches]
-            + [{"properties": {"displayName": "plain saved search"}}]
-        },
-    }
-    for n, page in enumerate(pages):
-        url = TABLES_URL if n == 0 else f"{TABLES_URL}&$skiptoken={n}"
-        payload = {"value": [_table_item(*t) for t in page]}
-        if n + 1 < len(pages):
-            payload["nextLink"] = f"{TABLES_URL}&$skiptoken={n + 1}"
-        answers[url] = payload
-    calls = []
-
-    def get_json(client, url, deadline=None):
-        calls.append(url)
-        return answers[url]
-
-    get_json.calls = calls
-    return get_json
+@contextlib.contextmanager
+def _patched_arm(fake):
+    """Serve ARM answers from ``fake`` (see ``conftest._arm``) with no real client."""
+    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client") as client:
+        yield client
 
 
 @pytest.fixture
 def arm():
     fake = _arm()
-    with (
-        mock.patch.object(tp, "_get_json", fake),
-        mock.patch.object(tp, "_arm_client") as client,
-    ):
+    with _patched_arm(fake) as client:
         fake.client = client
         yield fake
-
-
-def _policy():
-    with mock.patch.object(tp, "_get_json", _arm()), mock.patch.object(tp, "_arm_client"):
-        return tp.get_policy(RID, WS, mock.Mock())
 
 
 @pytest.fixture
@@ -115,7 +69,7 @@ def test_policy_contents_and_urls(arm):
 
 def test_paging_follows_next_link():
     fake = _arm(table_pages=[TABLES[:3], TABLES[3:6], TABLES[6:]])
-    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+    with _patched_arm(fake):
         policy = tp.get_policy(RID, WS, mock.Mock())
     assert fake.calls == [
         WORKSPACE_URL,
@@ -222,7 +176,7 @@ def test_malformed_saved_search_fails_closed():
 
 def test_cache_reuse_and_expiry(arm):
     clock = [1000.0]
-    with mock.patch.object(tp.time, "monotonic", lambda: clock[0]):
+    with _clock(clock):
         first = tp.get_policy(RID, WS, mock.Mock())
         clock[0] += tp.CACHE_TTL_SECONDS - 1
         assert tp.get_policy(RID.upper(), WS, mock.Mock()) is first  # case-insensitive key
@@ -231,7 +185,6 @@ def test_cache_reuse_and_expiry(arm):
         second = tp.get_policy(RID, WS, mock.Mock())
         assert second is not first
         assert len(arm.calls) == 6
-    assert tp.CACHE_TTL_SECONDS == 300
 
 
 def test_cache_is_per_tenant_and_clearable(arm):
@@ -329,7 +282,7 @@ def test_policy_fetched_across_a_clear_is_not_cached(arm):
 def test_fetch_failure_is_cached_briefly_and_cleared(arm):
     clock = [1000.0]
     fail = mock.Mock(side_effect=QueryError("down"))
-    with mock.patch.object(tp.time, "monotonic", lambda: clock[0]):
+    with _clock(clock):
         with mock.patch.object(tp, "_fetch_policy", fail):
             with pytest.raises(QueryError) as first:
                 tp.get_policy(RID, WS, mock.Mock())
@@ -376,7 +329,7 @@ def test_cache_age_counts_from_the_start_of_the_fetch(arm):
         return real(*args)
 
     with (
-        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        _clock(clock),
         mock.patch.object(tp, "_fetch_policy", slow_fetch),
     ):
         policy = tp.get_policy(RID, WS, mock.Mock())
@@ -464,6 +417,77 @@ def test_arm_client_sends_bearer_token_for_arm_scope():
     cred.get_token.assert_called_once_with("https://management.azure.com/.default")
 
 
+def test_get_json_bounds_the_request_by_the_time_left_to_the_deadline():
+    client = mock.Mock()
+    client.send_request.return_value = mock.Mock(status_code=200, content=b"{}")
+    clock = [1000.0]
+    with _clock(clock):
+        tp._get_json(client, TABLES_URL, deadline=1004.0)
+    kwargs = client.send_request.call_args.kwargs
+    assert kwargs["timeout"] == 4.0
+    assert kwargs["read_timeout"] <= 4.0
+    assert kwargs["connection_timeout"] > 0
+
+
+def _arm_session(handler):
+    """Patch the HTTP session under the real ARM pipeline; ``handler(attempt)`` makes the answer."""
+    attempts = []
+
+    def fake_request(self, method, url, **kwargs):
+        attempts.append(url)
+        return handler(len(attempts))
+
+    return attempts, mock.patch.object(requests.Session, "request", fake_request)
+
+
+def _arm_credential():
+    cred = mock.Mock(spec=["get_token"])
+    cred.get_token.return_value = AccessToken("secret-token", int(time.time()) + 3600)
+    return cred
+
+
+def test_retry_after_is_capped_so_a_throttled_fetch_cannot_hang():
+    def throttled(_attempt):
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "3600"
+        response._content = b"{}"
+        response.raw = mock.Mock()
+        response.raw.stream.side_effect = lambda *a, **k: iter([b"{}"])
+        return response
+
+    attempts, session = _arm_session(throttled)
+    pauses = []
+    with (
+        session,
+        mock.patch("time.sleep", pauses.append),
+        tp._arm_client(_arm_credential()) as client,
+        pytest.raises(QueryError, match="429"),
+    ):
+        tp._get_json(client, TABLES_URL, deadline=time.monotonic() + 3600)
+    assert len(attempts) == 4
+    assert pauses
+    assert max(pauses) <= tp._MAX_RETRY_SLEEP
+
+
+def test_retries_stop_at_the_deadline_and_the_fetch_fails_closed():
+    real_sleep = time.sleep
+
+    def slow_failure(_attempt):
+        real_sleep(0.2)
+        raise requests.ConnectionError("down")
+
+    attempts, session = _arm_session(slow_failure)
+    with (
+        session,
+        mock.patch("time.sleep"),  # no pause between attempts; the attempts themselves take time
+        tp._arm_client(_arm_credential()) as client,
+        pytest.raises(AzureError),
+    ):
+        tp._get_json(client, TABLES_URL, deadline=time.monotonic() + 0.3)
+    assert 1 <= len(attempts) < 4
+
+
 def test_tokens_are_not_logged(arm, caplog):
     caplog.set_level("DEBUG", logger="security_notebook_tools")
     cred = mock.Mock()
@@ -488,6 +512,8 @@ ALLOWED = [
     "SigninLogs | lookup kind=leftouter (AuditLogs) on Id",
     "union SigninLogs, AuditLogs",
     "union kind=outer withsource=T SigninLogs, (AuditLogs | take 1)",
+    "SigninLogs | union (AuditLogs | extend x = Size * 2)",  # `*` inside a sub-query is arithmetic
+    "union (SigninLogs | where a * b > 1), (AuditLogs | take 1)",
     "SigninLogs | union AuditLogs | count",
     "print now()",
     "print x = 1",
@@ -770,6 +796,16 @@ REJECTED = [
     ("union SigninLogs, Sec*", "wildcard"),
     ("SigninLogs | union *", "wildcard"),
     ("union withsource=T *", "wildcard"),
+    ("SigninLogs | union (AuditLogs*)", "wildcard"),
+    ("SigninLogs | union (SecurityEvent*)", "wildcard"),  # a known table: only the `*` is wrong
+    ("union isfuzzy=true (SecurityEvent*)", "wildcard"),
+    ("union withsource=T (SecurityEvent * )", "wildcard"),
+    ("union ((SecurityEvent*))", "wildcard"),
+    ("union SigninLogs, (SecurityEvent*)", "wildcard"),
+    ("union (SigninLogs | take 1), (SecurityEvent*)", "wildcard"),
+    ("union (['SecurityEvent']*)", "wildcard"),
+    ("union (Sec*)", "Sec"),
+    ("union (*)", "data source"),
     ("UNION *", "UNION"),
     ("table('Aux_CL')", "table()"),
     ('SigninLogs | union table("X")', "table()"),
@@ -805,7 +841,7 @@ REJECTED = [
     ("let v = Unknown | take 1; v", "Unknown"),
     ("let m = materialize(Unknown); m", "Unknown"),
     ("SigninLogs | union (Unknown)", "Unknown"),
-    ("SigninLogs | union (SigninLogs, Unknown)", "ambiguous"),
+    ("SigninLogs | union (SigninLogs, Unknown)", "is ambiguous"),
     ("SigninLogs | evaluate ipv4_lookup(Unknown, ip, ip)", "Unknown"),
     ("let x = unknown_fn(1); SigninLogs", "unknown_fn"),
     ("let x = toscalar(print v = custom_fn(1)); SigninLogs", "custom_fn"),
@@ -1065,7 +1101,7 @@ REJECTED = [
         for op in LIST_OPERATORS
     ],
     *[
-        (f'SigninLogs | where UserPrincipalName {op} ("a", AuditLogs | take 1)', "ambiguous")
+        (f'SigninLogs | where UserPrincipalName {op} ("a", AuditLogs | take 1)', "is ambiguous")
         for op in LIST_OPERATORS
     ],
     ('SigninLogs | where UserPrincipalName !in~ ("a", Unknown)', "Unknown"),
@@ -1085,7 +1121,7 @@ REJECTED = [
     ("let strlen = 5; print x = strlen(1)", "strlen()"),
     ("let f = (strlen:int) { print x = strlen(1) }; f(1)", "strlen()"),
     # a parameter value that is called is a call, not a word
-    ("SigninLogs | join kind=keep(SigninLogs, _Im_NetworkSession) on a", "ambiguous"),
+    ("SigninLogs | join kind=keep(SigninLogs, _Im_NetworkSession) on a", "is ambiguous"),
     ("SigninLogs | join hint.strategy=_Im_NetworkSession() (SigninLogs) on a", "data source"),
     ("SigninLogs | join kind=inner hint.shufflekey=_Im_NetworkSession(1) (T) on a", "data source"),
     # `as` binds a name only as the `| as name` operator
@@ -1115,26 +1151,38 @@ REJECTED = [
     ("SigninLogs | where X == datetime(1 AuxT)", "AuxT"),
     ("SigninLogs | where X == datetime(2024-01-01 AuxT)", "AuxT"),
     ("SigninLogs | where X == datetime(2024-01-01TAuxT)", "ambiguous number literal"),
-    ("SigninLogs | where X == datetime(2024-01-01 | AuxT)", "safely"),
+    ("SigninLogs | where X == datetime(2024-01-01 | AuxT)", "cannot be analysed safely"),
     ("SigninLogs | where X == datetime(2024-01-01) | join AuxT on a", "AuxT"),
     ("SigninLogs | where X == datetime( AuxT )", "AuxT"),
     ("SigninLogs | where X == datetime (AuxT)", "AuxT"),
     ("SigninLogs | where X == DateTime(AuxT)", "DateTime()"),
     ("SigninLogs | where X == guid(AuxT)", "AuxT"),
-    ("SigninLogs | where X == guid(74be27de-1e4e-49d9-b579-fe0b331d364)", "ambiguous number"),
-    ("SigninLogs | where X == guid(74be27de-1e4e-49d9-b579-fe0b331d3642 AuxT)", "ambiguous number"),
-    ("SigninLogs | where X == guid(74be27de-1e4e-49d9-b579-fe0b331d3642 | AuxT)", "safely"),
+    (
+        "SigninLogs | where X == guid(74be27de-1e4e-49d9-b579-fe0b331d364)",
+        "ambiguous number literal",
+    ),
+    (
+        "SigninLogs | where X == guid(74be27de-1e4e-49d9-b579-fe0b331d3642 AuxT)",
+        "ambiguous number literal",
+    ),
+    (
+        "SigninLogs | where X == guid(74be27de-1e4e-49d9-b579-fe0b331d3642 | AuxT)",
+        "cannot be analysed safely",
+    ),
     ("SigninLogs | where X == 5datetime(2024-01-01)", "ambiguous number literal"),
     ("SigninLogs | where X == 5guid(null)", "ambiguous number literal"),
     # nothing can hide inside a literal-like body
-    ("SigninLogs | where X == datetime(2024-01-01 //) | take 1\n) | join AuxT on a", "safely"),
-    ("SigninLogs | where X == datetime(2024-01-01 //) | take 1", "safely"),
-    ("print datetime(1 ```);\nAux_CL | take 1;\nprint 1 //```)", "safely"),
-    ("print guid(1 ~~~);\nAux_CL | take 1;\nprint 1 //~~~)", "safely"),
-    ("print datetime (1 ```);\nAux_CL | take 1;\nprint 1 //```)", "safely"),
-    ("print datetime(1 ';\nAux_CL | take 1;\nprint ')", "safely"),
-    ("print datetime(1;\nAux_CL | take 1;\nprint 1)", "safely"),
-    ("print datetime(1\n)\n| join Aux_CL on a", "safely"),
+    (
+        "SigninLogs | where X == datetime(2024-01-01 //) | take 1\n) | join AuxT on a",
+        "cannot be analysed safely",
+    ),
+    ("SigninLogs | where X == datetime(2024-01-01 //) | take 1", "cannot be analysed safely"),
+    ("print datetime(1 ```);\nAux_CL | take 1;\nprint 1 //```)", "cannot be analysed safely"),
+    ("print guid(1 ~~~);\nAux_CL | take 1;\nprint 1 //~~~)", "cannot be analysed safely"),
+    ("print datetime (1 ```);\nAux_CL | take 1;\nprint 1 //```)", "cannot be analysed safely"),
+    ("print datetime(1 ';\nAux_CL | take 1;\nprint ')", "cannot be analysed safely"),
+    ("print datetime(1;\nAux_CL | take 1;\nprint 1)", "cannot be analysed safely"),
+    ("print datetime(1\n)\n| join Aux_CL on a", "cannot be analysed safely"),
     # a single string in brackets is still a name where a name can stand
     ("union SigninLogs, ['Aux_CL']", "Aux_CL"),
     ("union ['Aux_CL']", "Aux_CL"),
@@ -1369,7 +1417,7 @@ def _data_tester(query, params="T:(*)", **override):
 
 def _tester_policy(*searches):
     fake = _arm(searches=list(searches))
-    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+    with _patched_arm(fake):
         return tp.get_policy(RID, WS, mock.Mock())
 
 
@@ -1745,7 +1793,7 @@ def test_tester_misuse_is_rejected(kql, fragment):
 @pytest.mark.parametrize("alias", TESTERS)
 def test_a_table_with_the_name_of_a_tester_is_not_invokable(alias):
     fake = _arm(tables=[*TABLES, (alias, "Analytics")], searches=[_saved(a) for a in TESTERS])
-    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+    with _patched_arm(fake):
         policy = tp.get_policy(RID, WS, mock.Mock())
     with pytest.raises(ConfigurationError):
         check_sentinel_query(f"SigninLogs | invoke {alias}()", policy)
@@ -1760,6 +1808,38 @@ def test_message_explains_cost_and_that_nothing_was_sent(policy, kql):
     assert "not sent" in str(info.value)
 
 
+# The log keeps what ``redact_exception_text`` leaves, which is everything outside quotes, so every
+# name the user wrote must be quoted in the message.
+NAMED_IN_MESSAGE = [
+    "Zqmark(1)",
+    "SigninLogs | where a == Zqmark(1)",
+    "SigninLogs | project x = Zqmark(1)",
+    "SigninLogs | where a in Zqmark(1)",
+    "_Im_Zqmark()",
+    "let Zqmark = SigninLogs; Zqmark(1)",
+    "SigninLogs | invoke Zqmark()",
+    "SigninLogs | extend Zqmark = 1 | invoke Zqmark()",
+    "SigninLogs | union Zqmark*",
+    "SigninLogs | union (Zqmark*)",
+    "SigninLogs | union (SigninLogs | take 1), (Zqmark*)",
+    "union (['Zqmark` Zqnext']*)",  # a backtick in a name must not end the quoted span
+    "SigninLogs | where a == ['Zqmark` Zqnext'](1)",
+    "SigninLogs | invoke 'Zqmark` Zqnext'()",
+    "union Zqmark",
+    "SigninLogs | join Zqmark on k",
+    "SigninLogs | lookup Zqmark on k",
+    "Zqmark.Zqnext",
+]
+
+
+@pytest.mark.parametrize("kql", NAMED_IN_MESSAGE)
+def test_rejection_messages_quote_the_names_the_user_wrote(policy, kql):
+    with pytest.raises(ConfigurationError) as info:
+        check_sentinel_query(kql, policy)
+    assert "Zqmark" in str(info.value)  # the user sees the name
+    assert "Zq" not in redact_exception_text(info.value)  # the log does not
+
+
 def test_message_names_the_plan(policy):
     with pytest.raises(ConfigurationError, match="Auxiliary plan"):
         check_sentinel_query("Aux_CL | take 1", policy)
@@ -1767,12 +1847,34 @@ def test_message_names_the_plan(policy):
         check_sentinel_query("Lake_CL | take 1", policy)
 
 
-def test_duplicate_table_names_keep_the_stricter_plan():
-    fake = _arm(tables=[("Dup_CL", "Analytics"), ("DUP_CL", "Basic"), ("SigninLogs", "Analytics")])
-    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+@pytest.mark.parametrize(
+    "plan", [None, "", " ", " Analytics", "Analytics ", "Premium", 1, True, ["Analytics"], {}]
+)
+def test_a_plan_that_is_not_exactly_analytics_is_restricted(plan):
+    tables = [("Odd_CL", plan), ("SigninLogs", "Analytics")]
+    with _patched_arm(_arm(tables=tables)):
         policy = tp.get_policy(RID, WS, mock.Mock())
-    with pytest.raises(ConfigurationError, match="Basic plan"):
-        check_sentinel_query("Dup_CL | take 1", policy)
+    check_sentinel_query("SigninLogs | take 1", policy)
+    with pytest.raises(ConfigurationError, match="Odd_CL"):
+        check_sentinel_query("Odd_CL | take 1", policy)
+
+
+@pytest.mark.parametrize("plan", ["Analytics", "ANALYTICS", "analytics"])
+def test_the_analytics_plan_is_matched_case_insensitively(plan):
+    with _patched_arm(_arm(tables=[("Odd_CL", plan)])):
+        policy = tp.get_policy(RID, WS, mock.Mock())
+    check_sentinel_query("Odd_CL | take 1", policy)
+
+
+@pytest.mark.parametrize("plans", [("Analytics", "Basic"), ("Basic", "Analytics")])
+def test_duplicate_table_names_keep_the_stricter_plan_in_either_order(plans):
+    tables = [("Dup_CL", plans[0]), ("DUP_CL", plans[1]), ("SigninLogs", "Analytics")]
+    with _patched_arm(_arm(tables=tables)):
+        policy = tp.get_policy(RID, WS, mock.Mock())
+    assert policy.tables["dup_cl"][1] == "Basic"
+    for name in ("Dup_CL", "DUP_CL"):
+        with pytest.raises(ConfigurationError, match="Basic plan"):
+            check_sentinel_query(f"{name} | take 1", policy)
 
 
 def test_arg_message_lists_the_allowed_tables(policy):
@@ -1890,19 +1992,19 @@ def test_unexpected_fetch_failure_is_one_error_with_traceback(caplog):
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(errors) == 1
     assert errors[0].exc_info is not None
-    from security_notebook_tools._log import failure_logged
-
     assert failure_logged(info.value)
 
 
-def test_cost_guard_pass_names_tables_from_the_policy_not_the_query(policy, caplog):
-    caplog.set_level(logging.INFO, logger="security_notebook_tools")
+def test_cost_guard_pass_logs_the_table_count_and_names_only_at_debug(policy, caplog):
+    caplog.set_level(logging.DEBUG, logger="security_notebook_tools")
     check_sentinel_query(
         "SigninLogs | join (AuditLogs | take 1) on X | where Mail == 'bob@x.io'", policy
     )
-    (record,) = [r for r in caplog.records if "Cost guard passed" in r.getMessage()]
-    assert record.levelno == logging.INFO
-    assert record.getMessage().endswith("[AuditLogs, SigninLogs]")
+    passed = [r for r in caplog.records if "Cost guard passed" in r.getMessage()]
+    (info,) = [r for r in passed if r.levelno == logging.INFO]
+    assert info.getMessage().endswith("the query reads 2 Analytics table(s)")
+    (debug,) = [r for r in passed if r.levelno == logging.DEBUG]
+    assert debug.getMessage().endswith("[AuditLogs, SigninLogs]")  # from the policy, not the query
     assert "bob" not in caplog.text
 
 
@@ -1918,7 +2020,7 @@ def test_cost_guard_rejection_is_not_logged_here(policy, caplog):
 
 def _retention_of(extra):
     fake = _arm(tables=[("Syslog", "Analytics", extra)])
-    with mock.patch.object(tp, "_get_json", fake), mock.patch.object(tp, "_arm_client"):
+    with _patched_arm(fake):
         return tp.get_policy(RID, WS, mock.Mock()).retention
 
 
@@ -1936,10 +2038,19 @@ def test_retention_is_parsed():
         ({"retentionInDays": True, "totalRetentionInDays": 1.5}, (None, None)),
         ({"retentionInDays": -1, "totalRetentionInDays": [365]}, (None, None)),
         ({"retentionInDays": 30}, (30, None)),
+        ({"retentionInDays": 10**12, "totalRetentionInDays": 10**18}, (None, None)),
+        ({"retentionInDays": 36500, "totalRetentionInDays": 36501}, (36500, None)),
     ],
 )
 def test_bad_or_missing_retention_is_ignored_not_raised(extra, expected):
     assert _retention_of(extra) == {"syslog": expected}
+
+
+def test_a_retention_too_large_for_timedelta_does_not_break_the_notice():
+    retention = _retention_of({"retentionInDays": 90, "totalRetentionInDays": 10**12})
+    policy = TablePolicy(WS, tables={"syslog": ("Syslog", "Analytics")}, retention=retention)
+    message, _ = tp.retention_notice("Syslog", policy, NOW - timedelta(days=400), NOW)
+    assert "no longer available" in message
 
 
 def test_retention_does_not_touch_the_cost_guard(policy):
@@ -2005,15 +2116,11 @@ def test_retention_notice_grace_of_a_day():
 
 
 def _window(kql, day=1):
-    from security_notebook_tools._batch import _prefix
-
     start = datetime(2026, 1, day, tzinfo=UTC)
     return _prefix((start, start + timedelta(days=1))) + kql
 
 
 def _head():
-    from security_notebook_tools._kql import BATCH_PREFIX_RE
-
     return BATCH_PREFIX_RE
 
 
@@ -2081,7 +2188,7 @@ def test_batch_check_does_not_cover_other_text(kql):
 def test_batch_pass_lapses_after_the_policy_ttl():
     clock = [1000.0]
     with (
-        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        _clock(clock),
         tp.batch_check(BATCH_KQL, _head()),
     ):
         tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, _bare())
@@ -2101,7 +2208,7 @@ def test_batch_pass_lapses_after_the_policy_ttl():
 def test_batch_pass_is_dated_from_the_policy_fetch(arm):
     clock = [1000.0]
     with (
-        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        _clock(clock),
         tp.batch_check(BATCH_KQL, _head()),
     ):
         policy = tp.get_policy(RID, WS, mock.Mock())  # fetched at t=1000
@@ -2117,7 +2224,7 @@ def test_batch_pass_is_dated_from_the_checked_policy_not_the_shared_cache(arm):
     # A refresh (or clear_cache) between the check and the note must not extend the pass.
     clock = [1000.0]
     with (
-        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        _clock(clock),
         tp.batch_check(BATCH_KQL, _head()),
     ):
         old = tp.get_policy(RID, WS, mock.Mock())  # the policy the guard ran against, t=1000
@@ -2133,7 +2240,7 @@ def test_batch_pass_follows_a_table_moved_to_a_billed_plan(arm):
     clock = [1000.0]
     kql = BATCH_KQL.replace("T |", "SigninLogs |", 1)
     with (
-        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
+        _clock(clock),
         tp.batch_check(kql, _head()),
     ):
         policy = tp.get_policy(RID, WS, mock.Mock())
@@ -2156,8 +2263,6 @@ def test_batch_pass_follows_a_table_moved_to_a_billed_plan(arm):
     ],
 )
 def test_generated_prefix_matches_the_batch_head(bounds):
-    from security_notebook_tools._batch import _prefix
-
     assert _head().fullmatch(_prefix(bounds))
 
 
@@ -2182,17 +2287,21 @@ def test_spaced_hyphenated_operator_is_a_call_not_the_operator(policy, first, su
             check_sentinel_query(kql, policy)
 
 
-def test_every_part_of_a_hyphenated_operator_is_reserved():
-    assert {suffix for _, suffix in HYPHENATED} <= tp._RESERVED_WORDS
+# Spelled out (not read from the module) so that dropping one from the analyzer fails here.
+@pytest.mark.parametrize(
+    "word",
+    ["keep", "away", "rename", "reorder", "expand", "apply", "kv", "series", "graph", "match"]
+    + ["nested", "hitters", "distinct", "shortest", "paths", "mark", "components"],
+)
+def test_each_part_of_a_hyphenated_operator_cannot_name_a_function(policy, word):
+    with pytest.raises(ConfigurationError, match=_KEYWORD_FUNCTION):
+        check_sentinel_query(f"let {word} = {_LAMBDA}; {word}(10, _Im_NetworkSession)", policy)
 
 
 # --- sign-in failures, replayed failures, pruning, and the batch pass's account ------------------
 
 
 def _sign_in_failures():
-    from azure.core.exceptions import ClientAuthenticationError
-    from azure.identity import CredentialUnavailableError
-
     http = QueryError("HTTP 401 from Azure Resource Manager")
     http.status_code = 401
     forbidden = QueryError("HTTP 403 from Azure Resource Manager")
@@ -2218,8 +2327,6 @@ def test_a_sign_in_failure_is_not_remembered(arm, failure):
 
 
 def test_a_new_login_by_the_same_user_is_tried_at_once(arm):
-    from azure.identity import CredentialUnavailableError
-
     fail = mock.Mock(side_effect=CredentialUnavailableError("not logged in"))
     with mock.patch.object(tp, "_fetch_policy", fail), pytest.raises(QueryError):
         tp.get_policy(RID, WS, mock.Mock())
@@ -2270,14 +2377,11 @@ def test_a_remembered_unexpected_failure_chains_the_original_error(arm):
     assert fail.call_count == 1
 
 
-def test_storing_a_failure_prunes_the_expired_ones_and_their_locks(arm):
+def test_storing_a_failure_prunes_the_expired_ones_but_keeps_the_locks(arm):
     clock = [1000.0]
     rids = [RID.replace("sentinel-ws", name) for name in ("one-ws", "two-ws", "three-ws")]
     fail = mock.Mock(side_effect=QueryError("down"))
-    with (
-        mock.patch.object(tp.time, "monotonic", lambda: clock[0]),
-        mock.patch.object(tp, "_fetch_policy", fail),
-    ):
+    with _clock(clock), mock.patch.object(tp, "_fetch_policy", fail):
         for rid in rids[:2]:
             with pytest.raises(QueryError):
                 tp.get_policy(rid, WS, mock.Mock())
@@ -2286,24 +2390,69 @@ def test_storing_a_failure_prunes_the_expired_ones_and_their_locks(arm):
         with pytest.raises(QueryError):
             tp.get_policy(rids[2], WS, mock.Mock())
     assert [key[0] for key in tp._failures] == [rids[2].lower()]
-    locked = {key[0] for key in tp._key_locks}
-    assert rids[2].lower() in locked
-    assert not locked & {rids[0].lower(), rids[1].lower()}
+    # a thread may already hold a lock taken from the dict, so pruning never removes one
+    assert {key[0] for key in tp._key_locks} == {rid.lower() for rid in rids}
 
 
-def test_pruning_keeps_the_lock_of_a_key_that_has_a_cached_policy(arm):
-    clock = [1000.0]
-    other = RID.replace("sentinel-ws", "other-ws")
-    fail = mock.Mock(side_effect=QueryError("down"))
-    with mock.patch.object(tp.time, "monotonic", lambda: clock[0]):
-        with mock.patch.object(tp, "_fetch_policy", fail), pytest.raises(QueryError):
+def test_clearing_the_cache_drops_idle_fetch_locks_but_not_a_held_one(arm):
+    tp.get_policy(RID, WS, mock.Mock(), "tenant-a")
+    tp.get_policy(RID, WS, mock.Mock(), "tenant-b")
+    held = next(lock for key, lock in tp._key_locks.items() if key[1] == "tenant-b")
+    with held:
+        tp.clear_policy_cache()
+        assert [key[1] for key in tp._key_locks] == ["tenant-b"]
+    tp.clear_policy_cache()
+    assert not tp._key_locks
+
+
+def test_clear_cache_also_resets_the_fetch_locks(arm):
+    tp.get_policy(RID, WS, mock.Mock())
+    assert tp._key_locks
+    _query.clear_cache()
+    assert not tp._key_locks
+
+
+def test_a_wait_for_another_lookup_of_the_workspace_fails_closed(arm):
+    key = (RID.lower(), None, account_key())
+    busy = threading.Lock()
+    tp._key_locks[key] = busy
+    busy.acquire()
+    try:
+        with (
+            mock.patch.object(tp, "FETCH_DEADLINE_SECONDS", 0.02),
+            pytest.raises(QueryError, match="Could not verify.*another lookup.*not sent"),
+        ):
             tp.get_policy(RID, WS, mock.Mock())
-        clock[0] += tp.FAILURE_TTL_SECONDS
-        tp.get_policy(RID, WS, mock.Mock())  # works again: cached under the same key
-        with mock.patch.object(tp, "_fetch_policy", fail), pytest.raises(QueryError):
-            tp.get_policy(other, WS, mock.Mock())  # this store prunes the first failure
-    assert [key[0] for key in tp._failures] == [other.lower()]
-    assert RID.lower() in {key[0] for key in tp._key_locks}
+    finally:
+        busy.release()
+    assert not arm.calls  # nothing was fetched and nothing is cached
+    assert not tp._cache
+    tp.get_policy(RID, WS, mock.Mock())  # the lock was not left held
+
+
+def test_concurrent_callers_for_one_workspace_fetch_once_and_agree(arm):
+    real = tp._fetch_policy
+    fetches = []
+
+    def slow_fetch(*args):
+        fetches.append(args)
+        time.sleep(0.05)
+        return real(*args)
+
+    results = []
+
+    def call():
+        results.append(tp.get_policy(RID, WS, mock.Mock()))
+
+    with mock.patch.object(tp, "_fetch_policy", slow_fetch):
+        threads = [threading.Thread(target=call) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert len(fetches) == 1
+    assert len(results) == 8
+    assert all(policy is results[0] for policy in results)
 
 
 def test_the_policy_carries_the_account_it_was_read_for(arm, azure_profile):

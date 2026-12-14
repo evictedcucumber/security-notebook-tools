@@ -208,6 +208,37 @@ def test_tokenize_rejects_what_it_cannot_read_with_certainty(text):
         kql.tokenize(text)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "T | where Name == 'caf\u00e9'",
+        'T | where Name == "caf\u00e9"',
+        "T | where Name == @'caf\u00e9'",
+        "T | where Name == h'caf\u00e9'",
+        'T | where Name == """caf\u00e9"""',
+        "T | where Name == ```caf\u00e9```",
+        "T | where Name == '\u4e2d\u6587' // \u00e9",
+    ],
+)
+def test_non_ascii_is_allowed_inside_strings(text):
+    assert kql.tokenize(text)[0].text == "T"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "T | where caf\u00e9 == 1",
+        "T | take 1\u00e9",
+        "T | where a \u2013 b",
+        "\u00e9",
+        "T | where a ==\u00a01",
+    ],
+)
+def test_non_ascii_is_refused_outside_strings(text):
+    with pytest.raises(ConfigurationError, match=r"unexpected character \(U\+[0-9A-F]{4}\)"):
+        kql.tokenize(text)
+
+
 def test_comment_may_contain_non_ascii():
     assert [t.text for t in kql.tokenize("T // caf\u00e9\n| take 1")][0] == "T"
 
@@ -232,6 +263,43 @@ def test_strip_noise_never_raises():
 )
 def test_forbidden_construct_sentinel(text, found):
     assert kql.forbidden_construct(kql.tokenize(text), adx=False) == found
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("SEARCH *", "`search`"),
+        ("T | Find 'x'", "`find`"),
+        ("T | union TABLE('x')", "`table()`"),
+        ("Workspace('w').T", "`workspace()`"),
+        ("CLUSTER('c').database('d').T", "`cluster()`"),
+        ("ExternalData (a:string) [h'x']", "`externaldata`"),
+        ("evaluate Sql_Request('a', 'b')", "`sql_request`"),
+        ("T | evaluate HTTP_REQUEST('u')", "`http_request`"),
+        ("T | evaluate PYTHON(typeof(*), 'x')", "`evaluate python()`"),
+        ("T | evaluate hint.x=1 R(typeof(*), 'x')", "`evaluate r()`"),
+    ],
+)
+def test_forbidden_construct_ignores_case(text, found):
+    assert kql.forbidden_construct(kql.tokenize(text), adx=False) == found
+
+
+@pytest.mark.parametrize(
+    "text", ["CLUSTER('c').T", "External_Table('T')", "ExternalData(a:string)[h'x']"]
+)
+def test_adx_blocks_case_variants(text):
+    with pytest.raises(ConfigurationError, match="per GB scanned"):
+        kql.reject_adx_constructs(text)
+
+
+@pytest.mark.parametrize("plugin", sorted(kql.BLOCKED_PLUGINS))
+@pytest.mark.parametrize("case", [str, str.upper, str.title])
+def test_blocked_plugins_are_refused_for_both_targets(plugin, case):
+    text = f"T | evaluate {case(plugin)}('x')"
+    for adx in (False, True):
+        assert kql.forbidden_construct(kql.tokenize(text), adx=adx) == f"`{plugin}`"
+    with pytest.raises(ConfigurationError, match="per GB scanned"):
+        kql.reject_adx_constructs(text)
 
 
 @pytest.mark.parametrize(
@@ -281,7 +349,7 @@ def test_number_literals(text, expected):
 
 @pytest.mark.parametrize("text", ["10AuxT", "1.5AuxT", "0x1FAuxT", "10mAuxT", "5minutesx", "1_a"])
 def test_identifier_glued_to_a_number_is_refused(text):
-    with pytest.raises(ConfigurationError, match="ambiguous number literal"):
+    with pytest.raises(ConfigurationError, match=rf"ambiguous number literal \({text}\), so it"):
         kql.tokenize(text)
 
 
@@ -387,7 +455,9 @@ def test_unquoted_literal_may_have_blanks_before_the_parenthesis_only():
     ],
 )
 def test_unquoted_literal_that_does_not_match_in_full_is_refused(text):
-    with pytest.raises(ConfigurationError, match="ambiguous number literal"):
+    with pytest.raises(
+        ConfigurationError, match=r"ambiguous number literal \(.+\), so it.*not sent"
+    ):
         kql.tokenize(text)
 
 
@@ -464,7 +534,7 @@ def test_forbidden_construct_through_escaped_names():
 
 
 @pytest.mark.parametrize(
-    "char", ["\x00", "\x08", "\x0b", "\x0c", "\x1f", "\x7f", "\x85", "\x9f", " ", " "]
+    "char", ["\x00", "\x08", "\x0b", "\x0c", "\x1f", "\x7f", "\x85", "\x9f", "\u2028", "\u2029"]
 )
 def test_control_characters_refused_everywhere(char):
     for text in [f"T{char}| take 1", f"T // c{char}x", f"T | where a == 'x{char}y'"]:

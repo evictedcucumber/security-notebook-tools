@@ -44,9 +44,9 @@ from ._kql import (
     BLOCKED_PLUGINS,
     BUILTIN_CALLS,
     Token,
-    _scan,
     arg_source_end,
     forbidden_construct,
+    scan,
     skip_params,
     tokenize,
 )
@@ -73,6 +73,7 @@ _CONNECT_TIMEOUT = 10
 _READ_TIMEOUT = 30
 _MAX_PAGES = 100
 FETCH_DEADLINE_SECONDS = 60.0
+_MAX_RETRY_SLEEP = 10.0  # the longest pause between two attempts of a request (Retry-After too)
 FAILURE_TTL_SECONDS = 10.0
 _LOGGED_TABLES = 20
 _ANALYTICS = "analytics"
@@ -163,6 +164,7 @@ _LOOKUP_PLUGINS = frozenset({"ipv4_lookup", "ipv6_lookup", "geo_polygon_lookup",
 # Retention is purged at day granularity and a range's start is computed a moment before the
 # check runs, so a range up to this much past the retention is not worth a warning.
 RETENTION_GRACE = timedelta(days=1)
+_MAX_RETENTION_DAYS = 36500  # ARM allows 4383 at most; this keeps `timedelta` from overflowing
 
 # The ASIM testing tools (https://aka.ms/ASimTestingTools), as lower-case alias -> alias. A saved
 # function with one of these names may be invoked once its body is shown to read only its input.
@@ -203,8 +205,13 @@ class TablePolicy:
 
 
 def _days(value: object) -> int | None:
-    """A retention value if it is a positive integer (not a bool), else ``None``."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    """A retention value if it is an integer from 1 to :data:`_MAX_RETENTION_DAYS`, else ``None``.
+
+    A bool, or a value too large for ``timedelta``, is not a retention that ARM would report.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= _MAX_RETENTION_DAYS:
+        return value
+    return None
 
 
 def _is_analytics(plan: str) -> bool:
@@ -329,7 +336,7 @@ def _check_tester(params: object, body: object, policy: TablePolicy) -> None:
         or not _balanced(body_tokens)
     ):
         raise _reject("its parameters or body have unbalanced brackets or a stray `{ } ; |`.")
-    if any(kind == "comment" for kind, _ in _scan(params, strict=True)) or any(
+    if any(kind == "comment" for kind, _ in scan(params, strict=True)) or any(
         t.is_p("=")
         and not (
             k + 1 < len(param_tokens)
@@ -383,6 +390,15 @@ def _verify_testers(policy: TablePolicy, searches: dict[str, list[dict[str, Any]
     return replace(policy, verified_functions=frozenset(verified), tester_errors=errors)
 
 
+class _BoundedRetryPolicy(RetryPolicy):
+    """A retry policy whose pauses, ``Retry-After`` included, never exceed ``_MAX_RETRY_SLEEP``."""
+
+    def get_retry_after(self, response: Any) -> float | None:
+        """Return the ``Retry-After`` pause, capped."""
+        pause = super().get_retry_after(response)
+        return None if pause is None else min(pause, _MAX_RETRY_SLEEP)
+
+
 def _arm_client(credential: AzureCliCredential) -> PipelineClient:
     """ARM pipeline client: bearer token, retries, no logging."""
     with dependency_call(logger, "ARM pipeline client creation", host=ARM_HOST):
@@ -392,7 +408,7 @@ def _arm_client(credential: AzureCliCredential) -> PipelineClient:
                 RequestIdPolicy(),
                 HeadersPolicy(),
                 UserAgentPolicy(),
-                RetryPolicy(retry_total=3),
+                _BoundedRetryPolicy(retry_total=3, retry_backoff_max=_MAX_RETRY_SLEEP),
                 BearerTokenCredentialPolicy(credential, ARM_SCOPE),
             ],
         )
@@ -401,8 +417,9 @@ def _arm_client(credential: AzureCliCredential) -> PipelineClient:
 def _get_json(client: PipelineClient, url: str, deadline: float | None = None) -> dict[str, Any]:
     """GET ``url`` and return the JSON object, with timeouts. Raises on any non-200 answer.
 
-    ``deadline`` is a ``time.monotonic()`` instant after which no request is started; the read
-    timeout is capped to the time left.
+    ``deadline`` is a ``time.monotonic()`` instant after which no request is started; the time
+    left also caps the read timeout and the retries of this request (``timeout``), so a request
+    ends at most one read timeout and one pause after the deadline.
 
     Only the method, host and path are logged, never the query string.
     """
@@ -424,6 +441,7 @@ def _get_json(client: PipelineClient, url: str, deadline: float | None = None) -
             HttpRequest("GET", url),
             connection_timeout=_CONNECT_TIMEOUT,
             read_timeout=min(_READ_TIMEOUT, remaining),
+            timeout=remaining,
         )
         call["status"] = response.status_code
         if response.status_code != 200:
@@ -566,11 +584,16 @@ _generation = 0  # bumped by clear_policy_cache so a fetch in flight is not stor
 
 
 def clear_policy_cache() -> None:
+    """Forget the cached policies, remembered failures and idle fetch locks."""
     global _generation
     with _lock:
         logger.debug("Clearing %d cached table policy(ies)", len(_cache))
         _cache.clear()
         _failures.clear()
+        # A thread that took a lock from the dict but has not acquired it yet loses it here; the
+        # worst case is a second concurrent fetch, and `_generation` still stops a stale store.
+        for key in [k for k, lock in _key_locks.items() if not lock.locked()]:
+            del _key_locks[key]
         _generation += 1
 
 
@@ -582,15 +605,31 @@ def _is_auth_failure(exc: BaseException) -> bool:
 
 
 def _prune_failures(now: float) -> None:
-    """Drop the expired remembered failures and the idle fetch locks of keys with no entry left.
-
-    Call with ``_lock`` held.
-    """
+    """Drop the expired remembered failures. Call with ``_lock`` held."""
     for key in [k for k, failure in _failures.items() if now - failure[0] >= FAILURE_TTL_SECONDS]:
         del _failures[key]
-        lock = _key_locks.get(key)
-        if lock is not None and key not in _cache and not lock.locked():
-            del _key_locks[key]
+
+
+def _unverified(detail: str, report: str = "") -> str:
+    """The message for a lookup that failed: the query is not sent."""
+    return (
+        f"Could not verify Sentinel table tiers ({detail}), so the query was not sent. "
+        f"Check `az login` and read access to the workspace's tables and saved searches.{report}"
+    )
+
+
+@contextlib.contextmanager
+def _fetching(lock: threading.Lock) -> Iterator[None]:
+    """Hold a workspace's fetch lock, or fail if another lookup keeps it for too long.
+
+    The wait is twice the fetch deadline: a holder may run one request past its own.
+    """
+    if not lock.acquire(timeout=max(0.0, 2 * FETCH_DEADLINE_SECONDS)):
+        raise QueryError(_unverified("another lookup of this workspace is taking too long"))
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _account_unchanged(account: str | None) -> bool:
@@ -620,7 +659,7 @@ def get_policy(
     with _lock:
         key_lock = _key_locks.setdefault(key, threading.Lock())
     # Only callers for the same workspace wait for a fetch; _lock is never held across it.
-    with key_lock:
+    with _fetching(key_lock):
         with _lock:
             cached = _cache.get(key) if account is not None else None
             failed = _failures.get(key) if account is not None else None
@@ -662,12 +701,7 @@ def get_policy(
                     if known
                     else " This error is unexpected; its traceback is chained: please report it."
                 )
-                failure = error(
-                    "Could not verify Sentinel table tiers "
-                    f"({detail}), so the query was not sent. "
-                    "Check `az login` and read access to the workspace's tables and saved "
-                    f"searches.{report}"
-                )
+                failure = error(_unverified(detail, report))
                 if not known:
                     mark_failure_logged(failure)
                 with _lock:
@@ -708,7 +742,8 @@ def check_sentinel_query(kql: str, policy: TablePolicy) -> None:
     shown = ", ".join(names[:_LOGGED_TABLES]) + (
         f" and {len(names) - _LOGGED_TABLES} more" if len(names) > _LOGGED_TABLES else ""
     )
-    logger.info("Cost guard passed: the query reads Analytics tables [%s]", shown)
+    logger.info("Cost guard passed: the query reads %d Analytics table(s)", len(names))
+    logger.debug("Cost guard passed: tables read [%s]", shown)
 
 
 def _run_guard(tokens: list[Token], policy: TablePolicy) -> None:
@@ -840,17 +875,17 @@ def retention_notice(
             continue
         name = policy.tables[low][0]
         cutoff = (now - timedelta(days=analytics)).date()
-        longer = total is not None and total > analytics
+        long_term = total if total is not None and total > analytics else None
         kept = f"{name} keeps {analytics} days in Analytics" + (
-            f" ({total} in total)" if longer and total is not None else ""
+            f" ({long_term} in total)" if long_term else ""
         )
-        if longer and total is not None:
+        if long_term:
             sentence = (
                 f"{kept}: rows before {cutoff} are in long-term retention / the Sentinel data "
                 "lake, which these queries cannot read, so that part of the range returns no rows."
             )
-            gone = (now - timedelta(days=total)).date()
-            if start < now - timedelta(days=total) - RETENTION_GRACE:
+            gone = (now - timedelta(days=long_term)).date()
+            if start < now - timedelta(days=long_term) - RETENTION_GRACE:
                 sentence += f" Rows before {gone} are gone entirely."
         else:
             sentence = (
@@ -860,6 +895,11 @@ def retention_notice(
         sentences.append(sentence)
         names.append(name)
     return (" ".join(sentences), names) if sentences else None
+
+
+def _name(text: str) -> str:
+    """``text`` fit for backticks, which the log redacts: a backtick inside would end the span."""
+    return text.replace("`", "'")
 
 
 def _reject(message: str) -> ConfigurationError:
@@ -890,6 +930,24 @@ class _Analyzer:
         self.verified: set[int] = set()  # `invoke` targets that are verified saved functions
         self.pattern: set[int] = set()  # "(" of graph-match patterns: not sub-queries
         self.has_body = False
+        # Bracket structure, type-agnostic like the depth counting it replaces: opener <-> closer
+        # index, the innermost open bracket at each token, and the openers with a `|` directly
+        # inside them (so a bracket is not rescanned each time it is asked about).
+        self.close_of: dict[int, int] = {}
+        self.open_of: dict[int, int] = {}
+        self.enclosing: list[int | None] = []
+        self.pipe_openers: set[int] = set()
+        open_stack: list[int] = []
+        for i, tok in enumerate(tokens):
+            self.enclosing.append(open_stack[-1] if open_stack else None)
+            if tok.is_p("(", "[", "{"):
+                open_stack.append(i)
+            elif tok.is_p(")", "]", "}") and open_stack:
+                opener = open_stack.pop()
+                self.close_of[opener] = i
+                self.open_of[i] = opener
+            elif tok.is_p("|") and open_stack:
+                self.pipe_openers.add(open_stack[-1])
         # `arg("").Table` expressions (Azure Resource Graph, free): start index -> table index
         self.arg_sources = {
             i: end for i in range(len(tokens)) if (end := arg_source_end(tokens, i)) is not None
@@ -908,15 +966,11 @@ class _Analyzer:
         )
 
     def match(self, i: int) -> int:
-        depth = 0
-        for j in range(i, len(self.t)):
-            if self.t[j].is_p("(", "[", "{"):
-                depth += 1
-            elif self.t[j].is_p(")", "]", "}"):
-                depth -= 1
-                if depth == 0:
-                    return j
-        raise _reject("unbalanced brackets; the query cannot be analysed safely.")
+        """Index of the closer of the opener at ``i``."""
+        try:
+            return self.close_of[i]
+        except KeyError:
+            raise _reject("unbalanced brackets; the query cannot be analysed safely.") from None
 
     def check_name(self, t: Token) -> None:
         """Reject restricted tables and functions, unknown names; accept bound/Analytics."""
@@ -990,9 +1044,10 @@ class _Analyzer:
                 f"cannot tell what data source {t.text!r} is; the query cannot be analysed safely."
             )
 
-    def check_operand(self, j: int) -> None:
-        """Check the operand at ``j``: the first name inside any leading "(" is the source.
+    def check_operand(self, j: int) -> int:
+        """Check the operand at ``j`` and return the index of its source name.
 
+        The source is the first name inside any leading "(".
         ``union withsource=hash((U))`` looks like a call of ``hash`` but is a parameter and the
         operand ``(U)``, so the scalar-position exemption is not relied on here.
         """
@@ -1000,6 +1055,7 @@ class _Analyzer:
             self.reject_list(j)
             j += 1
         self.check_source(j)
+        return j
 
     def reject_list(self, i: int) -> None:
         """Reject a "(" at ``i`` that holds a comma list of operands, as in ``((T), U)``.
@@ -1032,27 +1088,27 @@ class _Analyzer:
         ):
             return
         if t.quoted:
-            raise _reject(f"a call through the escaped name ['{t.text}'] cannot be analysed.")
+            raise _reject(f"a call through the escaped name [{t.text!r}] cannot be analysed.")
         if self.has_marker(t.text, "!"):
             raise _reject(
-                f"{t.text}() calls a `view` or an alias of a function, which cannot be analysed "
-                f"(it might read tables whose plan cannot be verified: {_REASON}). Call the "
-                "function defined with `let f = (...) { ... }` directly."
+                f"`{_name(t.text)}()` calls a `view` or an alias of a function, which cannot be "
+                f"analysed (it might read tables whose plan cannot be verified: {_REASON}). Call "
+                "the function defined with `let f = (...) { ... }` directly."
             )
         if self.is_function(t.text):
             self.check_bare_arguments(i)
             return
         if bound:
             raise _reject(
-                f"{t.text}() calls a name bound by `let`, a parameter or `as` that is not a "
-                f"function defined as `let {t.text} = (...) {{ ... }}`, so what it reads cannot "
-                f"be analysed ({_REASON})."
+                f"`{_name(t.text)}()` calls a name bound by `let`, a parameter or `as` that is not "
+                f"a function defined as `let {_name(t.text)} = (...) {{ ... }}`, so what it reads "
+                f"cannot be analysed ({_REASON})."
             )
         if t.text in BUILTIN_CALLS:
             return
         raise _reject(
-            f"{t.text}() is not a built-in KQL function or a function defined with `let` in "
-            "this query. Other functions (saved functions, the built-in Sentinel parsers "
+            f"`{_name(t.text)}()` is not a built-in KQL function or a function defined with "
+            "`let` in this query. Other functions (saved functions, the built-in Sentinel parsers "
             "such as _Im_* and _ASim_*, _GetWatchlist) are rejected because they can read "
             f"tables whose plan cannot be verified, and {_REASON}. If this is a scalar "
             "function that is missing from the built-in list, it is rejected too (fail closed)."
@@ -1238,7 +1294,7 @@ class _Analyzer:
             if (
                 kind == "group"
                 and second.is_p(")", ".", "[")
-                and not self.piped(i + 1, self.match(i))
+                and i not in self.pipe_openers
                 and self.scalar_group(i)
             ):
                 return  # `(Bytes) / 2`: a column; a restricted name was rejected by its own rule
@@ -1287,10 +1343,10 @@ class _Analyzer:
         if prev.is_p("~"):  # `=~` and `!~`, but not `in~`
             return before is not None and before.is_p("=", "!")
         if prev.is_p(",", "("):
-            opener = self.enclosing_open(i)
+            opener = self.enclosing[i]
             if opener is None or not self.p(opener, "("):
                 return False
-            if self.piped(opener + 1, self.match(opener)):  # `((a) | count)`: a sub-query
+            if opener in self.pipe_openers:  # `((a) | count)`: a sub-query
                 return False
             callee = self.tok(opener - 1)
             builtin = (
@@ -1322,17 +1378,6 @@ class _Analyzer:
                 return None
         return None
 
-    def enclosing_open(self, i: int) -> int | None:
-        depth = 0
-        for j in range(i - 1, -1, -1):
-            if self.t[j].is_p(")", "]", "}"):
-                depth += 1
-            elif self.t[j].is_p("(", "[", "{"):
-                if depth == 0:
-                    return j
-                depth -= 1
-        return None
-
     @staticmethod
     def reserved(name: Token) -> None:
         """Refuse to bind a name that the tokenizer reads as a literal (see _LITERAL_WORDS)."""
@@ -1343,15 +1388,11 @@ class _Analyzer:
             )
 
     def matching_open(self, close: int) -> int:
-        depth = 0
-        for j in range(close, -1, -1):
-            if self.t[j].is_p(")", "]", "}"):
-                depth += 1
-            elif self.t[j].is_p("(", "[", "{"):
-                depth -= 1
-                if depth == 0:
-                    return j
-        raise _reject("unbalanced brackets; the query cannot be analysed safely.")
+        """Index of the opener of the closer at ``close``."""
+        try:
+            return self.open_of[close]
+        except KeyError:
+            raise _reject("unbalanced brackets; the query cannot be analysed safely.") from None
 
     def bind_params(self, open_i: int, close_i: int) -> None:
         depth = 0
@@ -1419,8 +1460,8 @@ class _Analyzer:
             marker = "!"
         if marker and name.text in _RESERVED_WORDS:
             raise _reject(
-                f"the function `{name.text}` is named like a KQL keyword or operator, which could "
-                f"hide what its calls read ({_REASON}). Rename the function."
+                f"the function `{_name(name.text)}` is named like a KQL keyword or operator, which "
+                f"could hide what its calls read ({_REASON}). Rename the function."
             )
         self.lets.append((len(self.stack), len(self.scopes) - 1, name.text, marker, params))
         if t.kind == "id" and self.p(j + 1, "("):
@@ -1458,7 +1499,9 @@ class _Analyzer:
                 raise _reject(self._wildcard(""))
             if t.is_p("("):
                 close = self.match(j)
-                self.check_operand(j + 1)
+                source = self.check_operand(j + 1)
+                if self.p(source + 1, "*"):  # `(Sec*)`; an `a * b` after a pipe is not reached
+                    raise _reject(self._wildcard(self.t[source].text))
                 depth = 0
                 for k in range(j, close):
                     depth += self.t[k].is_p("(", "[", "{") - self.t[k].is_p(")", "]", "}")
@@ -1489,21 +1532,21 @@ class _Analyzer:
     @staticmethod
     def _wildcard(prefix: str) -> str:
         return (
-            f"`union` with a wildcard ({prefix}*) is not allowed: it matches tables of every "
-            f"plan, and {_REASON}. Name the Analytics tables explicitly."
+            f"`union` with a wildcard (`{_name(prefix)}*`) is not allowed: it matches tables of "
+            f"every plan, and {_REASON}. Name the Analytics tables explicitly."
         )
 
     def do_join(self, i: int) -> None:
         j = self.operand_params(i)
         t = self.tok(j)
         if t is None:
-            raise _reject(f"`{self.t[i].text}` has no operand.")
+            raise _reject(f"`{_name(self.t[i].text)}` has no operand.")
         if t.is_p("("):
             self.check_operand(j)
         elif t.kind == "id":
             self.check_source(j)
         else:
-            raise _reject(f"cannot tell what `{self.t[i].text}` operand {t.text!r} is.")
+            raise _reject(f"cannot tell what `{_name(self.t[i].text)}` operand {t.text!r} is.")
 
     def do_evaluate(self, i: int) -> None:
         j = self.operand_params(i)
@@ -1512,13 +1555,13 @@ class _Analyzer:
             raise _reject("`evaluate` is not followed by a plugin name.")
         if plugin.low in BLOCKED_PLUGINS:
             raise _reject(
-                f"the `{plugin.low}` plugin is not allowed: it reads external data or calls "
+                f"the `{_name(plugin.low)}` plugin is not allowed: it reads external data or calls "
                 f"other services, and {_REASON}."
             )
         if plugin.quoted or plugin.text not in ALLOWED_PLUGINS:
             raise _reject(
-                f"the `{plugin.text}` plugin is not on the list of plugins known to read only "
-                f"their input, so it is rejected ({_REASON})."
+                f"the `{_name(plugin.text)}` plugin is not on the list of plugins known to read "
+                f"only their input, so it is rejected ({_REASON})."
             )
         self.plugins.add(j)
         if plugin.text in _LOOKUP_PLUGINS and self.p(j + 1, "("):
@@ -1533,9 +1576,9 @@ class _Analyzer:
             if target is not None and target.kind == "id":
                 self.check_unverified(target)
             raise _reject(
-                f"the target of `invoke` ({target.text if target else 'none'}) must be a function "
-                "defined with `let` in this query (other functions can read tables whose plan "
-                f"cannot be verified: {_REASON})."
+                f"the target of `invoke` (`{_name(target.text) if target else 'none'}`) must be a "
+                "function defined with `let` in this query (other functions can read tables "
+                f"whose plan cannot be verified: {_REASON})."
             )
 
     def is_verified_call(self, i: int) -> bool:

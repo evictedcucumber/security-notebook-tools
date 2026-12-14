@@ -36,9 +36,16 @@ It refuses a query that:
 
 - reads a table that is not on the Analytics plan (or whose plan is unknown), or spells a table
   name in another case;
-- uses `search`, `find`, `union *`, saved functions, the built-in Sentinel parsers (`_Im_*`,
-  `_ASim_*`, `_GetWatchlist()`), or an operator, function or `evaluate` plugin it cannot show to
-  read only its input (for example `sql_request`, `http_request`, `python`);
+- uses `search`, `find`, `union *` (or a wildcard such as `union (Sec*)`), or an operator,
+  function or `evaluate` plugin it cannot show to read only its input (for example
+  `sql_request`, `http_request`, `python`);
+- calls a function other than a built-in KQL function or one defined with `let` in the query:
+  saved functions, the built-in Sentinel parsers (`_Im_*`, `_ASim_*`, `_GetWatchlist()`), a `view`
+  or an alias of a function, a parameter or other name that is not a `let` function, and
+  `invoke` of anything but a `let` function.
+  The one exception is the ASIM testers (`ASimSchemaTester`, `ASimDataTester`), which may be
+  invoked when the saved function's own body passes the guard; its `externaldata` may read only
+  `https://raw.githubusercontent.com/` and `https://www.iana.org/`;
 - reads another workspace, cluster or database (`workspace()`, `cluster()`, `database()`,
   `app()`, `resource()`, `adx()`, `table()`, `external_table()`, `externaldata`). The one
   exception is Azure Resource Graph as `arg("").<table>`, which is free;
@@ -46,7 +53,8 @@ It refuses a query that:
   brackets).
 
 The error says why, and nothing is sent. If the table plans cannot be read, the query is not
-sent either. Plans are cached for 5 minutes; `clear_cache()` forces a new read.
+sent either. Plans are cached for 5 minutes; a failed read is remembered for 10 seconds (not a
+sign-in failure, which is retried at once). `clear_cache()` forces a new read in both cases.
 
 Your identity needs `Microsoft.OperationalInsights/workspaces/tables/read` and
 `.../savedSearches/read` on the workspace (for example Log Analytics Reader), and
@@ -61,8 +69,9 @@ This is a best-effort text check, not a KQL parser, and not a guarantee.
   keyword (`search`, `find`, `join`, `lookup`, `union`); `x in (SomeColumn)` (use
   `x in (dynamic([...]))` or a `let`-bound name); a scalar function or tabular operator it does
   not know.
-- It can miss a table created or moved to another plan during the 5-minute cache, graph-match
-  patterns, or rare literal forms the service reads differently.
+- It can miss a table created or moved to another plan during the 5-minute cache (a table switched
+  to Basic in that window is still treated as Analytics), graph-match patterns, or rare literal
+  forms the service reads differently.
 - For a server-enforced guarantee, use an identity with table-level RBAC limited to the Analytics
   tables and no Sentinel data lake roles, and set Azure budget alerts on the Basic, Auxiliary and
   data lake meters.

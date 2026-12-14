@@ -262,7 +262,7 @@ class Token(NamedTuple):
         return self.kind == "id" and not self.quoted and self.text in names
 
 
-def _scan(kql: str, *, strict: bool) -> Iterator[tuple[str, str]]:
+def scan(kql: str, *, strict: bool) -> Iterator[tuple[str, str]]:
     """Yield ``(kind, text)`` pieces covering ``kql``.
 
     Kinds are ``ws``, ``comment``, ``ml``, ``str``, ``lit``, ``ident``, ``num``, ``punct`` and,
@@ -313,7 +313,7 @@ def strip_noise(kql: str) -> str:
     """Replace each comment and string literal with one space, so offsets shift (never raises)."""
     return "".join(
         " " if kind in ("comment", "ml", "str", "bad") else text
-        for kind, text in _scan(kql, strict=False)
+        for kind, text in scan(kql, strict=False)
     )
 
 
@@ -335,7 +335,7 @@ def tokenize(kql: str) -> list[Token]:
     raw: list[Token] = []
     previous = ""
     gap = False
-    for kind, text in _scan(kql, strict=True):
+    for kind, text in scan(kql, strict=True):
         if kind in ("ident", "lit") and previous == "num":
             raise ConfigurationError(
                 f"The KQL contains an ambiguous number literal ({raw[-1].text}{text}), so it "
