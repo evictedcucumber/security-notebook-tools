@@ -470,3 +470,16 @@ def test_error_for_a_value_that_is_not_a_url_does_not_echo_it(secret):
 def test_invalid_values_are_still_quoted_for_diagnosis():
     with pytest.raises(ConfigurationError, match="got 'not-a-guid'"):
         config.validate_guid("not-a-guid", "V")
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t\n"])
+def test_from_env_treats_blank_values_as_unset(monkeypatch, value):
+    monkeypatch.setenv("SNT_TEST_VAR", value)
+    assert config.from_env(None, "SNT_TEST_VAR") is None
+    with pytest.raises(ConfigurationError):
+        config.require(None, "SNT_TEST_VAR", "thing")
+
+
+def test_from_env_strips_the_value(monkeypatch):
+    monkeypatch.setenv("SNT_TEST_VAR", "  value\n")
+    assert config.from_env(None, "SNT_TEST_VAR") == "value"

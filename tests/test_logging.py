@@ -1,6 +1,9 @@
 """Logging at the public boundaries, the cache and the batch, and that no KQL text is logged."""
 
 import logging
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
@@ -228,8 +231,7 @@ def test_exec_query_never_logs_kql(request, caplog, target):
     snt.exec_query(SECRET_KQL, target=target)
     snt.exec_query(SECRET_KQL, target=target)  # a cache hit
     snt.exec_query(SECRET_KQL, target=target, cache=False)
-    method = "query_tables"
-    getattr(client, method).side_effect = QueryError("failed near 'topsecretvalue' bob.smith@x.io")
+    client.query_tables.side_effect = QueryError("failed near 'topsecretvalue' bob.smith@x.io")
     with pytest.raises(QueryError):
         snt.exec_query(SECRET_KQL + " | take 1", target=target)
     for leak in LEAKS:
@@ -259,7 +261,7 @@ def test_clear_cache_is_logged_at_info(sentinel, caplog):
     snt.exec_query("T")
     caplog.clear()
     snt.clear_cache()
-    record = _only([r for r in caplog.records if "clear_cache" in r.getMessage()])
+    record = _only([r for r in caplog.records if "dropped" in r.getMessage()])
     assert record.levelno == logging.INFO
     assert "dropped 1 stored result(s)" in record.getMessage()
 
@@ -354,7 +356,7 @@ def test_batch_fail_fast_cancellation_is_logged(sentinel, caplog, backoff):
 
     sentinel.query_tables.side_effect = query
     with pytest.raises(QueryError, match="window 2/6"):
-        snt.exec_batch_query(FILTER, D0, D0 + timedelta(days=6), max_workers=1 + 1)
+        snt.exec_batch_query(FILTER, D0, D0 + timedelta(days=6), max_workers=2)
     messages = _text(caplog, "batch")
     assert "Batch 2/6 failed and is not retried" in messages
     assert len(_at_least(caplog, logging.ERROR)) == 1
@@ -462,7 +464,7 @@ def test_logger_names_cover_every_module():
     missing = {n for n, lg in names if lg is None}
     # no logger of their own: the exception types, the tokenizer, and the helpers that take the
     # caller's logger
-    assert missing <= {"_errors", "_exceptions", "_kql"}, missing
+    assert missing <= {"_errors", "_exceptions", "_kql", "_util"}, missing
     for name, lg in names:
         if lg is not None and name != "_log":
             assert lg.name == f"security_notebook_tools.{name.lstrip('_')}"
@@ -513,9 +515,9 @@ def test_public_call_survives_fields_that_cannot_be_printed(caplog):
 
 
 def test_package_records_do_not_reach_root_handlers_by_default(tmp_path):
-    import subprocess
-    import sys
-
+    (tmp_path / ".git").mkdir()  # the log file lands here, not in a parent project
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "LD_LIBRARY_PATH")}
+    env["HOME"] = env["USERPROFILE"] = str(tmp_path)
     code = (
         "import logging; logging.basicConfig(level=logging.NOTSET);"
         "import security_notebook_tools as s;"
@@ -530,6 +532,7 @@ def test_package_records_do_not_reach_root_handlers_by_default(tmp_path):
         check=True,
         timeout=60,
         cwd=tmp_path,
+        env=env,
     )
     assert done.stdout.strip() == "False"
     assert "KQL" not in done.stderr

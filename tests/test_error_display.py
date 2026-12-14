@@ -193,3 +193,38 @@ def test_mark_unhandled_never_raises():
             raise AttributeError(name)
 
     display_mod.mark_unhandled(Frozen())
+
+
+def test_type_error_card_points_at_argument_types_first():
+    html = error_html(_raised(TypeError("expected str, got int")))
+    assert "Check the types of the arguments" in html
+    assert "not handled yet" not in html
+
+
+def test_traceback_in_the_card_is_redacted():
+    html = error_html(_raised(RuntimeError("failed for bob.smith@contoso.com from 203.0.113.77")))
+    _, details = html.split("<details>")
+    assert "bob.smith" not in details
+    assert "203.0.113.77" not in details
+    assert "RuntimeError" in details
+
+
+def test_long_traceback_is_redacted_to_the_end():
+    def deep(n):
+        if n:
+            return deep(n - 1)
+        raise RuntimeError("tail bob.smith@contoso.com")
+
+    try:
+        deep(30)
+    except RuntimeError as exc:
+        html = error_html(exc)
+    assert "bob.smith" not in html.split("<details>")[1]
+    assert "tail" in html
+
+
+def test_standard_lines_are_redacted(monkeypatch):
+    monkeypatch.setattr(display_mod, "_in_ipython", lambda: False)
+    exc = _raised(RuntimeError("bob.smith@contoso.com"))
+    attach_cell_display(exc)
+    assert "bob.smith" not in "\n".join(exc._render_traceback_())

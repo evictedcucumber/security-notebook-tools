@@ -41,9 +41,10 @@ LOG_FILE_NAME = "notebooks.log"
 LOG_FORMAT = "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s%(snt_notebook)s: %(message)s"
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
 _ROOT_MARKERS = (".git", "pyproject.toml")
+_MAX_LOG_BYTES = 10 * 1024**2  # past this the file starts over, even within the same UTC day
 _EXCEPTION_TEXT_LIMIT = 200
 _TRACEBACK_TEXT_LIMIT = 300
-_MAX_CHAIN = 20
+MAX_CHAIN = 20
 _LOGGED_ATTR = "_snt_failure_logged"
 _NOTEBOOK_ATTR = "snt_notebook"
 
@@ -69,10 +70,12 @@ _BARE_QUERY = re.compile(r"(?<=[\w/.\]-])\?(?=[\w.%\[\]-]+=)(?!<redacted>)[^\s'\
 _STRONG_SUFFIXES = (
     "token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key",
     "credential", "sig", "signature", "accountkey", "sharedaccesskey", "sharedaccesssignature",
-    "secretkey", "privatekey", "accesskey",
+    "secretkey", "privatekey", "accesskey", "assertion", "jwt", "cookie", "sessionid", "session_id",
 )  # fmt: skip
+# Masked only as key=value or {"key": ...}: ordinary prose also says "session: started".
+_WEAK_SUFFIXES = ("key", "session")
 # A key is a word (any prefix, any case, camelCase too) ending in one of these, or exactly "code".
-_KEY_SUFFIXES = "|".join(re.escape(suffix) for suffix in (*_STRONG_SUFFIXES, "key"))
+_KEY_SUFFIXES = "|".join(re.escape(suffix) for suffix in (*_STRONG_SUFFIXES, *_WEAK_SUFFIXES))
 _KEY_VALUE = re.compile(
     rf"(?<![A-Za-z0-9])(?P<key>[A-Za-z0-9_.-]{{0,30}}?(?:{_KEY_SUFFIXES})|code)"
     r"""(?P<q1>["']?)\s*(?P<sep>[:=]|%3[Dd])\s*"""
@@ -134,11 +137,10 @@ def _mask_ip(match: re.Match[str]) -> str:
 
 def _mask_long_token(match: re.Match[str]) -> str:
     text = match[0]
-    if all(c in _HEX for c in text) or (
-        any(c.isdigit() for c in text)
-        and any(c.isupper() for c in text)
-        and any(c.islower() for c in text)
-    ):
+    has_digit = any(c.isdigit() for c in text)
+    mixed_case = any(c.isupper() for c in text) and any(c.islower() for c in text)
+    # Letters and digits without separators are not a name; so are all-hex and mixed-case digits.
+    if all(c in _HEX for c in text) or (has_digit and (mixed_case or text.isalnum())):
         return "<secret>"
     return text
 
@@ -354,7 +356,7 @@ def clear_failure_mark(exc: BaseException) -> None:
 def failure_logged(exc: BaseException) -> bool:
     """Whether ``exc`` or one of its causes was marked by :func:`mark_failure_logged`."""
     current: BaseException | None = exc
-    for _ in range(_MAX_CHAIN):
+    for _ in range(MAX_CHAIN):
         if current is None:
             return False
         if getattr(current, _LOGGED_ATTR, False):
@@ -504,7 +506,16 @@ def _owned(directory: Path) -> bool:
         return False
 
 
+def _has_marker(directory: Path) -> bool:
+    return any((directory / marker).exists() for marker in _ROOT_MARKERS)
+
+
 _root_cache: dict[str, Path] = {}
+
+
+def clear_root_cache() -> None:
+    """Forget the cached project root (a marker may have appeared or gone)."""
+    _root_cache.clear()
 
 
 def project_root(start: Path | None = None) -> Path:
@@ -527,7 +538,7 @@ def project_root(start: Path | None = None) -> Path:
     for directory in (start, *start.parents):
         if not inside_home and directory != start and not _owned(directory):
             break
-        if any((directory / marker).exists() for marker in _ROOT_MARKERS):
+        if _has_marker(directory):
             return directory
         if directory == home:
             break
@@ -575,7 +586,7 @@ def _exception_line(exc: BaseException) -> str:
 
 def _render_exception(exc: BaseException, seen: set[int]) -> list[str]:
     """Like :func:`traceback.format_exception`, but safe: no source lines, redacted messages."""
-    if id(exc) in seen or len(seen) >= _MAX_CHAIN:
+    if id(exc) in seen or len(seen) >= MAX_CHAIN:
         return []
     seen.add(id(exc))
     out: list[str] = []
@@ -711,7 +722,7 @@ class _ProjectFileHandler(logging.Handler):
         self._stream: IO[str] | None = None
         self._path: Path | None = None
         self._identity: tuple[int, int] | None = None
-        self._warned: set[Path] = set()
+        self._warned: set[Path | None] = set()
 
     def filter(self, record: logging.LogRecord) -> bool:  # type: ignore[override]
         """Pass package records at the handler level, third-party ones from WARNING up."""
@@ -738,11 +749,16 @@ class _ProjectFileHandler(logging.Handler):
             self._warn_once(path, exc)
 
     def _truncate_if_stale(self) -> None:
-        """Start a new file each UTC day."""
+        """Start a new file each UTC day, and when it outgrows ``_MAX_LOG_BYTES``."""
         assert self._stream is not None
         fd = self._stream.fileno()
         info = os.fstat(fd)
-        if info.st_size and datetime.fromtimestamp(info.st_mtime, UTC).date() < _utc_today():
+        if not info.st_size:
+            return
+        if (
+            info.st_size > _MAX_LOG_BYTES
+            or datetime.fromtimestamp(info.st_mtime, UTC).date() < _utc_today()
+        ):
             os.ftruncate(fd, 0)
 
     def _replaced(self, path: Path) -> bool:
@@ -754,12 +770,13 @@ class _ProjectFileHandler(logging.Handler):
         return (info.st_dev, info.st_ino) != self._identity
 
     def _warn_once(self, path: Path | None, exc: Exception) -> None:
-        if path is None or path in self._warned:
+        if path in self._warned:
             return
         self._warned.add(path)
+        where = "(the working directory is gone)" if path is None else escape_controls(str(path))
         with contextlib.suppress(Exception):
             warnings.warn(
-                f"security_notebook_tools cannot write its log file {escape_controls(str(path))}: "
+                f"security_notebook_tools cannot write its log file {where}: "
                 f"{type(exc).__name__}; records are dropped",
                 RuntimeWarning,
                 stacklevel=2,
@@ -820,6 +837,20 @@ def _install(*handlers: logging.Handler) -> None:
                     old.close()
             if handler not in target.handlers:
                 target.addHandler(handler)
+
+
+def revive_loggers() -> None:
+    """Undo ``logging.config.dictConfig``'s default of disabling existing loggers.
+
+    Its ``disable_existing_loggers=True`` silences the package loggers created at import and
+    drops handlers from a logger it configures. Called at every public call.
+    """
+    for name in (PACKAGE_LOGGER, *THIRD_PARTY_LOGGERS):
+        logging.getLogger(name).disabled = False
+    for name, existing in list(logging.root.manager.loggerDict.items()):
+        if name.startswith(PACKAGE_LOGGER + ".") and isinstance(existing, logging.Logger):
+            existing.disabled = False
+    _install(file_handler, cell_handler)
 
 
 logger = logging.getLogger(PACKAGE_LOGGER)

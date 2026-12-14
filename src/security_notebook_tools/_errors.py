@@ -17,13 +17,14 @@ from ._error_display import attach_cell_display, mark_unhandled
 from ._exceptions import ConfigurationError, QueryError, SecurityNotebookToolsError
 from ._kql import BATCH_PREFIX_RE
 from ._log import (
-    _MAX_CHAIN,
+    MAX_CHAIN,
     clear_failure_mark,
     debug_scope,
     describe_exception,
     failure_logged,
     format_fields,
     mark_failure_logged,
+    revive_loggers,
 )
 
 _public = threading.local()  # per thread: how deep public calls are nested
@@ -85,7 +86,7 @@ def _chain(exc: BaseException) -> list[BaseException]:
     seen: set[int] = set()
     out: list[BaseException] = []
     todo: deque[BaseException | None] = deque([exc])
-    while todo and len(out) < _MAX_CHAIN:
+    while todo and len(out) < MAX_CHAIN:
         current = todo.popleft()
         if current is None or id(current) in seen:
             continue
@@ -329,11 +330,12 @@ def azure_kql_error(exc: BaseException) -> KqlError | None:
             return None
         message, line, column = getattr(error, "message", None), None, None
         inner = getattr(error, "innererror", None)
-        for _ in range(_MAX_CHAIN):
+        for _ in range(MAX_CHAIN):
             if not isinstance(inner, dict):
                 break
             message = inner.get("message") or message
-            line, column = inner.get("line"), inner.get("pos")
+            if inner.get("line") is not None or inner.get("pos") is not None:
+                line, column = inner.get("line"), inner.get("pos")
             inner = inner.get("innererror")
         if not isinstance(message, str) or not message:
             return None
@@ -466,6 +468,7 @@ def public_call(
     A failure is re-raised unchanged, logged at WARNING if it is in ``rejected`` (a refusal) or an
     interrupt, else at ERROR. ``**fields`` must never carry KQL or values.
     """
+    revive_loggers()
     with (
         debug_scope(debug is True),
         _logged_call(logger, name, rejected, fields) as result,
@@ -487,13 +490,6 @@ def _logged_call(
         _public.depth = depth + 1
         logger.info("%s: started%s", name, format_fields(fields))
         yield result
-    except KeyboardInterrupt as exc:
-        if not failure_logged(exc):
-            mark_failure_logged(exc)
-            logger.warning("%s: interrupted after %.2fs", name, time.perf_counter() - start)
-        if depth == 0:
-            clear_failure_mark(exc)
-        raise
     except Exception as exc:
         if not failure_logged(exc):
             mark_failure_logged(exc)
@@ -511,6 +507,18 @@ def _logged_call(
         if depth == 0:
             clear_failure_mark(exc)
             attach_cell_display(exc)
+        raise
+    except BaseException as exc:  # KeyboardInterrupt, SystemExit, cancellation: not a failure
+        if not failure_logged(exc):
+            mark_failure_logged(exc)
+            logger.warning(
+                "%s: interrupted after %.2fs (%s)",
+                name,
+                time.perf_counter() - start,
+                type(exc).__name__,
+            )
+        if depth == 0:
+            clear_failure_mark(exc)
         raise
     else:
         logger.info(

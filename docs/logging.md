@@ -3,7 +3,9 @@
 ## Logging
 
 Every log record at INFO and above is appended to `notebooks.log` in your project root (found by
-walking up to the nearest `.git` or `pyproject.toml`). Only the current UTC day is kept. Nothing
+walking up to the nearest `.git` or `pyproject.toml`; with neither, the working directory). The
+file is created readable by you only (0600). Only the current UTC day is kept, and the file starts
+over if it passes 10 MiB. Nothing
 is printed to the notebook cell unless you ask for it with `debug=True` (see
 [Debug output](#debug-output-in-the-cell)). Add `notebooks.log` to your `.gitignore`.
 
@@ -15,8 +17,11 @@ the message; tracebacks follow on the next lines:
 ```
 
 The notebook name tells lines from several notebooks sharing the file apart. If the file cannot
-be written, the records are dropped and a `RuntimeWarning` says so; logging never breaks a
-query. Warnings and errors from the Azure SDK (`azure.*`) go to the file too.
+be written (or the working directory no longer exists), the records are dropped and a
+`RuntimeWarning` says so once; logging never breaks a query. Warnings and errors from the Azure SDK
+(`azure.*`) go to the file too. The `azure` loggers still propagate to the root logger, so a root
+handler you configure receives the SDK's records unredacted (its DEBUG output can include HTTP
+headers).
 
 | Level | Meaning |
 | --- | --- |
@@ -27,13 +32,18 @@ query. Warnings and errors from the Azure SDK (`azure.*`) go to the file too.
 
 **Never logged:** KQL text (only a fingerprint, `kql=hmac:<12 hex> len=<n>`), result values,
 environment variable values, HTTP headers, tokens and credentials. Workspace, cluster and
-database names are masked. Every line is also redacted (tokens, query strings, email and IP
+database names are masked. Quoted text in SDK error messages is stripped, not just redacted
+(`'…'`). Every line is also redacted (tokens, query strings, email and IP
 addresses, GUIDs, Azure resource path segments) and control characters are written as visible
 escapes. SDK error messages are best effort: unquoted fragments may remain.
 
 The `security_notebook_tools` logger does not propagate to the root logger, so a
 `logging.basicConfig` handler does not receive its records. To capture them yourself, attach a
 handler to that logger: it sees every record, DEBUG included, unredacted.
+
+`logging.config.dictConfig` disables existing loggers by default (`disable_existing_loggers`).
+Every public call switches the package loggers and the `azure` logger back on and reattaches the
+file handler, so a `dictConfig` call cannot silence the log file.
 
 ## Debug output in the cell
 

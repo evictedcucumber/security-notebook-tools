@@ -120,9 +120,11 @@ def test_concurrent_callers_share_one_credential():
 def test_clearing_while_other_threads_get_never_raises():
     errors = []
     stop = threading.Event()
+    start = threading.Barrier(5)  # four getters and the clearing loop begin together
 
     def getter():
         try:
+            start.wait()
             while not stop.is_set():
                 auth.get_credential(tenant_id="contoso.onmicrosoft.com")
         except Exception as exc:
@@ -132,6 +134,7 @@ def test_clearing_while_other_threads_get_never_raises():
         threads = [threading.Thread(target=getter) for _ in range(4)]
         for thread in threads:
             thread.start()
+        start.wait()
         for _ in range(2000):
             auth.clear_credential_cache()
         stop.set()
@@ -239,8 +242,18 @@ def test_account_key_follows_the_config_dir_variable(azure_profile, tmp_path, mo
 
 def test_account_key_defaults_to_the_home_azure_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("AZURE_CONFIG_DIR")
-    monkeypatch.setattr(auth.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(auth, "_home_dir", lambda: tmp_path / "home")
     assert auth._profile_path() == tmp_path / "home" / ".azure" / "azureProfile.json"
+
+
+def test_account_key_is_none_without_a_home_directory(monkeypatch):
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.delenv("AZURE_CONFIG_DIR")
+    monkeypatch.setattr(auth, "_home_dir", no_home)
+    assert auth._profile_path() is None
+    assert auth.account_key() is None
 
 
 def test_account_key_is_none_without_a_profile_and_logs_once(azure_profile, caplog):

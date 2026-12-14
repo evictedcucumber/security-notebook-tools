@@ -22,7 +22,7 @@ from ._exceptions import (
     QueryTimeoutError,
     SecurityNotebookToolsError,
 )
-from ._log import escape_controls
+from ._log import escape_controls, redact
 from ._profile import _in_ipython
 
 logger = logging.getLogger("security_notebook_tools.error_display")
@@ -50,6 +50,12 @@ def mark_unhandled(exc: BaseException) -> None:
         setattr(exc, UNHANDLED_ATTR, True)
 
 
+def _redacted_traceback(exc: BaseException) -> str:
+    """The standard traceback, redacted line by line (``redact`` cuts long input short)."""
+    text = "".join(traceback.format_exception(exc))
+    return "\n".join(redact(line) for line in text.split("\n"))
+
+
 def _text(value: object) -> str:
     return html.escape(escape_controls(str(value)), quote=True)
 
@@ -72,11 +78,17 @@ def error_html(exc: BaseException) -> str:
     parts += [
         f'<pre style="{_PRE_STYLE}">{_text(note)}</pre>' for note in getattr(exc, "__notes__", [])
     ]
-    if title == _UNKNOWN_TITLE:
+    if title == _UNKNOWN_TITLE and isinstance(exc, TypeError):
+        # The package raises no TypeError itself: usually an argument of the wrong type.
+        parts.append(
+            "<div>Check the types of the arguments you passed. If they are right, please report"
+            " it with the traceback below.</div>"
+        )
+    elif title == _UNKNOWN_TITLE:
         parts.append(
             "<div>This error is not handled yet. Please report it with the traceback below.</div>"
         )
-    trace = "".join(traceback.format_exception(exc))
+    trace = _redacted_traceback(exc)
     parts.append(
         f'<details><summary style="cursor:pointer">Traceback</summary>'
         f'<pre style="{_PRE_STYLE}">{_text(trace)}</pre></details></div>'
@@ -93,7 +105,7 @@ class _Html:
 
 
 def _standard_lines(exc: BaseException) -> list[str]:
-    return escape_controls("".join(traceback.format_exception(exc))).splitlines()
+    return escape_controls(_redacted_traceback(exc)).splitlines()
 
 
 def _notebook_shell() -> Any:

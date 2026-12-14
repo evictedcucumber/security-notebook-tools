@@ -98,7 +98,7 @@ def from_env(value: str | None, var: str) -> str | None:
     if value:
         logger.debug("%s: using the value passed in", var)
         return value
-    resolved = os.environ.get(var) or None
+    resolved = os.environ.get(var, "").strip() or None
     logger.debug("%s: %s", var, "read from the environment" if resolved else "not set")
     return resolved
 

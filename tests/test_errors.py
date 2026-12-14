@@ -21,6 +21,7 @@ from security_notebook_tools._errors import (
     kql_query_error,
     kusto_error_codes,
     kusto_kql_error,
+    public_call,
     unexpected,
     unexpected_errors,
 )
@@ -271,6 +272,23 @@ def test_azure_kql_error_reads_the_innermost_message_and_position():
     assert azure_kql_error(exc) == KqlError("syntax", "deep", 3, 7)
 
 
+def test_azure_kql_error_keeps_the_last_position_of_the_chain():
+    exc = HttpResponseError(message="m")
+    exc.error = ODataV4Format(
+        {
+            "code": "BadArgumentError",
+            "message": "outer",
+            "innererror": {
+                "code": "SyntaxError",
+                "line": 2,
+                "pos": 5,
+                "innererror": {"code": "SYN0002", "message": "leaf"},  # no position of its own
+            },
+        }
+    )
+    assert azure_kql_error(exc) == KqlError("syntax", "leaf", 2, 5)
+
+
 def test_azure_kql_error_parses_the_position_from_the_message():
     exc = HttpResponseError(message="m")
     exc.error = ODataV4Format({"code": "SemanticError", "message": "bad on line [4, 2]"})
@@ -314,7 +332,6 @@ def test_kql_query_error_excerpt_keeps_tabs_and_skips_a_column_past_the_end():
 
 def test_public_call_opens_debug_scope_only_for_true():
     from security_notebook_tools import _log
-    from security_notebook_tools._errors import public_call
 
     log = logging.getLogger("security_notebook_tools.test")
     with public_call(log, "op", debug="no"):
@@ -332,3 +349,15 @@ def test_unprintable_exception_keeps_original_type_through_public_call():
 
     with pytest.raises(Bad), public_call(logging.getLogger("security_notebook_tools.test"), "op"):
         raise Bad
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(1)])
+def test_public_call_logs_base_exceptions_as_interrupts_not_bugs(caplog, exc):
+    child = logging.getLogger("security_notebook_tools.test")
+    with pytest.raises(type(exc)), public_call(child, "thing"):
+        raise exc
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert message.startswith("thing: interrupted after") and type(exc).__name__ in message
+    assert "report" not in message and "bug" not in message

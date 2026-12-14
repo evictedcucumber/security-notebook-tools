@@ -1,20 +1,27 @@
+import hashlib
 import logging
+import logging.config
 import os
 import re
 import stat
 import sys
+import time
 import types
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from security_notebook_tools import _log
 from security_notebook_tools._log import (
+    SafeText,
     dependency_call,
     describe_exception,
+    describe_timespan,
     fingerprint,
+    format_fields,
     log_file_path,
     mask_id,
+    mask_name,
     project_root,
     redact,
     redact_exception_text,
@@ -45,16 +52,11 @@ def test_project_root_nested_finds_parent(tmp_path):
     assert project_root(sub) == tmp_path.resolve()
 
 
-def test_project_root_falls_back_to_start(tmp_path):
+def test_project_root_falls_back_to_start(tmp_path, monkeypatch):
     sub = tmp_path / "x"
     sub.mkdir()
-    # tmp_path may sit under a repo on some machines; only assert when no marker is above.
-    if not any(
-        (d / m).exists()
-        for d in (sub.resolve(), *sub.resolve().parents)
-        for m in _log._ROOT_MARKERS
-    ):
-        assert project_root(sub) == sub.resolve()
+    monkeypatch.setattr(_log, "_has_marker", lambda directory: False)
+    assert project_root(sub) == sub.resolve()
 
 
 def test_project_root_defaults_to_cwd(tmp_path, monkeypatch):
@@ -65,8 +67,7 @@ def test_project_root_defaults_to_cwd(tmp_path, monkeypatch):
     assert project_root() == tmp_path.resolve()
 
 
-def test_log_file_path_real(tmp_path, monkeypatch):
-    monkeypatch.undo()  # drop the conftest redirect
+def test_log_file_path_real(tmp_path, monkeypatch):  # the imported name is not conftest's patch
     (tmp_path / ".git").mkdir()
     monkeypatch.chdir(tmp_path)
     assert log_file_path() == tmp_path.resolve() / "notebooks.log"
@@ -474,9 +475,11 @@ def test_apostrophes_in_words_are_kept():
 
 def test_redact_is_bounded_on_adversarial_input():
     texts = ("a-" * 100_000, "password=" * 25_000, "'" * 200_000, "a." * 100_000, "x" * 200_000)
+    start = time.perf_counter()
     for text in texts:
         assert len(redact(text)) <= _log._MAX_INPUT + 1
         assert len(redact_exception_text(text, 10_000)) <= _log._MAX_INPUT + 1
+    assert time.perf_counter() - start < 5  # a backtracking regex would take minutes
 
 
 def test_message_line_breaks_cannot_forge_records(_log_file):
@@ -500,11 +503,12 @@ def test_handler_filter_calls_the_base_filter(_log_file):
     assert not _log_file.exists()
 
 
+class Frame:
+    def __repr__(self):
+        return "secret contents"
+
+
 def test_format_fields_writes_only_plain_values():
-    from datetime import UTC, datetime, timedelta
-
-    from security_notebook_tools._log import SafeText, format_fields
-
     class Boom:
         def __str__(self):
             raise RuntimeError("no")
@@ -524,7 +528,7 @@ def test_format_fields_writes_only_plain_values():
             "k": list(range(30)),
             "l": {"x": 1},
             "m": Boom(),
-            "n": pd_like(),
+            "n": Frame(),
         }
     )
     assert out.startswith(" a=1 b=2.5 c=True e=1 day, 0:00:00 f=2026-01-02T00:00:00+00:00")
@@ -535,20 +539,7 @@ def test_format_fields_writes_only_plain_values():
     assert "\n" not in out and " d=" not in out
 
 
-class Frame:
-    def __repr__(self):
-        return "secret contents"
-
-
-def pd_like():
-    return Frame()
-
-
 def test_describe_timespan_never_logs_values():
-    from datetime import UTC, datetime, timedelta
-
-    from security_notebook_tools._log import describe_timespan
-
     start = datetime(2026, 1, 1, tzinfo=UTC)
     assert describe_timespan(None) == "none"
     assert describe_timespan(timedelta(days=2)) == "2 days, 0:00:00"
@@ -559,25 +550,24 @@ def test_describe_timespan_never_logs_values():
 
 
 def test_mask_name():
-    from security_notebook_tools._log import mask_name
-
     assert mask_name("contoso-prod") == "co…(len 12)"
     assert mask_name(None) == "none"
     assert mask_name("\n=") == "??…(len 2)"
 
 
 def test_fingerprint_is_keyed_per_process():
-    import hashlib
-
     text = "T | take 1"
     assert hashlib.sha256(text.encode()).hexdigest()[:12] not in fingerprint(text)
     assert fingerprint(text).startswith("hmac:")
 
 
-def test_log_file_is_created_private_and_refuses_foreign_files(tmp_path):
-    import os
-    import stat
+def _umask():
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
 
+
+def test_log_file_is_created_private_and_refuses_foreign_files(tmp_path):
     path = tmp_path / "n.log"
     stream = _log._open_log(path)
     stream.close()
@@ -598,14 +588,6 @@ def test_log_file_is_created_private_and_refuses_foreign_files(tmp_path):
         _log._open_log(tmp_path)  # a directory
 
 
-def _umask():
-    import os
-
-    mask = os.umask(0)
-    os.umask(mask)
-    return mask
-
-
 def test_handler_drops_records_for_a_symlinked_log(tmp_path, monkeypatch):
     if os.name != "posix":
         pytest.skip("symlinks")
@@ -624,7 +606,7 @@ def test_project_root_stops_at_home(tmp_path, monkeypatch):
     work = home / "notes" / "deep"
     work.mkdir(parents=True)
     (tmp_path / "home" / ".git").mkdir()  # above home: must not be found
-    monkeypatch.setattr(_log.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(_log, "_home", lambda: home.resolve())
     assert project_root(work) == work.resolve()
     (home / "pyproject.toml").write_text("")
     assert project_root(work) == home.resolve()  # home itself is checked
@@ -637,7 +619,7 @@ def test_project_root_is_cached_per_working_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(sub)
     first = project_root()
     calls = []
-    monkeypatch.setattr(_log.Path, "exists", lambda self: calls.append(self) or False)
+    monkeypatch.setattr(_log, "_has_marker", lambda directory: calls.append(directory) or False)
     assert project_root() == first
     assert not calls
 
@@ -711,9 +693,6 @@ def test_cell_output_shows_the_notebook_too(shell, capsys):
 
 
 def test_open_log_tightens_a_loose_existing_file(tmp_path):
-    import os
-    import stat
-
     if os.name != "posix":
         pytest.skip("posix modes")
     path = tmp_path / "loose.log"
@@ -856,8 +835,10 @@ def test_file_from_yesterday_is_truncated_before_the_next_record(_log_file):
     assert [p.name for p in _log_file.parent.iterdir() if "log" in p.name] == [_log_file.name]
 
 
-def test_file_from_today_is_kept(_log_file):
+def test_file_from_today_is_kept(_log_file, monkeypatch):
     child.info("one")
+    written = datetime.fromtimestamp(_log_file.stat().st_mtime, UTC).date()
+    monkeypatch.setattr(_log, "_utc_today", lambda: written)
     _log.close_log_file()
     child.info("two")
     text = _log_file.read_text(encoding="utf-8")
@@ -918,3 +899,95 @@ def test_stale_loose_file_is_tightened_and_truncated(_log_file):
     child.info("new")
     assert stat.S_IMODE(_log_file.stat().st_mode) == 0o600
     assert "old" not in _log_file.read_text(encoding="utf-8")
+
+
+def test_file_over_the_size_cap_starts_over_within_the_day(_log_file, monkeypatch):
+    monkeypatch.setattr(_log, "_MAX_LOG_BYTES", 200)
+    child.info("first " + "x" * 300)
+    child.info("second")
+    text = _log_file.read_text(encoding="utf-8")
+    assert "first" not in text
+    assert "second" in text
+
+
+def test_missing_working_directory_warns_once(monkeypatch):
+    monkeypatch.setattr(_log, "log_file_path", log_file_path)  # the real one, not conftest's
+    _log.clear_root_cache()
+
+    def gone():
+        raise FileNotFoundError
+
+    monkeypatch.setattr(os, "getcwd", gone)
+    with pytest.warns(RuntimeWarning, match="working directory is gone") as seen:
+        child.info("one")
+        child.info("two")
+    assert len(seen) == 1
+
+
+def test_clear_root_cache_finds_a_marker_created_later(tmp_path, monkeypatch):
+    sub = tmp_path / "a"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    monkeypatch.setattr(_log, "_home", lambda: tmp_path.resolve())
+    assert project_root() == sub.resolve()
+    (tmp_path / ".git").mkdir()
+    assert project_root() == sub.resolve()  # still cached
+    _log.clear_root_cache()
+    assert project_root() == tmp_path.resolve()
+
+
+def test_revive_loggers_undoes_dictconfig_disabling(_log_file):
+    logging.config.dictConfig({"version": 1})  # disable_existing_loggers defaults to True
+    assert child.disabled
+    _log.revive_loggers()
+    assert not child.disabled
+    assert not _log.logger.disabled
+    child.info("back")
+    assert "back" in _log_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "assertion=PHNhbWw+abc",
+        "client_assertion: abc123def",
+        "session_id=abc123",
+        "sessionid=abc123",
+        "session=abc123",
+        "cookie=abc123",
+        "auth_cookie: abc123",
+        "jwt=abc123",
+        "id_jwt: abc123",
+    ],
+)
+def test_redact_masks_more_credential_keys(text):
+    assert "abc123" not in redact(text) and "PHNhbWw" not in redact(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["the session: started", "session expired", "assertions=3 passed", "obsessive sessions=2"],
+)
+def test_redact_leaves_session_prose(text):
+    assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7", "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7"],
+)
+def test_redact_masks_single_case_opaque_tokens(token):
+    assert token not in redact(f"value {token} end")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "security_notebook_tools_exec_query_batch_runner",
+        "azure-monitor-query-logs-client-version-one",
+        "abcdefghijklmnopqrstuvwxyzabcdefghij",
+        "2026-01-02T03:04:05.678+00:00-extra-text",
+    ],
+)
+def test_redact_keeps_long_words_without_digits_or_with_separators(text):
+    assert redact(text) == text

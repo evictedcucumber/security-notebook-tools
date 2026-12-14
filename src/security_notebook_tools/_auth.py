@@ -54,9 +54,18 @@ def clear_credential_cache() -> None:
         _cache.clear()
 
 
-def _profile_path() -> Path:
-    """Locate the Azure CLI profile the way the CLI does."""
-    return Path(os.environ.get("AZURE_CONFIG_DIR") or Path.home() / ".azure") / _PROFILE_NAME
+def _home_dir() -> Path:
+    return Path.home()
+
+
+def _profile_path() -> Path | None:
+    """Locate the Azure CLI profile the way the CLI does; None if there is no home directory."""
+    if configured := os.environ.get("AZURE_CONFIG_DIR"):
+        return Path(configured) / _PROFILE_NAME
+    try:
+        return _home_dir() / ".azure" / _PROFILE_NAME
+    except RuntimeError:
+        return None
 
 
 def _read_profile(path: Path) -> bytes | None:
@@ -118,7 +127,8 @@ def account_key() -> str | None:
     ``az account set`` take effect at once. None means callers must not read or write a cache.
     """
     global _account, _unknown_logged
-    data = _read_profile(_profile_path())
+    path = _profile_path()
+    data = _read_profile(path) if path is not None else None
     digest = hashlib.sha256(data).digest() if data is not None else None
     with _account_lock:
         known = _account
@@ -126,9 +136,8 @@ def account_key() -> str | None:
         key = known[1]
     else:
         key = _parse_account(data) if data is not None else None
-        with _account_lock:
-            _account = (digest, key) if digest is not None else None
     with _account_lock:
+        _account = (digest, key) if digest is not None else None
         if key is not None:
             _unknown_logged = False
         elif not _unknown_logged:
