@@ -624,6 +624,31 @@ def clear_cache() -> None:
     )
 
 
+def _check_run_args(
+    timespan: object,
+    target: object,
+    timeout: object,
+    cache: object,
+    raise_on_partial: object,
+    debug: object,
+    profile: object,
+) -> None:
+    """Validate the arguments of one query run, other than the KQL."""
+    _check_timeout(timeout)
+    _check_bool("cache", cache)
+    _check_bool("raise_on_partial", raise_on_partial)
+    _check_bool("debug", debug)
+    _check_bool("profile", profile)
+    if target == "sentinel":
+        validate_timespan(timespan)
+    elif target != "adx":
+        raise ConfigurationError(f"Unknown target {target!r}; use 'sentinel' or 'adx'.")
+    elif timespan is not None:
+        raise ConfigurationError(
+            "timespan only applies to Sentinel; filter on time in the KQL for ADX."
+        )
+
+
 def _run_query(
     kql: str,
     timespan: Timespan | None,
@@ -636,13 +661,8 @@ def _run_query(
     profile: bool,
 ) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
     _check_kql(kql)
-    _check_timeout(timeout)
-    _check_bool("cache", cache)
-    _check_bool("raise_on_partial", raise_on_partial)
-    _check_bool("debug", debug)
-    _check_bool("profile", profile)
+    _check_run_args(timespan, target, timeout, cache, raise_on_partial, debug, profile)
     if target == "sentinel":
-        validate_timespan(timespan)
         tables = _query_sentinel(
             kql,
             resolve_timespan(kql, timespan),
@@ -651,14 +671,8 @@ def _run_query(
             raise_on_partial=raise_on_partial,
             profile=profile,
         )
-    elif target == "adx":
-        if timespan is not None:
-            raise ConfigurationError(
-                "timespan only applies to Sentinel; filter on time in the KQL for ADX."
-            )
-        tables = _query_adx(kql, timeout, cache=cache, profile=profile)
     else:
-        raise ConfigurationError(f"Unknown target {target!r}; use 'sentinel' or 'adx'.")
+        tables = _query_adx(kql, timeout, cache=cache, profile=profile)
     df = tables[0] if tables else _flag_partial([pd.DataFrame()], False)[0]
     return df, tables
 
@@ -999,7 +1013,10 @@ def exec_query_runs(
 
 
 def _replacement_runs(
-    replace: str | list[str], values: str | list[str] | list[list[str]]
+    replace: str | list[str],
+    values: str | list[str] | list[list[str]],
+    *,
+    ignore_empty: bool = False,
 ) -> list[dict[str, str]]:
     """Validate ``replace`` and ``values`` and return each run's placeholder-to-value mapping."""
     if isinstance(replace, str):
@@ -1020,7 +1037,7 @@ def _replacement_runs(
         if not isinstance(column, list) or not all(isinstance(v, str) for v in column):
             raise ConfigurationError("values must hold strings or lists of strings.")
     lengths = {len(column) for column in columns}
-    if len(lengths) != 1 or 0 in lengths:
+    if len(lengths) != 1 or (0 in lengths and not ignore_empty):
         raise ConfigurationError(
             "Every entry of values must hold the same, non-zero number of strings (one per run)."
         )
@@ -1044,6 +1061,7 @@ def exec_query_replace(
     timeout: int = DEFAULT_TIMEOUT,
     cache: bool = True,
     raise_on_partial: bool = False,
+    ignore_empty: bool = False,
     debug: bool = False,
 ) -> list[pd.DataFrame]:
     """Run a query once per set of text replacements and return one DataFrame per run.
@@ -1068,15 +1086,19 @@ def exec_query_replace(
         timeout: As for ``exec_query``, per run.
         cache: As for ``exec_query``.
         raise_on_partial: As for ``exec_query``.
+        ignore_empty: If true, empty ``values`` lists (no runs) are accepted: no query is run and
+            an empty list is returned. Default false: they raise.
         debug: As for ``exec_query``.
 
     Returns:
         A list of DataFrames, one per run in the order of the values, each as ``exec_query``
-        returns it. If a run fails, its error is raised and no list is returned.
+        returns it (empty if there are no runs and ``ignore_empty`` is true). If a run fails, its
+        error is raised and no list is returned.
 
     Raises:
         ConfigurationError: ``replace`` or ``values`` does not have the shape above, a
-            placeholder is not in the KQL, or ``exec_query`` raises it for a run. It is also a
+            placeholder is not in the KQL, ``ignore_empty`` is not a bool, or ``exec_query``
+            raises it for a run. It is also a
             ``ValueError``.
         QueryError: As for ``exec_query``.
         PartialResultError: As for ``exec_query``.
@@ -1099,8 +1121,12 @@ def exec_query_replace(
     ) as call:
         kql = _append_kql(kql, append)
         _check_kql(kql)
-        runs = _replacement_runs(replace, values)
-        if any(placeholder not in kql for placeholder in runs[0]):
+        _check_bool("ignore_empty", ignore_empty)
+        runs = _replacement_runs(replace, values, ignore_empty=ignore_empty)
+        if not runs:  # exec_query checks these per run, and there is none
+            _check_run_args(timespan, target, timeout, cache, raise_on_partial, debug, False)
+        placeholders = [replace] if isinstance(replace, str) else replace
+        if any(placeholder not in kql for placeholder in placeholders):
             raise ConfigurationError("Every string in replace must appear in the KQL.")
         frames = [
             exec_query(

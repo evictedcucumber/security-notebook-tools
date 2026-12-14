@@ -3578,6 +3578,43 @@ def test_exec_query_replace_rejects_bad_shapes(sentinel, replace, values, messag
     assert sentinel[0].return_value.query_tables.call_count == 0
 
 
+@pytest.mark.parametrize(
+    ("replace", "values"), [("X", []), (["X", "Y"], [[], []])], ids=["one", "several"]
+)
+def test_exec_query_replace_ignore_empty_runs_nothing(sentinel, replace, values):
+    out = snt.exec_query_replace(
+        "T | where c == 'X' and d == 'Y'", replace, values, ignore_empty=True
+    )
+    assert out == []
+    assert sentinel[0].return_value.query_tables.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("replace", "values", "kwargs", "message"),
+    [
+        ([], [], {}, "non-empty list"),
+        ("Z", [], {}, "must appear in the KQL"),
+        (["X", "Y"], [["a"], []], {}, "same, non-zero number"),
+        ("X", [], {"timeout": 0}, "timeout"),
+        ("X", [], {"target": "nope"}, "Unknown target"),
+        ("X", [], {"cache": 1}, "cache must be a bool"),
+    ],
+)
+def test_exec_query_replace_ignore_empty_still_validates(
+    sentinel, replace, values, kwargs, message
+):
+    with pytest.raises(ConfigurationError, match=message):
+        snt.exec_query_replace(
+            "T | where c == 'X' and d == 'Y'", replace, values, ignore_empty=True, **kwargs
+        )
+
+
+@pytest.mark.parametrize("bad", [1, "yes", None])
+def test_exec_query_replace_ignore_empty_must_be_bool(sentinel, bad):
+    with pytest.raises(ConfigurationError, match="ignore_empty must be a bool"):
+        snt.exec_query_replace("T | where c == 'X'", "X", [], ignore_empty=bad)
+
+
 def test_exec_query_replace_error_on_second_run_propagates(sentinel):
     backend = sentinel[0].return_value.query_tables
     backend.side_effect = [[pd.DataFrame({"a": [1]})], RuntimeError("boom")]
