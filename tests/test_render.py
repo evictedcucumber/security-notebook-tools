@@ -1264,15 +1264,43 @@ def test_unsupported_chart_message_lists_every_supported_type():
 
 
 @needs_plotly
-def test_render_dataframes_shows_each_chart_with_its_title_and_hidden(displayed):
-    spec = _spec("timechart", series=["Result"], ycolumns=["Count"])
-    frames = [_frame(spec) for _ in range(2)]
-    assert render_dataframes(frames, titles=["One", None], hidden=["fail", None]) is None
+def test_render_dataframes_shows_each_chart_with_its_title(displayed):
+    frames = [_frame(_spec("timechart")) for _ in range(2)]
+    assert render_dataframes(frames, titles=["One", None]) is None
     first, second = displayed
     assert first.layout.title.text == "One"
-    assert _visibility(first)["fail"] == "legendonly"
     assert second.layout.title.text is None
-    assert "legendonly" not in _visibility(second).values()
+
+
+@needs_plotly
+@pytest.mark.parametrize("titles", [[], ()])
+def test_render_dataframes_ignore_empty_treats_empty_titles_as_none(displayed, titles):
+    render_dataframes([_frame(_spec("timechart"))], titles=titles, ignore_empty=True)
+    assert len(displayed) == 1
+    assert displayed[0].layout.title.text is None
+
+
+@pytest.mark.parametrize("titles", [[], ()])
+def test_render_dataframes_empty_titles_raise_by_default(displayed, titles):
+    with pytest.raises(ValueError, match="titles must be a list"):
+        render_dataframes([_frame(_spec("timechart"))], titles=titles)
+    assert displayed == []
+
+
+@pytest.mark.parametrize("bad", [1, "yes", None])
+def test_render_dataframes_ignore_empty_must_be_bool(displayed, bad):
+    with pytest.raises(ValueError, match="ignore_empty must be a bool"):
+        render_dataframes([_frame(_spec("timechart"))], ignore_empty=bad)
+
+
+@needs_plotly
+@pytest.mark.parametrize("hidden", ["fail", ["fail"], ("fail", "ok")])
+def test_render_dataframes_applies_hidden_to_every_chart(displayed, hidden):
+    spec = _spec("timechart", series=["Result"], ycolumns=["Count"])
+    render_dataframes([_frame(spec) for _ in range(3)], hidden=hidden)
+    assert len(displayed) == 3
+    for fig in displayed:
+        assert _visibility(fig)["fail"] == "legendonly"
 
 
 @needs_plotly
@@ -1288,7 +1316,7 @@ def test_render_dataframes_builds_every_chart_before_showing(displayed):
     [
         (_frame(_spec("timechart")), {}, "dfs must be a list or tuple"),
         ([_frame(_spec("timechart"))], {"titles": "One"}, "titles must be a list"),
-        ([_frame(_spec("timechart"))], {"hidden": ["a", "b"]}, "hidden must be a list"),
+        ([_frame(_spec("timechart"))], {"hidden": ["a", None]}, "hidden must be"),
     ],
 )
 def test_render_dataframes_rejects_bad_lists(displayed, dfs, kwargs, message):

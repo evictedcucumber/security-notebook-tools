@@ -803,7 +803,8 @@ def render_dataframes(
     dfs: Sequence[pd.DataFrame],
     *,
     titles: Sequence[str | None] | None = None,
-    hidden: Sequence[str | Iterable[str] | None] | None = None,
+    hidden: str | Iterable[str] | None = None,
+    ignore_empty: bool = False,
     debug: bool = False,
 ) -> None:
     """Draw the chart of each DataFrame of a list with ``render_dataframe``, in order.
@@ -817,14 +818,18 @@ def render_dataframes(
             shows nothing.
         titles: One chart title per frame, in the same order, each as ``title`` of
             ``render_dataframe`` (None keeps the render's title). Default none.
-        hidden: One entry per frame, in the same order, each as ``hidden`` of
-            ``render_dataframe``: a legend entry, a list of them, or None. Default none.
+        hidden: As ``hidden`` of ``render_dataframe``, applied to every chart: a legend entry
+            or a list of them. Default none.
+        ignore_empty: If true, an empty ``titles`` list is accepted and treated as None (no
+            titles). Default false: it raises.
         debug: As for ``render_dataframe``.
 
     Raises:
-        ConfigurationError: ``dfs`` is not a list or tuple, ``titles`` or ``hidden`` is not a list
-            or tuple with one entry per frame, ``render_dataframe`` raises it for a frame, or no
-            IPython kernel (such as a Jupyter notebook) is running. It is also a ``ValueError``.
+        ConfigurationError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with
+            one entry per frame (an empty one is allowed with ``ignore_empty``), ``ignore_empty``
+            is not a bool, ``hidden`` is not a legend entry or a list of them,
+            ``render_dataframe`` raises it for a frame, or no IPython kernel (such as a Jupyter
+            notebook) is running. It is also a ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import exec_query_replace, render_dataframes
@@ -844,10 +849,11 @@ def render_dataframes(
         debug=debug is True,
         frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
     ):
-        frames, lists = frames_and_per_table(dfs, titles=titles, hidden=hidden)
+        frames, lists = frames_and_per_table(dfs, ignore_empty=ignore_empty, titles=titles)
+        keys = _hidden_keys(hidden)
         figures = [
             render_dataframe(df, title=title, hidden=keys, debug=debug)
-            for df, title, keys in zip(frames, lists["titles"], lists["hidden"], strict=True)
+            for df, title in zip(frames, lists["titles"], strict=True)
         ]
         for fig in figures:
             _display("render_dataframes", fig)

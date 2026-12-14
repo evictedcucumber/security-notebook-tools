@@ -89,6 +89,21 @@
 - The `display_dataframe_by` docstring says `columns` may include `key`.
 - `docs/cost-guard.md` covers the 10-second failure memory, the plan-cache limit, the
   function-call rules and the ASIM tester exception.
+## 16.1.0 - 2026-12-14
+
+### Added
+
+- `ignore_empty=True` on `display_dataframes`, `render_dataframes`, `merge_dataframe`,
+  `exec_query_replace` and `compare_performance` accepts an empty list that would otherwise raise
+  (empty `titles`, `df=[]`, no `values`, empty query lists) and shows nothing or returns an empty
+  result. Default false keeps the current errors.
+
+## 16.0.0 - 2026-12-14
+
+### Breaking
+
+- `render_dataframes(dfs, hidden=...)` takes one legend entry or list of them and applies it to
+  every chart, instead of one entry per frame.
 
 ## 15.2.2 - 2026-12-09
 

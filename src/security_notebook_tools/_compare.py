@@ -506,6 +506,7 @@ def _labels_for(labels: Sequence[str] | None, count: int) -> list[str]:
 def compare_performance(
     *queries: pd.DataFrame | list[pd.DataFrame] | tuple[pd.DataFrame, ...],
     labels: Sequence[str] | None = None,
+    ignore_empty: bool = False,
     debug: bool = False,
 ) -> Styler:
     """Compare the query-performance statistics of two or more queries side by side.
@@ -522,19 +523,24 @@ def compare_performance(
             ``exec_batch_query`` called with ``profile=True``.
         labels: Optional column names, one non-empty, distinct string per query in argument
             order. Default "Query 1" ... "Query N".
+        ignore_empty: If true, an argument that is an empty list or tuple is dropped with its
+            label (``labels`` still has one per argument), and if fewer than two queries remain
+            an empty Styler is returned instead of raising. Default false: they raise.
         debug: If true, also print this call's DEBUG log records to the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
         A pandas ``Styler``; its ``.data`` is the numeric DataFrame with a (Section, Metric) row
-        index and (Label, Value / Spread / vs best) columns.
+        index and (Label, Value / Spread / vs best) columns. It is empty if ``ignore_empty`` is
+        true and fewer than two queries remain.
 
     Raises:
         ConfigurationError: fewer than two queries, an argument that is neither a DataFrame nor a
             list of them, an empty list, a frame without a profile (run it with
             ``profile=True``; the message names the argument and run), ``labels`` that are not a
             sequence of non-empty distinct strings or do not match the number of queries, or
-            ``debug`` is not a bool. It is also a ``ValueError``.
+            ``debug`` or ``ignore_empty`` is not a bool. (With ``ignore_empty``, an empty list is
+            not an error.) It is also a ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import compare_performance, exec_query_runs
@@ -544,14 +550,26 @@ def compare_performance(
     """
     with public_call(logger, "compare_performance", debug=debug, queries=len(queries)) as call:
         _check_bool("debug", debug)
-        if len(queries) < 2:
+        _check_bool("ignore_empty", ignore_empty)
+        numbers = [
+            n
+            for n, q in enumerate(queries, start=1)
+            if not (ignore_empty and isinstance(q, (list, tuple)) and not q)
+        ]
+        if len(numbers) < 2:
+            if len(numbers) < len(queries):
+                for n in numbers:
+                    _runs_of(n, queries[n - 1])
+                _labels_for(labels, len(queries))
+                return pd.DataFrame().style
             raise ConfigurationError(
                 f"compare_performance needs at least 2 queries, got {len(queries)}."
             )
-        runs = [_runs_of(number, q) for number, q in enumerate(queries, start=1)]
-        names = _labels_for(labels, len(queries))
+        runs = [_runs_of(n, queries[n - 1]) for n in numbers]
+        all_names = _labels_for(labels, len(queries))
+        names = [all_names[n - 1] for n in numbers]
         data, metrics, ranges = _build(runs, names)
-        logger.debug("Compared %d queries over %d metrics", len(queries), len(metrics))
+        logger.debug("Compared %d queries over %d metrics", len(runs), len(metrics))
         call.update(metrics=len(metrics))
         single_runs = [n for n, r in zip(names, runs, strict=True) if len(r) == 1]
         summary = _summarize(data, metrics, ranges, names, single_runs)
