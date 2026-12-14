@@ -12,3 +12,5 @@ dist/
 .env.*
 !.env.example
 notebooks.log
+.coverage
+htmlcov/
