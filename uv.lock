@@ -1160,6 +1160,8 @@ dependencies = [
     { name = "azure-monitor-query" },
     { name = "jinja2" },
     { name = "pandas" },
+    { name = "requests" },
+    { name = "urllib3" },
 ]
 
 [package.optional-dependencies]
@@ -1184,18 +1186,20 @@ requires-dist = [
     { name = "azure-identity", specifier = ">=1.26.0,<2" },
     { name = "azure-kusto-data", specifier = ">=6.0.4,<7" },
     { name = "azure-monitor-query", specifier = ">=2.0.0,<3" },
-    { name = "ipykernel", marker = "extra == 'notebook'" },
+    { name = "ipykernel", marker = "extra == 'notebook'", specifier = ">=7,<8" },
     { name = "jinja2", specifier = ">=3.1,<4" },
     { name = "nbformat", marker = "extra == 'charts'", specifier = ">=4.2.0" },
     { name = "pandas", specifier = ">=3.0,<4" },
     { name = "plotly", marker = "extra == 'charts'", specifier = ">=7.1.0" },
+    { name = "requests", specifier = ">=2.32,<3" },
+    { name = "urllib3", specifier = ">=2.2,<3" },
 ]
 provides-extras = ["notebook", "charts"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "pytest" },
-    { name = "ruff" },
+    { name = "pytest", specifier = ">=9,<10" },
+    { name = "ruff", specifier = ">=0.17,<0.18" },
     { name = "security-notebook-tools", extras = ["charts"] },
 ]
 

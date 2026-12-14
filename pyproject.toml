@@ -13,6 +13,8 @@ dependencies = [
     "azure-monitor-query>=2.0.0,<3",
     "jinja2>=3.1,<4",
     "pandas>=3.0,<4",
+    "requests>=2.32,<3",
+    "urllib3>=2.2,<3",
 ]
 
 [project.urls]
@@ -21,7 +23,7 @@ Issues = "https://github.com/evictedcucumber/security-notebook-tools/issues"
 Changelog = "https://github.com/evictedcucumber/security-notebook-tools/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-notebook = ["ipykernel"]
+notebook = ["ipykernel>=7,<8"]
 charts = [
     "nbformat>=4.2.0",
     "plotly>=7.1.0",
@@ -30,8 +32,8 @@ charts = [
 [dependency-groups]
 dev = [
     "security-notebook-tools[charts]",
-    "pytest",
-    "ruff",
+    "pytest>=9,<10",
+    "ruff>=0.17,<0.18",
 ]
 
 [build-system]
