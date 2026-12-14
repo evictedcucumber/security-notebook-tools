@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- `render_dataframes(dfs, hidden=...)` takes one legend entry or list of them and applies it to
+  every chart, instead of one entry per frame.
+
 ## 15.2.2 - 2026-12-09
 
 ### Docs
