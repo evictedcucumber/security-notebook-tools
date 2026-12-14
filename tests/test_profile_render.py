@@ -1,3 +1,4 @@
+import logging
 import sys
 from datetime import datetime
 from types import SimpleNamespace
@@ -249,6 +250,36 @@ def test_show_never_raises(monkeypatch):
     show_profile(profile_dict(SENTINEL, 1))
     show_batch_profile([_window(1, 2.0)], {"windows": 1}, None)
     show_batch_profile([{"bad": 1}], {}, None)
+
+
+def test_show_logs_a_warning_when_it_fails(monkeypatch, caplog):
+    monkeypatch.setattr(render, "_in_ipython", lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "IPython.display", SimpleNamespace(display=mock.Mock(side_effect=OSError("x")))
+    )
+    show_profile(profile_dict(SENTINEL, 1))
+    show_batch_profile([_window(1, 2.0)], {"windows": 1}, None)
+    warnings_ = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in warnings_] == [
+        "Could not show the query profile: OSError: x"
+    ] * 2
+
+
+def test_ipython_batch_with_empty_statistics_shows_tables_without_bars(monkeypatch, caplog):
+    windows = [
+        {"window_start": datetime(2026, 1, 1), "window_end": datetime(2026, 1, 2)}
+    ]  # the service sent no statistics
+    display = _batch_display(monkeypatch, windows)
+    assert display.call_count == 2
+    assert "Windows" in display.call_args_list[1].args[0].to_html()
+    assert "linear-gradient" not in display.call_args_list[1].args[0].to_html()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_ipython_batch_with_no_windows_shows_the_empty_table(monkeypatch, caplog):
+    display = _batch_display(monkeypatch, [])
+    assert display.call_count == 2
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def _batch_display(monkeypatch, windows):

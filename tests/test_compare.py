@@ -1,4 +1,5 @@
 import math
+import re
 
 import pandas as pd
 import pytest
@@ -38,14 +39,21 @@ def _profile(execution="00:00:01", cpu="00:00:02", peak=1000, scanned=100, hit=N
     return profile
 
 
+_RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+_CELL = re.compile(r"_row(\d+)_col(\d+)")
+
+
 def _css(styler):
-    """CSS declarations per (row label, column label) of the styled table."""
-    ctx = styler._compute().ctx
+    """CSS declarations per (row label, column label), read from the rendered HTML.
+
+    Styler groups cells with the same style into one rule with several selectors.
+    """
     rows, columns = styler.data.index, styler.data.columns
-    return {
-        (rows[r], columns[c]): " ".join(f"{k}: {v}" for k, v in props)
-        for (r, c), props in ctx.items()
-    }
+    css = {}
+    for selectors, body in _RULE.findall(styler.to_html()):
+        for r, c in _CELL.findall(selectors):
+            css[rows[int(r)], columns[int(c)]] = " ".join(body.split())
+    return css
 
 
 @pytest.fixture

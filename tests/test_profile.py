@@ -5,6 +5,7 @@ from unittest import mock
 import pytest
 
 from security_notebook_tools._profile import (
+    _parse_timespan,
     adx_statistics,
     profile_dict,
     total_profile,
@@ -61,6 +62,16 @@ def test_total_profile():
         "rows": 7,
         "cpu": "1.00:00:02",
         "mem.peakPerNode": 30,
+    }
+
+
+def test_timespans_beyond_the_timedelta_range_are_ignored():
+    assert _parse_timespan("999999999999.00:00:00") is None
+    windows = [{"cpu": "999999999.00:00:00"}, {"cpu": "999999999.00:00:00"}, {"cpu": "00:00:01"}]
+    assert "cpu" not in total_profile(windows, 1)  # the sum is too long for a timedelta
+    assert total_profile([{"cpu": "999999999999.00:00:00"}], 1) == {
+        "windows": 1,
+        "client_elapsed_seconds": 1,
     }
 
 

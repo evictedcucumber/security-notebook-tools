@@ -61,18 +61,24 @@ _TIMESPAN = re.compile(r"(?:(\d+)\.)?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,7}))?")
 
 
 def _parse_timespan(value: Any) -> timedelta | None:
-    """A Kusto timespan string (``[d.]hh:mm:ss[.fffffff]``) as a ``timedelta``, else None."""
+    """A Kusto timespan string (``[d.]hh:mm:ss[.fffffff]``) as a ``timedelta``, else None.
+
+    None too if it is longer than a ``timedelta`` can hold.
+    """
     match = _TIMESPAN.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         return None
     days, hours, minutes, seconds, fraction = match.groups()
-    return timedelta(
-        days=int(days or 0),
-        hours=int(hours),
-        minutes=int(minutes),
-        seconds=int(seconds),
-        microseconds=int((fraction or "0").ljust(7, "0")) // 10,
-    )
+    try:
+        return timedelta(
+            days=int(days or 0),
+            hours=int(hours),
+            minutes=int(minutes),
+            seconds=int(seconds),
+            microseconds=int((fraction or "0").ljust(7, "0")) // 10,
+        )
+    except OverflowError:  # beyond what a timedelta holds
+        return None
 
 
 def _format_timespan(value: timedelta) -> str:
@@ -102,5 +108,8 @@ def total_profile(windows: list[dict[str, Any]], elapsed: float) -> dict[str, An
         if numbers:
             total[name] = max(numbers) if peak else sum(numbers)
         elif spans:
-            total[name] = _format_timespan(max(spans) if peak else sum(spans, timedelta()))
+            try:
+                total[name] = _format_timespan(max(spans) if peak else sum(spans, timedelta()))
+            except OverflowError:  # a sum beyond what a timedelta holds: left out
+                logger.debug("The timespans of one metric are too long to add up")
     return total

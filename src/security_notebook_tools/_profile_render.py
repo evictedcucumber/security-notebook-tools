@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 import pandas as pd
 
+from ._log import describe_exception
 from ._profile import _in_ipython, _parse_timespan
 
 logger = logging.getLogger("security_notebook_tools.profile_render")
@@ -375,8 +376,9 @@ def show_profile(profile: dict[str, Any], shape: tuple[int, int] | None = None) 
         if (details := _unused_html(profile, stats)) and items:
             items.append(_Html(details))
         _emit(items, [_summary_text(rows, CAPTION)])
-    except Exception:
-        logger.debug("Could not show the query profile", exc_info=True)
+    except Exception as exc:
+        logger.warning("Could not show the query profile: %s", describe_exception(exc))
+        logger.debug("Details of the failure to show the query profile", exc_info=True)
 
 
 def show_batch_profile(
@@ -393,5 +395,6 @@ def show_batch_profile(
             if (chart := window_chart(windows)) is not None:
                 items.append(chart)
         _emit(items, [_summary_text(rows, caption), _windows_text(frame, windows_caption)])
-    except Exception:
-        logger.debug("Could not show the query profile", exc_info=True)
+    except Exception as exc:
+        logger.warning("Could not show the query profile: %s", describe_exception(exc))
+        logger.debug("Details of the failure to show the query profile", exc_info=True)

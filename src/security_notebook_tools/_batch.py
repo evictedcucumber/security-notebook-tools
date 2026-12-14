@@ -166,6 +166,10 @@ def _windows(
     return windows
 
 
+def _window_key(target: Target, bounds: tuple[datetime, datetime], kql: str, timeout: int) -> tuple:
+    return window_key(target, _prefix(bounds) + kql, bounds, timeout)
+
+
 def _exact_longs(frames: list[pd.DataFrame], types: dict[str, str]) -> list[pd.DataFrame]:
     """Cast an all-null float ``long`` column to ``Int64`` where another frame holds integers.
 
@@ -321,6 +325,7 @@ def _retry_delay(exc: BaseException, retries: int) -> float:
 
 
 def _sleep(delay: float, stop: threading.Event) -> bool:
+    """Wait ``delay`` seconds, or until ``stop`` is set; True if it was. Tests patch this."""
     return stop.wait(delay)
 
 
@@ -350,14 +355,21 @@ def _attempt_window(
     """Run one window, retrying transient failures; failures name the window.
 
     ``ConfigurationError`` propagates unwrapped; a timeout raises ``_WindowTimeout`` (not
-    retried) and a set ``stop`` raises ``_Stopped``.
+    retried) and a set ``stop`` raises ``_Stopped``, before the first attempt and before each
+    retry. Retries wait at most ``timeout`` seconds in total.
     """
     w_start, w_end = bounds
     name = f"Batch window {label} ({w_start} to {w_end})"
     prefix = _prefix(bounds)
     batch = run if cache else None
     retries = 0
+    waited = 0.0
     while True:
+        if stop.is_set():
+            logger.warning(
+                "Batch %s is not run: another window failed and the batch is stopping", label
+            )
+            raise _Stopped
         attempt_start = _clock()
         try:
             if target == "sentinel":
@@ -374,7 +386,13 @@ def _attempt_window(
                 )
             else:
                 tables = _query_adx(
-                    prefix + kql, timeout, cache=cache, batch=batch, profile=profile
+                    prefix + kql,
+                    timeout,
+                    cache=cache,
+                    raise_on_partial=raise_on_partial,
+                    warn_partial=False,
+                    batch=batch,
+                    profile=profile,
                 )
             break
         except SecurityNotebookToolsError as exc:
@@ -419,7 +437,7 @@ def _attempt_window(
                     "Batch %s failed and is not retried: %s", label, describe_exception(exc)
                 )
                 raise QueryError(f"{name} failed: {exc}") from exc
-            if retries >= _MAX_RETRIES:
+            if retries >= _MAX_RETRIES or waited >= timeout:
                 logger.warning(
                     "Batch %s still failing after %d retries, giving up: %s",
                     label,
@@ -427,7 +445,8 @@ def _attempt_window(
                     describe_exception(exc),
                 )
                 raise QueryError(f"{name} failed after {retries} retries: {exc}") from exc
-            delay = _retry_delay(exc, retries)
+            delay = min(_retry_delay(exc, retries), timeout - waited)
+            waited += delay
             retries += 1
             if isinstance(exc, QueryThrottledError):
                 why = "throttled"
@@ -493,8 +512,14 @@ def _run_or_split(
     w_start, w_end = bounds
     if deadline is None:
         deadline = _clock() + SPLIT_DEADLINE_FACTOR * timeout
-    key = window_key(target, _prefix(bounds) + kql, bounds, timeout) if run is not None else None
-    earlier = timed_out_before(key) if key is not None and min_interval is not None else None
+    # Only a run that may split reads the memory of earlier timeouts; the key is read from the
+    # account profile, so it is built only when needed.
+    key = (
+        _window_key(target, bounds, kql, timeout)
+        if run is not None and min_interval is not None
+        else None
+    )
+    earlier = timed_out_before(key) if key is not None else None
     if earlier is not None:
         logger.info(
             "Batch %s timed out after %.0f s in an earlier run; splitting it without trying it "
@@ -524,7 +549,8 @@ def _run_or_split(
                 limiter,
             )
         except _WindowTimeout as exc:
-            if key is not None:
+            if run is not None:
+                key = key or _window_key(target, bounds, kql, timeout)
                 remember_timed_out(key, exc.elapsed, run.generation)
             if min_interval is None:
                 raise
@@ -598,37 +624,51 @@ def _run_parallel(
 ) -> list[pd.DataFrame]:
     """Run ``jobs`` on up to ``limiter.limit`` threads; return results in job order.
 
-    Fails fast: on the first exception (or ``KeyboardInterrupt``) ``stop`` is set, pending jobs
-    are cancelled and the exception is raised without waiting for running jobs.
+    Fails fast: the first job to fail (or a ``KeyboardInterrupt``) sets ``stop`` at once, so no
+    job starts and a running one gives up before its next query or retry. A query already sent
+    cannot be recalled and runs to its end. The earliest failure is raised without waiting for
+    the running jobs.
     """
+    failures: list[BaseException] = []  # in the order the jobs failed
+
+    def fail_fast(job: Callable[[], pd.DataFrame]) -> Callable[[], pd.DataFrame]:
+        def run() -> pd.DataFrame:
+            try:
+                return job()
+            except BaseException as exc:
+                failures.append(exc)  # before ``stop``: a ``_Stopped`` is never the first
+                stop.set()
+                raise
+
+        return run
+
     pool = ThreadPoolExecutor(max_workers=min(limiter.limit, len(jobs)), thread_name_prefix="snt")
     queue = deque(jobs)
     futures: list[Future[pd.DataFrame]] = []
     running: set[Future[pd.DataFrame]] = set()
-    errors: list[BaseException | None] = []
     try:
         while queue or running:
-            while queue and len(running) < limiter.limit:
-                future = pool.submit(in_current_context(queue.popleft()))
+            while queue and not stop.is_set() and len(running) < limiter.limit:
+                future = pool.submit(in_current_context(fail_fast(queue.popleft())))
                 futures.append(future)
                 running.add(future)
             _, running = wait(running, return_when=FIRST_COMPLETED)
-            errors = [f.exception() for f in futures if f.done() and f.exception()]
-            if errors:
-                stop.set()
-                pool.shutdown(wait=False, cancel_futures=True)
-                logger.warning(
-                    "A window failed; %d window(s) not yet started were cancelled",
-                    len(queue) + sum(f.cancelled() for f in futures),
-                )
+            if failures:
                 break
     except BaseException:
         stop.set()
-        pool.shutdown(wait=False, cancel_futures=True)
-        logger.warning("Batch interrupted; pending windows are cancelled")
+        pool.shutdown(wait=False)
+        logger.warning("Batch interrupted; windows not yet started will not run")
         raise
-    if errors:
-        raise errors[0]
+    if failures:
+        pool.shutdown(wait=False)
+        logger.warning(
+            "A window failed; %d window(s) not yet started will not run, %d running one(s) were "
+            "told to stop",
+            len(queue),
+            len(running),
+        )
+        raise failures[0]
     pool.shutdown()
     return [future.result() for future in futures]
 
@@ -799,7 +839,10 @@ def exec_batch_query(
     after a failure reuses the windows that succeeded. Partial windows and windows ending less
     than 30 minutes before now are not cached. The first window runs alone (so a bad query
     fails once); the rest run in parallel when ``max_workers`` is above 1 and there are more
-    than 2 windows. The first failure stops the batch. Transient errors are retried a few times.
+    than 2 windows. The first failure stops the batch: no further window starts, running ones
+    give up before their next query or retry (a query already sent runs to its end), and the
+    earliest failure is raised. Transient errors are retried a few times, waiting at most
+    ``timeout`` seconds in total per window.
 
     Gotchas:
 
@@ -821,7 +864,9 @@ def exec_batch_query(
             It must filter on the window as described above.
         start: A ``datetime`` (the start of the period), or a ``timedelta`` meaning that long
             before ``end``. A naive datetime is taken to be UTC. A ``timedelta`` without ``end``
-            aligns the windows to ``interval`` as described above.
+            puts the window boundaries on multiples of ``interval`` since the Unix epoch (UTC):
+            the first window is shorter, and the windows in between are the same on every run,
+            so a re-run reuses them from the cache.
         end: The end of the period (exclusive); defaults to now in UTC. A naive datetime is
             taken to be UTC.
         append: As for ``exec_query``. It applies per window, so ``"| sample 10"`` gives up to
@@ -846,8 +891,8 @@ def exec_batch_query(
             ``agg_column`` is an error.
         cache: If true (default), each window may be served from, and kept in, the in-memory
             result cache (see above). Pass false to run every window and keep none.
-        raise_on_partial: Sentinel only. If true, a partial window fails the batch with
-            ``PartialResultError``. Default false: the partial data is kept and marked (see
+        raise_on_partial: If true, a partial window (on ADX, a truncated one) fails the batch
+            with ``PartialResultError``. Default false: the partial data is kept and marked (see
             Returns).
         debug: If true, also print this call's DEBUG log records to the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
@@ -866,14 +911,14 @@ def exec_batch_query(
         windows that disagree). It is dropped when ``merge_on`` and ``agg_column`` re-aggregate
         the rows, because the columns change.
 
-        ``df.attrs["partial"]`` is always a bool: True if any Sentinel window returned only a
-        partial result, so the rows (and any totals from ``merge_on``/``agg_column``) may be
-        incomplete; False otherwise, including on ADX. ``df.attrs["partial_windows"]`` is the
-        list of ``(start, end)`` datetime tuples (UTC, in time order) of those windows, empty if
-        none; a window that was split after a timeout is listed by its halves. Both are set on
-        the aggregated frame too. After the batch one notice states how many windows were
-        partial and which (the first five are named). In IPython it is written to the cell's
-        stderr as plain text; elsewhere it is a ``UserWarning``.
+        ``df.attrs["partial"]`` is always a bool: True if any window returned only a
+        partial result (on ADX, a truncated one), so the rows (and any totals from
+        ``merge_on``/``agg_column``) may be incomplete; False otherwise.
+        ``df.attrs["partial_windows"]`` is the list of ``(start, end)`` datetime tuples (UTC, in
+        time order) of those windows, empty if none; a window that was split after a timeout is
+        listed by its halves. Both are set on the aggregated frame too. After the batch one notice
+        states how many windows were partial and which (the first five are named). In IPython it
+        is written to the cell's stderr as plain text; elsewhere it is a ``UserWarning``.
 
         With ``merge_on`` and ``agg_column``: one row per distinct key sorted by the keys, with
         the ``merge_on`` columns then the ``agg_column`` columns and a fresh index (unless every
@@ -890,9 +935,9 @@ def exec_batch_query(
             ``exec_query`` raises a configuration or cost-guard error. It is also a ``ValueError``.
             If aggregating the merged rows fails after the windows ran, the error's
             ``partial_data`` attribute holds the merged, not aggregated DataFrame.
-        PartialResultError: Only with ``raise_on_partial=True``, on Sentinel: a window's result
-            was partial. The message names the window; ``partial_error`` and ``partial_data``
-            are those of the window's error. Not retried.
+        PartialResultError: Only with ``raise_on_partial=True``: a window's result was partial.
+            The message names the window; ``partial_error`` and ``partial_data`` are those of the
+            window's error. Not retried.
         QueryError: A window failed. The message names the window and chains the original error;
             it says so if the window was retried. A window that timed out fails with the subclass
             ``QueryTimeoutError`` (see ``min_interval``).
@@ -935,7 +980,6 @@ def exec_batch_query(
         kql=fingerprint(kql),
         append=fingerprint(append),
     ) as call:
-        started = time.perf_counter()
         now = datetime.now(UTC)
         _check_kql(kql)
         kql = _append_kql(kql, append)
@@ -975,8 +1019,14 @@ def exec_batch_query(
                 raise ConfigurationError("agg_func needs merge_on and agg_column.")
         else:
             keys, cols = _check_agg_args(merge_on, agg_column, agg_func)
-        end_utc = _utc(end) if end is not None else now
-        start_utc = end_utc - start if isinstance(start, timedelta) else _utc(start)
+        try:
+            end_utc = _utc(end) if end is not None else now
+            start_utc = end_utc - start if isinstance(start, timedelta) else _utc(start)
+        except OverflowError as exc:
+            raise ConfigurationError(
+                f"start={start!r} and end={end!r} must give dates Python supports "
+                "(years 1 to 9999, UTC)."
+            ) from exc
         if start_utc >= end_utc:
             raise ConfigurationError(f"start ({start_utc}) must be before end ({end_utc}).")
         # Cheap bound first (an aligned grid has at least as many windows), so a tiny interval
@@ -1038,6 +1088,7 @@ def exec_batch_query(
             max_workers,
         )
         # The cost guard checks the first window sent; the others are the same query.
+        started = time.perf_counter()
         with batch_check(kql, BATCH_PREFIX_RE):
             results = [jobs[0]()]  # alone first: fails once on a bad query or config, warms caches
             if keys and len(results[0].columns):
@@ -1046,9 +1097,11 @@ def exec_batch_query(
                 results += _run_parallel(jobs[1:], limiter, stop)
             else:
                 results += [job() for job in jobs[1:]]
+        elapsed = time.perf_counter() - started
         if run is not None:
             run.keep_only_used()  # a failed run keeps every window for the re-run
         merged = _merge(results)
+        del results  # the merged frame holds the rows; do not keep every window's copy too
         window_profiles = merged.attrs.get(PROFILE_ATTR)
         partial_windows = list(merged.attrs[PARTIAL_WINDOWS_ATTR])
         logger.info("Batch finished: %d windows, total rows=%d", total, len(merged))
@@ -1072,7 +1125,7 @@ def exec_batch_query(
             _warn_partial(partial_windows, total)
         if profile:
             merged.attrs[PROFILE_ATTR] = window_profiles or []
-            total_stats = total_profile(merged.attrs[PROFILE_ATTR], time.perf_counter() - started)
+            total_stats = total_profile(merged.attrs[PROFILE_ATTR], elapsed)
             show_batch_profile(merged.attrs[PROFILE_ATTR], total_stats, merged.shape)
         call.update(
             windows=total,

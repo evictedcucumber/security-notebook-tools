@@ -176,7 +176,8 @@ def _spread(metric: _Metric, values: list[float]) -> float:
     return width / abs(median) * 100
 
 
-_Ranges = list[list[tuple[float, float] | None]]
+_Range = tuple[float, float] | None  # a query's (min, max) over its runs; None for one run
+_Ranges = list[list[_Range]]
 
 
 def _build(
@@ -226,7 +227,7 @@ def _format_spread(unit: str) -> Callable[[float], str]:
     return lambda x: f"\u221e{suffix}" if math.isinf(x) else f"{x:.1f}{suffix}"
 
 
-def _overlap(a: tuple[float, float] | None, b: tuple[float, float] | None) -> bool:
+def _overlap(a: _Range, b: _Range) -> bool:
     """Whether two run ranges overlap; unknown ranges never do."""
     return a is not None and b is not None and not (a[1] < b[0] or b[1] < a[0])
 
@@ -298,7 +299,7 @@ def _join(names: list[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _beats(metric: _Metric, ranges: list, medians: list[float], q: int, r: int) -> bool:
+def _beats(metric: _Metric, ranges: list[_Range], medians: list[float], q: int, r: int) -> bool:
     """Whether query q clearly beats r: a strictly better median outside the noise."""
     if pd.isna(medians[q]) or pd.isna(medians[r]) or _overlap(ranges[q], ranges[r]):
         return False
