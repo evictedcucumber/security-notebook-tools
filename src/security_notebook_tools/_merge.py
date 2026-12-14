@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import pandas as pd
 
-from ._agg import _DEFAULT_AGG, _aggregate, _check_agg_args, agg_name
+from ._agg import _DEFAULT_AGG, _aggregate, _check_agg_args, _check_columns, agg_name
 from ._batch import PARTIAL_ATTR, PARTIAL_WINDOWS_ATTR, _merge
 from ._errors import public_call
 from ._exceptions import ConfigurationError
+from ._format import KQL_TYPES_ATTR
 from ._profile import PROFILE_ATTR
 from ._query import _check_bool
-from ._render import VISUALIZATION_ATTR
 
 logger = logging.getLogger("security_notebook_tools.merge")
 
@@ -98,14 +99,14 @@ def merge_dataframe(
         keys, cols = _check_agg_args(merge_on, agg_column, agg_func)
         _check_bool("debug", debug)
         merged = _merge(list(frames)) if len(frames) > 1 else frames[0]
-        if not len(merged.columns):
-            out = merged.copy()
-        else:
-            out = _aggregate(merged, keys, cols, agg_func, log=logger, where="the DataFrame")
-        out.attrs.pop(VISUALIZATION_ATTR, None)  # the columns changed
-        # groupby.agg keeps attrs for named functions but drops them for callables: restate these
+        _check_columns(merged, keys + cols, "the DataFrame")
+        out = _aggregate(merged, keys, cols, agg_func, log=logger, where="the DataFrame")
+        # groupby.agg keeps attrs for named functions but drops them for callables: restate the
+        # ones that describe the result, and none of the others (such as a pivot's totals)
+        types = out.attrs.get(KQL_TYPES_ATTR)
+        out.attrs = {} if types is None else {KQL_TYPES_ATTR: types}
         if PROFILE_ATTR in merged.attrs:
-            out.attrs[PROFILE_ATTR] = merged.attrs[PROFILE_ATTR]
+            out.attrs[PROFILE_ATTR] = copy.deepcopy(merged.attrs[PROFILE_ATTR])
         out.attrs[PARTIAL_ATTR] = bool(merged.attrs.get(PARTIAL_ATTR))
         if PARTIAL_WINDOWS_ATTR in merged.attrs:
             out.attrs[PARTIAL_WINDOWS_ATTR] = list(merged.attrs[PARTIAL_WINDOWS_ATTR])

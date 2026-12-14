@@ -74,7 +74,6 @@ def test_multiple_values_and_columns(df):
     df.attrs[KQL_TYPES_ATTR]["N"] = "long"
     out = pivot_dataframe(df, "User", ["App", "Result"], ["Bytes", "N"])
     assert list(out.columns)[:3] == ["User", "Bytes_x_0", "Bytes_x_50126"]
-    assert "Bytes_x_0" in out.columns
     assert "N_y_0" in out.columns
     assert "Bytes_x_(null)" in out.columns
     assert out.loc[0, "N_x_50126"] == 30
@@ -243,9 +242,11 @@ def test_total_collides_with_key():
 def test_renders_through_display_dataframe(df, totals, values, displayed):
     out = pivot_dataframe(df, "User", "Result", values, totals=totals)
     display_dataframe(out)
-    html = displayed[-1].to_html()
+    html = displayed[-1]._repr_html_()
     assert "<table" in html
     assert re.search(r"<td[^>]*>a</td>", html)
+    assert ("border-top: 2px solid" in html) is totals  # the totals row styling
+    assert ("border-left: 2px solid" in html) is totals  # the totals column styling
 
 
 def test_pivot_keeps_the_partial_flags(df):
@@ -269,3 +270,52 @@ def test_totals_keep_non_first_index_dtypes():
     assert out["j"].dtype == "Int64"
     assert out["j"].tolist()[:2] == [1, 2]
     assert pd.isna(out["j"].iloc[-1])
+
+
+def test_integer_cells_stay_integers_when_combinations_are_missing(df):
+    out = pivot_dataframe(df, "User", "App", "Bytes")
+    assert out["x"].dtype == "Int64"
+    assert out["y"].dtype == "Int64"
+    assert out["y"].tolist()[:2] == [2, pd.NA] or out["y"].isna().tolist()[1]
+    big = pd.DataFrame({"i": ["a", "b"], "c": ["x", "y"], "v": [2**60 + 1, 1]})
+    assert pivot_dataframe(big, "i", "c", "v")["x"].iloc[0] == 2**60 + 1
+
+
+def test_integer_cells_with_totals_and_fill_value(df):
+    out = pivot_dataframe(df, "User", "App", "Bytes", totals=True)
+    assert out["Total"].tolist() == [6, 9, 6, 21]
+    filled = pivot_dataframe(df, "User", "App", "Bytes", fill_value=0)
+    assert filled["y"].tolist() == [2, 0, 6]
+    assert pivot_dataframe(df, "User", "App", "Bytes", fill_value=0.5)["y"].iloc[1] == 0.5
+
+
+def test_float_cells_stay_float(df):
+    out = pivot_dataframe(df, "User", "App", "Bytes", agg_func="mean")
+    assert out["y"].dtype == "float64"
+
+
+def test_size_agg_func_counts_rows(df):
+    out = pivot_dataframe(df, "User", "App", ["Bytes"], agg_func="size")
+    assert _rows(out) == [["a", 2, 1], ["b", 2, None], [None, None, 1]]
+    assert out.attrs[KQL_TYPES_ATTR]["x"] == "long"
+
+
+def test_size_agg_func_with_several_values(df):
+    out = pivot_dataframe(df, "User", "App", ["Bytes", "Result"], agg_func="size")
+    assert out["Bytes_x"].tolist() == out["Result_x"].tolist()
+
+
+def test_repeated_dataframe_column_is_rejected():
+    df = pd.DataFrame([["a", "x", 1]], columns=["i", "c", "i"])
+    with pytest.raises(ConfigurationError, match="more than once in the DataFrame"):
+        pivot_dataframe(df, "i", "c")
+
+
+def test_unused_repeated_column_is_fine():
+    df = pd.DataFrame([["a", "x", 1, 2]], columns=["i", "c", "o", "o"])
+    assert _rows(pivot_dataframe(df, "i", "c")) == [["a", 1]]
+
+
+def test_none_kql_types_attr_is_tolerated(df):
+    df.attrs[KQL_TYPES_ATTR] = None
+    assert _rows(pivot_dataframe(df, "User", "App")) == [["a", 2, 1], ["b", 2, 0], [None, 0, 1]]

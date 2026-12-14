@@ -16,6 +16,7 @@ import re
 import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
+from itertools import islice
 from numbers import Integral, Real
 from typing import Any
 from uuid import uuid4
@@ -28,6 +29,7 @@ from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._log import dependency_call
 from ._profile import _in_ipython
+from ._util import warn_user
 
 logger = logging.getLogger("security_notebook_tools.format")
 
@@ -37,6 +39,7 @@ _TOTAL_LABEL = "Total"
 _NULL_HEADING = "(null)"
 _EMPTY_HEADING = "(empty)"
 DEFAULT_MAX_ROWS = 1000
+MAX_GROUPS = 100  # tables ``display_dataframe_by`` shows; more make one unreadable output
 
 _INTEGER_TYPES = {"int", "int32", "int64", "long"}
 _REAL_TYPES = {"real", "double", "decimal"}
@@ -105,7 +108,8 @@ def _fmt_datetime(value: Any) -> str:
         ts = ts.tz_convert("UTC")
         suffix = "Z"
     ticks = (ts.microsecond * 1000 + ts.nanosecond) // 100
-    return f"{ts:%Y-%m-%dT%H:%M:%S}{_fraction(ticks)}{suffix}"
+    # strftime("%Y") is not zero-padded for years before 1000 on Linux
+    return f"{ts.year:04d}{ts:-%m-%dT%H:%M:%S}{_fraction(ticks)}{suffix}"
 
 
 def _fmt_timespan(value: Any) -> str:
@@ -242,14 +246,14 @@ def _kql_type(frame: pd.DataFrame, position: int, name: Any, recorded: dict[Any,
 
 def _check_row_limit(name: str, value: Any) -> None:
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
-        raise ValueError(f"{name} must be a positive integer or None, got {value!r}.")
+        raise ConfigurationError(f"{name} must be a positive integer or None, got {value!r}.")
 
 
 def _check_display_args(df: Any, max_rows: Any, debug: Any) -> None:
     if not isinstance(df, pd.DataFrame):
-        raise ValueError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
+        raise ConfigurationError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
     if not isinstance(debug, bool):
-        raise ValueError(f"debug must be a bool, got {debug!r}.")
+        raise ConfigurationError(f"debug must be a bool, got {debug!r}.")
     _check_row_limit("max_rows", max_rows)
 
 
@@ -278,10 +282,16 @@ class _FullStyler(Styler):
             return super()._render_html(*args, **kwargs)
 
 
+def _has_default_index(df: pd.DataFrame) -> bool:
+    """Whether the index is the unnamed ``0..n-1`` that pandas gives a new frame."""
+    return df.index.name is None and df.index.equals(pd.RangeIndex(len(df)))
+
+
 def _style_dataframe(
     df: pd.DataFrame,
     max_rows: int | None,
     *,
+    hide_index: bool,
     from_end: bool = False,
     log_level: int = logging.INFO,
 ) -> Styler:
@@ -298,9 +308,14 @@ def _style_dataframe(
     with dependency_call(
         logger, "pandas Styler", level=log_level, rows=len(view), columns=len(view.columns)
     ):
-        styler = _FullStyler(view)
+        # Styler selects by label, so duplicate labels would format every duplicate each time
+        # (slowly) and with the wrong formatter. Positional labels avoid that; the headers are
+        # put back below.
+        labels = list(view.columns)
+        names = labels if view.columns.is_unique else list(range(len(labels)))
+        styler = _FullStyler(view if names is labels else view.set_axis(names, axis=1))
         numeric: list[Any] = []
-        for name, kql_type in zip(view.columns, kql_types, strict=True):
+        for name, kql_type in zip(names, kql_types, strict=True):
             styler = styler.format(_cell_formatter(kql_type), subset=[name])
             if kql_type in _NUMERIC_TYPES:
                 numeric.append(name)
@@ -322,6 +337,9 @@ def _style_dataframe(
             overwrite=False,
         )
         total_columns, total_row = _pivot_totals(df, view)
+        total_columns = [
+            n for n, label in zip(names, labels, strict=True) if label in total_columns
+        ]
         if total_columns:
             styler = styler.set_table_styles(
                 {
@@ -336,7 +354,9 @@ def _style_dataframe(
                 axis=1,
                 overwrite=False,
             )
-        if all(name is None for name in df.index.names):
+        if names is not labels:
+            styler = styler.relabel_index([html.escape(str(label)) for label in labels], axis=1)
+        if hide_index:
             styler = styler.hide(axis="index")
         if len(view) < len(df):
             which = "last" if from_end else "first"
@@ -391,9 +411,9 @@ def display_dataframe(
             (they are never written to the log file). Default false. See docs/logging.md.
 
     Raises:
-        ValueError: ``df`` is not a DataFrame, ``title`` is not a string, ``debug`` is not a bool,
-            or ``max_rows`` is not a positive integer or ``None``.
-        ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
+        ConfigurationError: ``df`` is not a DataFrame, ``title`` is not a string, ``debug`` is not
+            a bool, ``max_rows`` is not a positive integer or ``None``, or no IPython kernel (such
+            as a Jupyter notebook) is running. It is also a ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import display_dataframe, exec_query
@@ -414,8 +434,8 @@ def display_dataframe(
     ) as call:
         _check_display_args(df, max_rows, debug)
         if title is not None and not isinstance(title, str):
-            raise ValueError(f"title must be a string, got {type(title).__name__}.")
-        styler = _style_dataframe(df, max_rows)
+            raise ConfigurationError(f"title must be a string, got {type(title).__name__}.")
+        styler = _style_dataframe(df, max_rows, hide_index=_has_default_index(df))
         call.update(shown_rows=len(styler.data))
         if title:
             with dependency_call(logger, "pandas Styler to_html", level=logging.DEBUG):
@@ -431,13 +451,17 @@ def frames_and_per_table(dfs: Any, **per_table: Any) -> tuple[list[Any], dict[st
     Returns the frames as a list and each ``per_table`` value as a list (None becomes all None).
     """
     if not isinstance(dfs, (list, tuple)):
-        raise ValueError(f"dfs must be a list or tuple of DataFrames, got {type(dfs).__name__}.")
+        raise ConfigurationError(
+            f"dfs must be a list or tuple of DataFrames, got {type(dfs).__name__}."
+        )
     lists = {}
     for name, value in per_table.items():
         if value is None:
             value = [None] * len(dfs)
         elif not isinstance(value, (list, tuple)) or len(value) != len(dfs):
-            raise ValueError(f"{name} must be a list with one entry per DataFrame ({len(dfs)}).")
+            raise ConfigurationError(
+                f"{name} must be a list with one entry per DataFrame ({len(dfs)})."
+            )
         lists[name] = list(value)
     return list(dfs), lists
 
@@ -462,9 +486,9 @@ def display_dataframes(
         debug: As for ``display_dataframe``.
 
     Raises:
-        ValueError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with one
-            entry per frame, or ``display_dataframe`` raises it for a frame.
-        ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
+        ConfigurationError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with
+            one entry per frame, ``display_dataframe`` raises it for a frame, or no IPython kernel
+            (such as a Jupyter notebook) is running. It is also a ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import display_dataframes, exec_query_replace
@@ -483,7 +507,9 @@ def display_dataframes(
         for df, title in zip(frames, lists["titles"], strict=True):
             _check_display_args(df, max_rows, debug)
             if title is not None and not isinstance(title, str):
-                raise ValueError(f"titles must hold strings or None, got {type(title).__name__}.")
+                raise ConfigurationError(
+                    f"titles must hold strings or None, got {type(title).__name__}."
+                )
         for df, title in zip(frames, lists["titles"], strict=True):
             display_dataframe(df, title=title, max_rows=max_rows, debug=debug)
 
@@ -499,9 +525,6 @@ class SplitTables:
     def __repr__(self) -> str:
         return f"SplitTables({self._tables} table{'' if self._tables == 1 else 's'})"
 
-    def to_html(self) -> str:
-        return self._html
-
     def _repr_html_(self) -> str:
         return self._html
 
@@ -510,12 +533,14 @@ def _named_columns(names: list[Any], argument: str, value: Any) -> list[Any]:
     try:
         requested = [value] if isinstance(value, str) else list(value)
     except TypeError:
-        raise ValueError(
+        raise ConfigurationError(
             f"{argument} must be a column name or a list of them, got {value!r}."
         ) from None
     invalid = [n for n in requested if names.count(n) != 1 or requested.count(n) != 1]
     if invalid:
-        raise ValueError(f"{argument} must each name one column of df, once; not {invalid!r}.")
+        raise ConfigurationError(
+            f"{argument} must each name one column of df, once; not {invalid!r}."
+        )
     return requested
 
 
@@ -546,13 +571,13 @@ def display_dataframe_by(
     strings under ``(empty)``, so no row is dropped; a value that is literally the text ``(null)``
     or ``(empty)`` is a group of its own with the same heading. Headings are HTML-escaped. With
     ``columns=[]`` each table has no columns, only its row count. A ``df`` with no rows shows
-    ``No rows.``.
+    ``No rows.``. At most the first ``MAX_GROUPS`` (100) values are shown, with a warning.
 
     Args:
         df: The DataFrame to split, usually the result of ``exec_query``. It is not modified.
         key: The column to split on.
-        columns: The column name(s) to show in each table, in this order. ``None`` (default) shows
-            every column but ``key``.
+        columns: The column name(s) to show in each table, in this order; may include ``key``.
+            ``None`` (default) shows every column but ``key``.
         sort_by: The column name(s) to sort each table's rows by, which need not be shown. Ties
             keep their order and nulls go last. ``None`` (default) keeps the rows' order.
         ascending: Sort ascending (default) or, if false, descending; or a list with one bool per
@@ -566,12 +591,13 @@ def display_dataframe_by(
             (they are never written to the log file). Default false. See docs/logging.md.
 
     Raises:
-        ValueError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` or ``sort_by``
-            does not name exactly one column, a name in ``columns`` or ``sort_by`` is repeated,
-            the ``sort_by`` values cannot be compared, ``ascending`` is not a bool or one bool
-            per ``sort_by`` column, ``debug`` is not a bool, ``head``, ``tail`` or ``max_rows``
-            is not a positive integer or ``None``, or both ``head`` and ``tail`` are given.
-        ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
+        ConfigurationError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` or
+            ``sort_by`` does not name exactly one column, a name in ``columns`` or ``sort_by`` is
+            repeated, the ``sort_by`` values cannot be compared, ``ascending`` is not a bool or
+            one bool per ``sort_by`` column, ``debug`` is not a bool, ``head``, ``tail`` or
+            ``max_rows`` is not a positive integer or ``None``, both ``head`` and ``tail`` are
+            given, or no IPython kernel (such as a Jupyter notebook) is running. It is also a
+            ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import display_dataframe_by, exec_query
@@ -601,11 +627,11 @@ def display_dataframe_by(
         _check_row_limit("head", head)
         _check_row_limit("tail", tail)
         if head is not None and tail is not None:
-            raise ValueError("Give head or tail, not both.")
+            raise ConfigurationError("Give head or tail, not both.")
         limit = min((n for n in (head, tail, max_rows) if n is not None), default=None)
         names = df.columns.tolist()
         if names.count(key) != 1:
-            raise ValueError(f"key must name exactly one column of df, got {key!r}.")
+            raise ConfigurationError(f"key must name exactly one column of df, got {key!r}.")
         shown = _shown_positions(names, key, columns)
         sort_names = [] if sort_by is None else _named_columns(names, "sort_by", sort_by)
         if not isinstance(ascending, bool):
@@ -618,7 +644,7 @@ def display_dataframe_by(
                 or len(directions) != len(sort_names)
                 or not all(isinstance(d, bool) for d in directions)
             ):
-                raise ValueError(
+                raise ConfigurationError(
                     f"ascending must be a bool or one bool per sort_by column, got {ascending!r}."
                 )
             ascending = directions
@@ -631,19 +657,30 @@ def display_dataframe_by(
             text = render_cell(value)
             groups.setdefault((_is_null(value), text == "", text), []).append(row)
 
+        if len(groups) > MAX_GROUPS:
+            warn_user(
+                logger,
+                f"display_dataframe_by has {len(groups):,} groups; showing the first "
+                f"{MAX_GROUPS:,}. Filter the data or choose a column with fewer values.",
+            )
+        hide_index = _has_default_index(df)
         parts: list[str] = []
-        for (is_null, is_empty, text), rows in groups.items():
+        for (is_null, is_empty, text), rows in islice(groups.items(), MAX_GROUPS):
             heading = _NULL_HEADING if is_null else _EMPTY_HEADING if is_empty else text
             table = df.iloc[rows]
             if sort_names:
                 try:
                     table = table.sort_values(sort_names, ascending=ascending, kind="stable")
                 except TypeError:
-                    raise ValueError(
+                    raise ConfigurationError(
                         f"sort_by {sort_names!r} has values that cannot be compared."
                     ) from None
             styler = _style_dataframe(
-                table.iloc[:, shown], limit, from_end=tail is not None, log_level=logging.DEBUG
+                table.iloc[:, shown],
+                limit,
+                hide_index=hide_index,
+                from_end=tail is not None,
+                log_level=logging.DEBUG,
             )
             # Styler's default 5-hex-digit ids could collide within one output and mix tables' CSS.
             styler = styler.set_uuid(uuid4().hex)
@@ -651,9 +688,9 @@ def display_dataframe_by(
                 logger, "pandas Styler to_html", level=logging.DEBUG, rows=len(rows)
             ):
                 parts.append(f"<h3>{heading}</h3>{styler.to_html()}")
-        call.update(tables=len(groups))
+        call.update(tables=len(parts))
         _display(
-            "display_dataframe_by", SplitTables("".join(parts) or "<p>No rows.</p>", len(groups))
+            "display_dataframe_by", SplitTables("".join(parts) or "<p>No rows.</p>", len(parts))
         )
 
 

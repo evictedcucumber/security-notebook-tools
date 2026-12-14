@@ -10,9 +10,10 @@ import pandas as pd
 from ._batch import PARTIAL_ATTR, PARTIAL_WINDOWS_ATTR
 from ._errors import public_call
 from ._exceptions import ConfigurationError
-from ._format import KQL_TYPES_ATTR
+from ._format import DEFAULT_MAX_ROWS, KQL_TYPES_ATTR
 from ._log import dependency_call
 from ._query import _check_bool
+from ._util import warn_user
 
 logger = logging.getLogger("security_notebook_tools.transpose")
 
@@ -33,6 +34,7 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
 
     Returns:
         A new DataFrame as described above. If ``df`` has no rows, only the ``"Column"`` column.
+        Only the first 1000 rows (``DEFAULT_MAX_ROWS``) are used, with a warning.
         ``attrs["partial"]`` is copied from ``df`` when it has it.
 
     Raises:
@@ -58,6 +60,13 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
         if not isinstance(df, pd.DataFrame):
             raise ConfigurationError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
         _check_bool("debug", debug)
+        if len(df) > DEFAULT_MAX_ROWS:
+            warn_user(
+                logger,
+                f"transpose_dataframe would make {len(df):,} columns; using only the first "
+                f"{DEFAULT_MAX_ROWS:,} rows.",
+            )
+            df = df.head(DEFAULT_MAX_ROWS)
         headers = pd.Index([_NAMES_COLUMN, *map(str, df.index)])
         if not headers.is_unique:
             raise ConfigurationError(

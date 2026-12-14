@@ -10,8 +10,6 @@ import html
 import json
 import logging
 import math
-import os
-import warnings
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
@@ -22,6 +20,7 @@ from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._format import _NUMERIC_TYPES, KQL_TYPES_ATTR, _display, frames_and_per_table
 from ._log import dependency_call
+from ._util import warn_user
 
 logger = logging.getLogger("security_notebook_tools.render")
 
@@ -50,6 +49,7 @@ _ENUM_KEYS = ("kind", "legend", "xaxis", "yaxis", "ysplit")
 _LIMIT_KEYS = ("ymin", "ymax", "xmin", "xmax")
 _STACK_KINDS = {"stacked", "stacked100"}
 MAX_TRACES = 100  # more series than this is unreadable and slow to draw: refuse, do not truncate
+MAX_FIGURE_ROWS = 10_000  # more rows than this make a chart or table too heavy: keep the first
 # Dracula (https://draculatheme.com).
 _BACKGROUND, _CURRENT_LINE, _FOREGROUND, _COMMENT = "#282a36", "#44475a", "#f8f8f2", "#6272a4"
 _AXIS = {
@@ -96,7 +96,6 @@ LEGEND_BELOW = {
     "maxheight": 0.25,
     "traceorder": "normal",
 }
-_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 
 class PlotlyMissingError(ConfigurationError):
@@ -281,9 +280,9 @@ def _numbers(series: pd.Series) -> pd.Series:
 
 def _as_list(value: Any) -> list[Any] | None:
     """A cell as a list if it is an array (or JSON text of one), else ``None``."""
-    if isinstance(value, str) and value.lstrip().startswith("["):
+    if isinstance(value, str) and (text := value.strip()).startswith("[") and text.endswith("]"):
         try:
-            value = json.loads(value)
+            value = json.loads(text)
         except ValueError, RecursionError:
             return None
     if isinstance(value, list | tuple):
@@ -477,7 +476,9 @@ def _series_traces(
                 if plan.x_kind == "datetime"
                 else _numbers(order)
             )
-            frame = frame.iloc[order.argsort(kind="stable").to_numpy()]
+            # Series.argsort gives -1 for NaN/NaT; sort_values puts them last, keeping ties in order
+            positions = order.reset_index(drop=True).sort_values(kind="stable", na_position="last")
+            frame = frame.iloc[positions.index.to_numpy()]
         x_values = _labels(frame[plan.x], plan.x_kind)
         for column in plan.y:
             y = _numbers(frame[column])
@@ -558,8 +559,10 @@ def _axis_range(spec: dict[str, Any], low: str, high: str, log: bool) -> list[An
     lo, hi = spec.get(low), spec.get(high)
     if lo is None or hi is None:
         return None
+    if isinstance(lo, str) or isinstance(hi, str):
+        return None  # a datetime bound; the axes drawn here are numeric
     if log:
-        if isinstance(lo, str) or isinstance(hi, str) or lo <= 0 or hi <= 0:
+        if lo <= 0 or hi <= 0:
             return None
         return [math.log10(lo), math.log10(hi)]
     return [lo, hi]
@@ -605,7 +608,7 @@ def _style(fig: Any, spec: dict[str, Any], plan: _Plan, chart: str) -> None:
 
 
 def _hidden_keys(hidden: Any) -> list[str]:
-    """``hidden`` as a list of entries, or raise ``ValueError``."""
+    """``hidden`` as a list of entries, or raise ``ConfigurationError``."""
     if hidden is None:
         return []
     if isinstance(hidden, str):
@@ -614,7 +617,7 @@ def _hidden_keys(hidden: Any) -> list[str]:
         keys = list(hidden)
         if all(isinstance(key, str) for key in keys):
             return keys
-    raise ValueError(f"hidden must be a legend entry or a list of them, got {hidden!r}.")
+    raise ConfigurationError(f"hidden must be a legend entry or a list of them, got {hidden!r}.")
 
 
 def _hide(fig: Any, chart: str, keys: list[str]) -> None:
@@ -634,10 +637,10 @@ def _hide(fig: Any, chart: str, keys: list[str]) -> None:
     if any(_esc(key) in entries for key in keys):
         fig.update_layout(showlegend=True)
     if missing := [key for key in keys if _esc(key) not in entries]:
-        warnings.warn(
+        warn_user(
+            logger,
             f"hidden names {[key[:80] for key in missing]}, which the chart's legend does not "
-            f"have; it has {[str(entry)[:80] for entry in entries[:20]]}.",
-            skip_file_prefixes=(_PACKAGE_DIR,),
+            f"have; the legend has {len(entries)} entries.",
         )
 
 
@@ -648,6 +651,13 @@ def build_figure(df: pd.DataFrame, spec: dict[str, Any]) -> Any:
     # Everything that can fail on bad input is checked before the dependency call, so a
     # user error is logged once (by public_call) and not also as a plotly failure.
     frame, spec = (df, spec) if chart in ("card", "table") else _expand_arrays(df, spec)
+    if chart != "card" and len(frame) > MAX_FIGURE_ROWS:
+        warn_user(
+            logger,
+            f"The {chart} would have {len(frame):,} rows; drawing only the first "
+            f"{MAX_FIGURE_ROWS:,}. Filter or summarize the data in the query.",
+        )
+        frame = frame.head(MAX_FIGURE_ROWS)
     plan = groups = None
     if chart == "card" and df.empty:
         what = "columns" if df.shape[1] == 0 else "rows"
@@ -661,7 +671,7 @@ def build_figure(df: pd.DataFrame, spec: dict[str, Any]) -> Any:
         if chart == "card":
             fig = _card(go, df)
         elif chart == "table":
-            fig = _table(go, df)
+            fig = _table(go, frame)
         elif chart == "piechart":
             fig = go.Figure(_pie_trace(go, frame, plan))
             if spec.get("legend") == "hidden":
@@ -713,6 +723,7 @@ def render_dataframe(
     is expanded first: the arrays of each row are exploded together and scalar columns such as
     the ``by`` key become the series. A chart is limited to ``MAX_TRACES`` (100) traces, series
     values times y columns.
+    A chart or table draws at most the first ``MAX_FIGURE_ROWS`` (10,000) rows, with a warning.
 
     Honoured properties: ``title``, ``xtitle``, ``ytitle``, ``legend=hidden``, ``ymin`` and
     ``ymax`` (both needed), ``xmin`` and ``xmax`` (numeric x, both needed), ``xaxis`` and ``yaxis``
@@ -743,13 +754,13 @@ def render_dataframe(
         cell; call ``.show()`` elsewhere.
 
     Raises:
-        ValueError: ``df`` is not a DataFrame, ``title`` is not a string, ``hidden`` is not a
-            string or an iterable of strings, or ``debug`` is not a bool.
-        ConfigurationError: ``df`` has no ``attrs["visualization"]``, its chart type is not
-            supported, a column the render names is not in ``df``, no column can be plotted, Plotly
-            is not installed (the message gives the install command), a ``make-series`` row has
-            arrays of unequal lengths, there are more than ``MAX_TRACES`` traces, or a ``card``
-            is drawn from an empty frame.
+        ConfigurationError: ``df`` is not a DataFrame, ``title`` is not a string, ``hidden`` is not
+            a string or an iterable of strings, ``debug`` is not a bool, ``df`` has no
+            ``attrs["visualization"]``, its chart type is not supported, a column the render names
+            is not in ``df``, no column can be plotted, Plotly is not installed (the message gives
+            the install command), a ``make-series`` row has arrays of unequal lengths, there are
+            more than ``MAX_TRACES`` traces, or a ``card``
+            is drawn from an empty frame. It is also a ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import exec_query, render_dataframe
@@ -770,11 +781,11 @@ def render_dataframe(
         columns=shape[1] if shape else None,
     ) as call:
         if not isinstance(df, pd.DataFrame):
-            raise ValueError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
+            raise ConfigurationError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
         if not isinstance(debug, bool):
-            raise ValueError(f"debug must be a bool, got {debug!r}.")
+            raise ConfigurationError(f"debug must be a bool, got {debug!r}.")
         if title is not None and not isinstance(title, str):
-            raise ValueError(f"title must be a string, got {type(title).__name__}.")
+            raise ConfigurationError(f"title must be a string, got {type(title).__name__}.")
         keys = _hidden_keys(hidden)
         spec = check_spec(df)
         if title is not None:
@@ -811,10 +822,9 @@ def render_dataframes(
         debug: As for ``render_dataframe``.
 
     Raises:
-        ValueError: ``dfs`` is not a list or tuple, ``titles`` or ``hidden`` is not a list or
-            tuple with one entry per frame, or ``render_dataframe`` raises it for a frame.
-        ConfigurationError: ``render_dataframe`` raises it for a frame, or no IPython kernel
-            (such as a Jupyter notebook) is running.
+        ConfigurationError: ``dfs`` is not a list or tuple, ``titles`` or ``hidden`` is not a list
+            or tuple with one entry per frame, ``render_dataframe`` raises it for a frame, or no
+            IPython kernel (such as a Jupyter notebook) is running. It is also a ``ValueError``.
 
     Example:
         >>> from security_notebook_tools import exec_query_replace, render_dataframes

@@ -98,7 +98,7 @@ def _aggregate(
         raise ConfigurationError(
             f"Cannot aggregate {cols} with {agg_name(func)!r} grouped by {keys}: {exc}"
         ) from exc
-    old = merged.attrs.get(KQL_TYPES_ATTR, {})
+    old = merged.attrs.get(KQL_TYPES_ATTR) or {}
     types = {k: old[k] for k in keys if k in old}
     for col in cols:
         kql_type = _agg_type(func, old.get(col))

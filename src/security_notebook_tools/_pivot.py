@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable, Sequence
+from numbers import Integral
 from typing import Any
 
 import numpy as np
@@ -48,6 +49,7 @@ def pivot_dataframe(
     The result is a flat DataFrame with a new ``RangeIndex``: the ``index`` columns, then one
     string-named column per distinct ``columns`` key (``"(null)"`` for a null key, several
     ``columns`` joined with ``"_"``, prefixed ``"<value>_"`` when several ``values`` are given).
+    Integer cells stay integers (``Int64``, null where a combination is missing).
     ``kql_types`` keeps the ``index`` types and types the cells by ``agg_func`` as
     ``merge_dataframe`` does (unknown for a callable). With ``totals``, ``display_dataframe``
     marks the totals. ``df`` is not modified.
@@ -76,11 +78,11 @@ def pivot_dataframe(
 
     Raises:
         ConfigurationError: An argument is invalid: a name is empty, repeated, used in more than
-            one of ``index``, ``columns`` and ``values`` or missing from ``df``; ``agg_func`` or
-            ``fill_value`` is given without ``values``; ``max_columns`` is not a positive integer
-            or ``None``; ``totals`` or ``debug`` is not a bool; there are more columns than
-            ``max_columns``; a generated header equals an ``index`` column or another header;
-            or pandas cannot aggregate.
+            one of ``index``, ``columns`` and ``values``, missing from ``df`` or repeated in it;
+            ``agg_func`` or ``fill_value`` is given without ``values``; ``max_columns`` is not a
+            positive integer or ``None``; ``totals`` or ``debug`` is not a bool;
+            there are more columns than ``max_columns``; a generated header equals an ``index``
+            column or another header; or pandas cannot aggregate.
 
     Example:
         >>> from security_notebook_tools import display_dataframe, exec_query, pivot_dataframe
@@ -133,6 +135,11 @@ def pivot_dataframe(
             raise ConfigurationError(
                 f"Column(s) {shared} are used more than once across index, columns and values."
             )
+        repeated = [n for n in named if (df.columns == n).sum() > 1]
+        if repeated:
+            raise ConfigurationError(
+                f"Column(s) {repeated} appear more than once in the DataFrame; rename them first."
+            )
         missing = [n for n in named if n not in df.columns]
         if missing:
             raise ConfigurationError(
@@ -140,7 +147,7 @@ def pivot_dataframe(
                 f"available columns: {list(df.columns)}."
             )
 
-        old = df.attrs.get(KQL_TYPES_ATTR, {})
+        old = df.attrs.get(KQL_TYPES_ATTR) or {}
         cell_names = vals or [None]
         prefixed = vals is not None and len(vals) > 1
 
@@ -198,6 +205,10 @@ def pivot_dataframe(
                     grouped = work.groupby(by, dropna=False, sort=True)
                     if vals is None:
                         out = grouped.size().rename(_COUNT).reset_index()
+                    elif agg_func == "size":  # GroupBy[list].agg("size") returns a Series
+                        out = grouped.size().reset_index(name=vals[0])
+                        for extra in vals[1:]:
+                            out[extra] = out[vals[0]]
                     else:
                         out = grouped[vals].agg(agg_func).reset_index()
             except Exception as exc:
@@ -219,7 +230,7 @@ def pivot_dataframe(
                     {
                         "r": row_ids.to_numpy(),
                         "h": [header(value, k) for k in labels],
-                        "v": cells[col],
+                        "v": _nullable_ints(cells[col], fill_value),
                     }
                 )
                 wide = long.pivot(index="r", columns="h", values="v")
@@ -261,6 +272,19 @@ def _listable(value: Any, label: str) -> Any:
     if isinstance(value, str) or (hasattr(value, "__iter__") and not isinstance(value, dict)):
         return value
     raise ConfigurationError(f"{label} must be a column name or a list of names, got {value!r}.")
+
+
+def _nullable_ints(cells: pd.Series, fill_value: Any) -> pd.Series:
+    """``cells`` as ``Int64`` if they are integers, so missing cells do not turn them to float.
+
+    A ``fill_value`` that is not an integer would not fit, so the cells are left as they are.
+    """
+    integral_fill = fill_value is None or (
+        isinstance(fill_value, Integral) and not isinstance(fill_value, bool)
+    )
+    if integral_fill and pd.api.types.is_integer_dtype(cells.dtype):
+        return cells.astype("Int64")
+    return cells
 
 
 def _with_nulls(dtype: Any) -> Any:

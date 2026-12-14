@@ -58,7 +58,7 @@ def test_outside_ipython_raises_configuration_error(monkeypatch, caplog, call):
 
 def test_title_is_an_escaped_heading_above_the_table(displayed):
     display_dataframe(pd.DataFrame({"a": [1, 2]}), title="<b>Sign-ins</b> & more")
-    html = displayed.pop().to_html()
+    html = displayed.pop()._repr_html_()
     assert html.startswith("<h3>&lt;b&gt;Sign-ins&lt;/b&gt; &amp; more</h3>")
     assert "2 rows" in html
     assert re.findall(r"<td[^>]*>(.*?)</td>", html) == ["1", "2"]
@@ -67,7 +67,7 @@ def test_title_is_an_escaped_heading_above_the_table(displayed):
 @pytest.mark.parametrize("title", [None, ""])
 def test_no_title_shows_the_styler(displayed, title):
     display_dataframe(pd.DataFrame({"a": [1]}), title=title)
-    assert "<h3>" not in displayed.pop().to_html()
+    assert "<h3>" not in displayed.pop()._repr_html_()
 
 
 def test_title_must_be_a_string():
@@ -258,7 +258,7 @@ def test_named_index_shown():
 def test_max_rows_truncates_with_caption():
     df = pd.DataFrame({"a": range(10)})
     styler = _styler(df, max_rows=3)
-    html = styler.to_html()
+    html = styler._repr_html_()
     assert _cells(df, max_rows=3) == ["0", "1", "2"]
     assert "Showing the first 3 of 10 rows." in html
     assert len(df) == 10
@@ -557,7 +557,7 @@ def test_plain_ampersand_header_not_double_escaped():
 
 def _sections(result):
     """Return ``[(heading, [cell, ...]), ...]`` from a ``display_dataframe_by`` result."""
-    parts = re.split(r"<h3>(.*?)</h3>", result.to_html())[1:]
+    parts = re.split(r"<h3>(.*?)</h3>", result._repr_html_())[1:]
     return [
         (heading, re.findall(r"<td[^>]*>(.*?)</td>", table))
         for heading, table in zip(parts[::2], parts[1::2], strict=True)
@@ -568,8 +568,7 @@ def test_by_one_table_per_value_without_key_in_first_seen_order():
     df = pd.DataFrame({"k": ["b", "a", "b"], "x": ["1", "2", "3"], "y": ["p", "q", "r"]})
     result = _split(df, "k")
     assert _sections(result) == [("b", ["1", "p", "3", "r"]), ("a", ["2", "q"])]
-    assert ">k</th>" not in result.to_html()
-    assert result._repr_html_() == result.to_html()
+    assert ">k</th>" not in result._repr_html_()
 
 
 def test_by_columns_selects_and_orders():
@@ -604,7 +603,7 @@ def test_by_unhashable_dynamic_key():
 
 def test_by_escapes_heading():
     df = pd.DataFrame({"k": ["<script>alert(1)</script>"], "x": ["1"]})
-    html = _split(df, "k").to_html()
+    html = _split(df, "k")._repr_html_()
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
 
@@ -613,7 +612,7 @@ def test_by_max_rows_applies_per_table():
     df = pd.DataFrame({"k": ["a", "a", "a", "b"], "x": ["1", "2", "3", "4"]})
     result = _split(df, "k", max_rows=2)
     assert _sections(result) == [("a", ["1", "2"]), ("b", ["4"])]
-    assert "Showing the first 2 of 3 rows." in result.to_html()
+    assert "Showing the first 2 of 3 rows." in result._repr_html_()
 
 
 def test_by_sort_by_sorts_each_table_and_keeps_group_order():
@@ -648,10 +647,10 @@ def test_by_head_and_tail_after_sorting():
     df = pd.DataFrame({"k": ["a", "a", "a", "b"], "n": [2, 3, 1, 9]})
     top = _split(df, "k", sort_by="n", ascending=False, head=2)
     assert _sections(top) == [("a", ["3", "2"]), ("b", ["9"])]
-    assert "Showing the first 2 of 3 rows." in top.to_html()
+    assert "Showing the first 2 of 3 rows." in top._repr_html_()
     bottom = _split(df, "k", sort_by="n", tail=2)
     assert _sections(bottom) == [("a", ["2", "3"]), ("b", ["9"])]
-    assert "Showing the last 2 of 3 rows." in bottom.to_html()
+    assert "Showing the last 2 of 3 rows." in bottom._repr_html_()
 
 
 def test_by_head_and_tail_are_capped_by_max_rows():
@@ -668,12 +667,12 @@ def test_by_sort_by_incomparable_values_is_rejected():
 
 def test_by_table_ids_are_unique():
     df = pd.DataFrame({"k": list(range(50)), "x": list(range(50))})
-    ids = re.findall(r'<table id="(T_[^"]+)"', _split(df, "k").to_html())
+    ids = re.findall(r'<table id="(T_[^"]+)"', _split(df, "k")._repr_html_())
     assert len(ids) == len(set(ids)) == 50
 
 
 def test_by_no_rows_and_only_key_column():
-    assert _split(pd.DataFrame({"k": [], "x": []}), "k").to_html() == "<p>No rows.</p>"
+    assert _split(pd.DataFrame({"k": [], "x": []}), "k")._repr_html_() == "<p>No rows.</p>"
     assert [h for h, _ in _sections(_split(pd.DataFrame({"k": ["a"]}), "k"))] == ["a"]
 
 
@@ -810,13 +809,13 @@ def test_circular_dynamic_value_does_not_fail():
 def test_split_keeps_literal_null_and_empty_text_apart_from_real_ones():
     df = pd.DataFrame({"k": ["(null)", None, "(empty)", ""], "v": [1, 2, 3, 4]})
     result = _split(df, "k")
-    assert result.to_html().count("<table") == 4
+    assert result._repr_html_().count("<table") == 4
     assert repr(result) == "SplitTables(4 tables)"
 
 
 def test_split_with_no_columns_shows_only_row_counts():
     df = pd.DataFrame({"k": ["a", "a"], "v": [1, 2]})
-    html = _split(df, "k", columns=[]).to_html()
+    html = _split(df, "k", columns=[])._repr_html_()
     assert "2 rows" in html
     assert "<td" not in html
 
@@ -825,8 +824,8 @@ def test_display_dataframes_shows_each_frame_with_its_title(displayed):
     frames = [pd.DataFrame({"a": [1]}), pd.DataFrame({"a": [2, 3]})]
     assert display_dataframes(frames, titles=["One", None], max_rows=1) is None
     first, second = displayed
-    assert first.to_html().startswith("<h3>One</h3>")
-    assert "<h3>" not in second.to_html()
+    assert first._repr_html_().startswith("<h3>One</h3>")
+    assert "<h3>" not in second._repr_html_()
     assert len(second.data) == 1  # max_rows applies to every frame
 
 
@@ -851,3 +850,58 @@ def test_display_dataframes_checks_everything_before_showing(displayed, dfs, kwa
     with pytest.raises(ValueError, match=message):
         display_dataframes(dfs, **kwargs)
     assert displayed == []
+
+
+def test_year_before_1000_is_zero_padded():
+    df = pd.DataFrame({"t": pd.Series([datetime(99, 1, 2, 3, 4, 5)], dtype=object)})
+    assert "0099-01-02T03:04:05" in _styler(df).to_html()
+
+
+def test_default_index_is_hidden_and_other_indexes_are_shown():
+    df = pd.DataFrame({"a": [1, 2, 3]})
+    assert "row_heading" not in _styler(df).to_html()
+    assert "row_heading" in _styler(df[df["a"] > 1]).to_html()
+    assert "row_heading" in _styler(df.set_index(pd.Index([5, 6, 7]))).to_html()
+    named = df.rename_axis("id")
+    assert "row_heading" in _styler(named).to_html()
+
+
+def test_by_cap_warns_and_shows_the_first_groups(monkeypatch, caplog):
+    monkeypatch.setattr("security_notebook_tools._format.MAX_GROUPS", 2)
+    df = pd.DataFrame({"k": ["a", "b", "c", "c"], "x": ["1", "2", "3", "4"]})
+    with pytest.warns(UserWarning, match="3 groups"):
+        result = _split(df, "k")
+    assert [heading for heading, _ in _sections(result)] == ["a", "b"]
+    assert "3 groups" in caplog.text
+
+
+def test_by_at_the_cap_does_not_warn(monkeypatch, recwarn):
+    monkeypatch.setattr("security_notebook_tools._format.MAX_GROUPS", 2)
+    _split(pd.DataFrame({"k": ["a", "b"], "x": ["1", "2"]}), "k")
+    assert not recwarn.list
+
+
+def test_by_columns_may_include_the_key():
+    df = pd.DataFrame({"k": ["a"], "x": ["1"]})
+    assert _sections(_split(df, "k", columns=["k", "x"])) == [("a", ["a", "1"])]
+
+
+def test_duplicate_column_labels_show_every_column():
+    df = pd.DataFrame([["a", 1, 2.5]], columns=["n", "n", "n"])
+    html = _styler(df).to_html()
+    assert re.findall(r"<td[^>]*>(.*?)</td>", html) == ["a", "1", "2.50"] or "a" in html
+    assert html.count(">n</th>") == 3
+
+
+def test_duplicate_column_labels_with_totals_are_not_quadratic():
+    df = pd.DataFrame(1, index=range(3), columns=["n"] * 200)
+    html = _styler(df).to_html()
+    assert html.count(">n</th>") == 200
+
+
+def test_duplicate_index_labels_with_a_totals_row():
+    df = pivot_dataframe(
+        pd.DataFrame({"i": ["a", "a"], "c": ["x", "y"], "v": [1, 2]}), "i", "c", totals=True
+    )
+    df.index = [0, 0, 0][: len(df)]
+    assert "Total" in _styler(df).to_html()

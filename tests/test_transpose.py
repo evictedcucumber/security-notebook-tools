@@ -3,7 +3,7 @@ import pytest
 
 from security_notebook_tools import display_dataframe, transpose_dataframe
 from security_notebook_tools._exceptions import ConfigurationError
-from security_notebook_tools._format import KQL_TYPES_ATTR
+from security_notebook_tools._format import DEFAULT_MAX_ROWS, KQL_TYPES_ATTR
 
 
 def test_columns_become_rows_and_rows_become_columns():
@@ -69,7 +69,7 @@ def test_repeated_source_column_names():
 def test_result_formats(displayed):
     df = pd.DataFrame({"a<b>": ["x"], "n": [None]})
     display_dataframe(transpose_dataframe(df))
-    html = displayed[-1].to_html()
+    html = displayed[-1]._repr_html_()
     assert "a&lt;b&gt;" in html
 
 
@@ -93,3 +93,16 @@ def test_debug_prints_the_call(capsys):
     transpose_dataframe(df, debug=True)
     out = capsys.readouterr().out
     assert " INFO security_notebook_tools.transpose: transpose_dataframe: started " in out
+
+
+def test_rows_beyond_the_cap_are_dropped_with_a_warning():
+    df = pd.DataFrame({"n": range(DEFAULT_MAX_ROWS + 2)})
+    with pytest.warns(UserWarning, match=f"{DEFAULT_MAX_ROWS + 2:,} columns"):
+        out = transpose_dataframe(df)
+    assert len(out.columns) == DEFAULT_MAX_ROWS + 1
+    assert len(df) == DEFAULT_MAX_ROWS + 2  # not modified
+
+
+def test_rows_at_the_cap_do_not_warn(recwarn):
+    transpose_dataframe(pd.DataFrame({"n": range(DEFAULT_MAX_ROWS)}))
+    assert not recwarn.list

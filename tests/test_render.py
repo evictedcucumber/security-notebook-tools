@@ -25,6 +25,12 @@ needs_plotly = pytest.mark.skipif(
     importlib.util.find_spec("plotly") is None, reason="plotly is not installed"
 )
 
+
+def test_plotly_is_installed_in_the_dev_environment():
+    # needs_plotly skips the chart tests silently; CI and the dev shell must have the extra.
+    assert importlib.util.find_spec("plotly") is not None, "install the charts extra"
+
+
 WS = "11111111-1111-1111-1111-111111111111"
 RID = (
     "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg"
@@ -501,7 +507,7 @@ def test_card_number_and_text():
     assert fig.data[0].value == 42
     fig = render_dataframe(_frame(_spec("card"), {"Who": ["<b>bob</b>"]}))
     assert not fig.data
-    assert "<b>" not in fig.layout.annotations[0].text.replace("<br>", "")
+    assert fig.layout.annotations[1].text == "&lt;b&gt;bob&lt;/b&gt;"
 
 
 @needs_plotly
@@ -811,9 +817,6 @@ def test_merge_dataframe_drops_the_spec():
     b = _viz_frame({"visualization": "columnchart"})
     assert "visualization" not in snt.merge_dataframe([a, b], "a", "n").attrs
     assert "visualization" not in snt.merge_dataframe(a, "a", "n").attrs
-    empty = pd.DataFrame()
-    empty.attrs["visualization"] = {"visualization": "card"}
-    assert "visualization" not in snt.merge_dataframe(empty, "a", "n").attrs
 
 
 def test_batch_with_merge_on_drops_the_spec(sentinel_env):
@@ -1000,6 +1003,7 @@ def test_anomaly_trace_name_keeps_group_and_column():
 
 @needs_plotly
 def test_series_cap(caplog):
+    caplog.set_level("DEBUG", logger="security_notebook_tools")
     n = _render.MAX_TRACES + 1
     data = {"k": [str(i) for i in range(n)], "n": list(range(n))}
     spec = _spec("linechart", xcolumn="n", series=["k"], ycolumns=["n"])
@@ -1008,6 +1012,7 @@ def test_series_cap(caplog):
     assert caplog.text.count("plotly figure: failed") == 0  # validated before the dependency call
     ok = {"k": [str(i) for i in range(_render.MAX_TRACES)], "n": list(range(_render.MAX_TRACES))}
     assert len(render_dataframe(_frame(spec, ok)).data) == _render.MAX_TRACES
+    assert "plotly figure" in caplog.text  # the log is captured, so the absence above means it
 
 
 @needs_plotly
@@ -1290,3 +1295,76 @@ def test_render_dataframes_rejects_bad_lists(displayed, dfs, kwargs, message):
     with pytest.raises(ValueError, match=message):
         render_dataframes(dfs, **kwargs)
     assert displayed == []
+
+
+# --- sorting, caps, limits and arrays ---------------------------------------------------------
+
+
+@needs_plotly
+def test_line_chart_puts_null_x_last_and_keeps_every_row():
+    data = {"t": [3.0, None, 1.0, 2.0], "n": [30, 99, 10, 20]}
+    fig = render_dataframe(_frame(_spec("linechart", xcolumn="t", ycolumns=["n"]), data))
+    assert list(fig.data[0].y) == [10.0, 20.0, 30.0, 99.0]
+    assert list(fig.data[0].x)[:3] == [1.0, 2.0, 3.0]
+    assert fig.data[0].x[3] is None
+
+
+@needs_plotly
+def test_line_chart_sorts_null_datetimes_last():
+    t = pd.to_datetime(["2026-01-02", None, "2026-01-01"], utc=True)
+    fig = render_dataframe(
+        _frame(_spec("timechart", xcolumn="t", ycolumns=["n"]), {"t": t, "n": [2, 9, 1]})
+    )
+    assert list(fig.data[0].y) == [1.0, 2.0, 9.0]
+
+
+@needs_plotly
+@pytest.mark.parametrize("chart", ["columnchart", "table"])
+def test_rows_beyond_the_cap_are_dropped_with_a_warning(monkeypatch, chart):
+    monkeypatch.setattr(_render, "MAX_FIGURE_ROWS", 3)
+    data = {"k": list("abcde"), "n": [1, 2, 3, 4, 5]}
+    with pytest.warns(UserWarning, match="5 rows"):
+        fig = render_dataframe(_frame(_spec(chart), data))
+    if chart == "table":
+        assert list(fig.data[0].cells.values[0]) == ["a", "b", "c"]
+    else:
+        assert list(fig.data[0].y) == [1.0, 2.0, 3.0]
+
+
+@needs_plotly
+def test_rows_at_the_cap_do_not_warn(monkeypatch, recwarn):
+    monkeypatch.setattr(_render, "MAX_FIGURE_ROWS", 3)
+    render_dataframe(_frame(_spec("columnchart"), {"k": list("abc"), "n": [1, 2, 3]}))
+    assert not [w for w in recwarn if "rows" in str(w.message)]
+
+
+@pytest.mark.parametrize(
+    ("spec", "log", "expected"),
+    [
+        ({"ymin": "2026-01-01", "ymax": 5}, False, None),
+        ({"ymin": "2026-01-01", "ymax": "2026-02-01"}, True, None),
+        ({"ymin": 1, "ymax": 5}, False, [1, 5]),
+        ({"ymin": 1, "ymax": 100}, True, [0.0, 2.0]),
+    ],
+)
+def test_axis_range_never_returns_string_bounds(spec, log, expected):
+    assert _render._axis_range(spec, "ymin", "ymax", log) == expected
+
+
+@pytest.mark.parametrize("text", ["[ERROR] disk full", "[1] and more", "[1, 2", "[nope]"])
+def test_as_list_ignores_text_that_only_starts_with_a_bracket(text):
+    assert _render._as_list(text) is None
+
+
+def test_as_list_reads_json_array_text():
+    assert _render._as_list(" [1, 2] ") == [1, 2]
+
+
+@needs_plotly
+def test_hidden_warning_counts_the_legend_instead_of_listing_it(caplog):
+    data = {"k": ["secret-a", "secret-b"], "n": [1, 2]}
+    fig_df = _frame(_spec("columnchart", xcolumn="k"), data)
+    with pytest.warns(UserWarning, match="legend has 1 entries") as caught:
+        render_dataframe(fig_df, hidden="nope")
+    assert "secret" not in str(caught[0].message)
+    assert "secret" not in caplog.text

@@ -3,7 +3,7 @@ import logging
 import pandas as pd
 import pytest
 
-from security_notebook_tools import merge_dataframe
+from security_notebook_tools import _log, merge_dataframe
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import KQL_TYPES_ATTR
 
@@ -205,21 +205,10 @@ def test_single_frame_keeps_its_profile(agg_func):
 
 
 @pytest.mark.parametrize("many", [False, True])
-def test_no_columns_returns_empty_copy(many):
+def test_no_columns_names_the_missing_columns(many):
     frame = pd.DataFrame()
-    frame.attrs["note"] = "keep"
-    out = merge_dataframe([frame, pd.DataFrame()] if many else frame, "K", "V")
-    assert out.empty
-    assert len(out.columns) == 0
-    assert out is not frame
-
-
-def test_no_columns_copy_is_independent():
-    frame = pd.DataFrame()
-    frame.attrs["note"] = "keep"
-    out = merge_dataframe(frame, "K", "V")
-    out.attrs["note"] = "changed"
-    assert frame.attrs["note"] == "keep"
+    with pytest.raises(ConfigurationError, match="not in the DataFrame"):
+        merge_dataframe([frame, pd.DataFrame()] if many else frame, "K", "V")
 
 
 def test_zero_rows_with_columns():
@@ -239,13 +228,10 @@ def test_fresh_index_and_column_order(df):
     assert list(out.index) == list(range(len(out)))
 
 
-def test_matches_batch_aggregation_semantics(df):
-    from security_notebook_tools._batch import _aggregate
-
-    expected = _aggregate(df, ["User"], ["N"], "sum")
+def test_sum_result_and_attrs_are_exact(df):
     out = merge_dataframe(df, "User", "N")
-    pd.testing.assert_frame_equal(out, expected)
-    assert out.attrs == {**expected.attrs, "partial": False}  # merge_dataframe always sets it
+    pd.testing.assert_frame_equal(out, pd.DataFrame({"User": ["a", "b"], "N": [8, 7]}))
+    assert out.attrs == {KQL_TYPES_ATTR: {"User": "string", "N": "long"}, "partial": False}
 
 
 @pytest.mark.parametrize("bad", [None, "text", 5, {"K": [1]}, [], (), [1], ["x", None]])
@@ -343,8 +329,31 @@ def test_merge_carries_the_partial_flag():
     assert merge_dataframe(_frame({"K": ["x"], "N": [1]}), "K", "N").attrs["partial"] is False
 
 
-def test_log_has_no_column_names(caplog):
+def test_log_has_no_column_names(caplog, _log_file):
     df = _frame({"alice@example.com": ["x", "x"], "bob@example.com": [1, 2]})
     with caplog.at_level(logging.INFO):
         merge_dataframe(df, "alice@example.com", "bob@example.com")
     assert "example.com" not in caplog.text
+    _log.close_log_file()  # flush
+    written = _log_file.read_text()
+    assert "merge_dataframe" in written  # the file was written, so its absence below means it
+    assert "example.com" not in written
+
+
+def test_stale_attrs_and_shared_profile_are_not_carried_over(df):
+    df.attrs["pivot_totals"] = {"columns": ["N"], "row": 1, "label_column": "User"}
+    df.attrs["profile"] = {"elapsed": 1.0}
+    out = merge_dataframe(df, "User", "N", agg_func=lambda s: s.sum())
+    assert "pivot_totals" not in out.attrs
+    out.attrs["profile"]["elapsed"] = 2.0
+    assert df.attrs["profile"] == {"elapsed": 1.0}
+
+
+def test_none_kql_types_attr_is_tolerated(df):
+    df.attrs[KQL_TYPES_ATTR] = None
+    assert _rows(merge_dataframe(df, "User", "N")) == [["a", 8], ["b", 7]]
+
+
+def test_missing_column_is_reported_for_a_frame_without_columns():
+    with pytest.raises(ConfigurationError, match=r"\['K', 'V'\].*available columns: \[\]"):
+        merge_dataframe(pd.DataFrame(), "K", "V")
