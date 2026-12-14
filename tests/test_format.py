@@ -836,6 +836,31 @@ def test_display_dataframes_without_titles_and_empty(displayed):
     assert len(displayed) == 1
 
 
+@pytest.mark.parametrize("titles", [[], ()])
+def test_display_dataframes_ignore_empty_treats_empty_titles_as_none(displayed, titles):
+    display_dataframes([pd.DataFrame({"a": [1]})], titles=titles, ignore_empty=True)
+    assert len(displayed) == 1
+    assert "<h3>" not in displayed[0].to_html()
+
+
+@pytest.mark.parametrize("titles", [[], ()])
+def test_display_dataframes_empty_titles_raise_by_default(displayed, titles):
+    with pytest.raises(ValueError, match="one entry per DataFrame"):
+        display_dataframes([pd.DataFrame({"a": [1]})], titles=titles)
+    assert displayed == []
+
+
+def test_display_dataframes_ignore_empty_still_checks_other_titles(displayed):
+    with pytest.raises(ValueError, match="one entry per DataFrame"):
+        display_dataframes([pd.DataFrame({"a": [1]})], titles=["a", "b"], ignore_empty=True)
+
+
+@pytest.mark.parametrize("bad", [1, "yes", None])
+def test_display_dataframes_ignore_empty_must_be_bool(displayed, bad):
+    with pytest.raises(ValueError, match="ignore_empty must be a bool"):
+        display_dataframes([pd.DataFrame({"a": [1]})], ignore_empty=bad)
+
+
 @pytest.mark.parametrize(
     ("dfs", "kwargs", "message"),
     [

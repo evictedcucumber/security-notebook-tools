@@ -425,16 +425,21 @@ def display_dataframe(
             _display("display_dataframe", styler)
 
 
-def frames_and_per_table(dfs: Any, **per_table: Any) -> tuple[list[Any], dict[str, list[Any]]]:
+def frames_and_per_table(
+    dfs: Any, *, ignore_empty: Any = False, **per_table: Any
+) -> tuple[list[Any], dict[str, list[Any]]]:
     """Check ``dfs`` is a list or tuple and each ``per_table`` value is None or one entry per frame.
 
-    Returns the frames as a list and each ``per_table`` value as a list (None becomes all None).
+    Returns the frames as a list and each ``per_table`` value as a list (None becomes all None,
+    and so does an empty one when ``ignore_empty`` is true).
     """
+    if not isinstance(ignore_empty, bool):
+        raise ValueError(f"ignore_empty must be a bool, got {ignore_empty!r}.")
     if not isinstance(dfs, (list, tuple)):
         raise ValueError(f"dfs must be a list or tuple of DataFrames, got {type(dfs).__name__}.")
     lists = {}
     for name, value in per_table.items():
-        if value is None:
+        if value is None or (ignore_empty and isinstance(value, (list, tuple)) and not value):
             value = [None] * len(dfs)
         elif not isinstance(value, (list, tuple)) or len(value) != len(dfs):
             raise ValueError(f"{name} must be a list with one entry per DataFrame ({len(dfs)}).")
@@ -447,6 +452,7 @@ def display_dataframes(
     *,
     titles: Sequence[str | None] | None = None,
     max_rows: int | None = DEFAULT_MAX_ROWS,
+    ignore_empty: bool = False,
     debug: bool = False,
 ) -> None:
     """Show each DataFrame of a list with ``display_dataframe``, in order.
@@ -459,11 +465,14 @@ def display_dataframes(
         titles: One heading per frame, in the same order, each a string or None (no heading).
             Default none: no headings.
         max_rows: As for ``display_dataframe``, applied to every frame.
+        ignore_empty: If true, an empty ``titles`` list is accepted and treated as None (no
+            headings). Default false: it raises.
         debug: As for ``display_dataframe``.
 
     Raises:
         ValueError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with one
-            entry per frame, or ``display_dataframe`` raises it for a frame.
+            entry per frame (an empty one is allowed with ``ignore_empty``), ``ignore_empty`` is
+            not a bool, or ``display_dataframe`` raises it for a frame.
         ConfigurationError: No IPython kernel (such as a Jupyter notebook) is running.
 
     Example:
@@ -479,7 +488,7 @@ def display_dataframes(
         debug=debug,
         frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
     ):
-        frames, lists = frames_and_per_table(dfs, titles=titles)
+        frames, lists = frames_and_per_table(dfs, ignore_empty=ignore_empty, titles=titles)
         for df, title in zip(frames, lists["titles"], strict=True):
             _check_display_args(df, max_rows, debug)
             if title is not None and not isinstance(title, str):

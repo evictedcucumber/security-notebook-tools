@@ -1268,6 +1268,27 @@ def test_render_dataframes_shows_each_chart_with_its_title(displayed):
 
 
 @needs_plotly
+@pytest.mark.parametrize("titles", [[], ()])
+def test_render_dataframes_ignore_empty_treats_empty_titles_as_none(displayed, titles):
+    render_dataframes([_frame(_spec("timechart"))], titles=titles, ignore_empty=True)
+    assert len(displayed) == 1
+    assert displayed[0].layout.title.text is None
+
+
+@pytest.mark.parametrize("titles", [[], ()])
+def test_render_dataframes_empty_titles_raise_by_default(displayed, titles):
+    with pytest.raises(ValueError, match="titles must be a list"):
+        render_dataframes([_frame(_spec("timechart"))], titles=titles)
+    assert displayed == []
+
+
+@pytest.mark.parametrize("bad", [1, "yes", None])
+def test_render_dataframes_ignore_empty_must_be_bool(displayed, bad):
+    with pytest.raises(ValueError, match="ignore_empty must be a bool"):
+        render_dataframes([_frame(_spec("timechart"))], ignore_empty=bad)
+
+
+@needs_plotly
 @pytest.mark.parametrize("hidden", ["fail", ["fail"], ("fail", "ok")])
 def test_render_dataframes_applies_hidden_to_every_chart(displayed, hidden):
     spec = _spec("timechart", series=["Result"], ycolumns=["Count"])

@@ -793,6 +793,7 @@ def render_dataframes(
     *,
     titles: Sequence[str | None] | None = None,
     hidden: str | Iterable[str] | None = None,
+    ignore_empty: bool = False,
     debug: bool = False,
 ) -> None:
     """Draw the chart of each DataFrame of a list with ``render_dataframe``, in order.
@@ -808,11 +809,14 @@ def render_dataframes(
             ``render_dataframe`` (None keeps the render's title). Default none.
         hidden: As ``hidden`` of ``render_dataframe``, applied to every chart: a legend entry
             or a list of them. Default none.
+        ignore_empty: If true, an empty ``titles`` list is accepted and treated as None (no
+            titles). Default false: it raises.
         debug: As for ``render_dataframe``.
 
     Raises:
         ValueError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with one
-            entry per frame, ``hidden`` is not a legend entry or a list of them, or
+            entry per frame (an empty one is allowed with ``ignore_empty``), ``ignore_empty`` is
+            not a bool, ``hidden`` is not a legend entry or a list of them, or
             ``render_dataframe`` raises it for a frame.
         ConfigurationError: ``render_dataframe`` raises it for a frame, or no IPython kernel
             (such as a Jupyter notebook) is running.
@@ -835,7 +839,7 @@ def render_dataframes(
         debug=debug is True,
         frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
     ):
-        frames, lists = frames_and_per_table(dfs, titles=titles)
+        frames, lists = frames_and_per_table(dfs, ignore_empty=ignore_empty, titles=titles)
         keys = _hidden_keys(hidden)
         figures = [
             render_dataframe(df, title=title, hidden=keys, debug=debug)
