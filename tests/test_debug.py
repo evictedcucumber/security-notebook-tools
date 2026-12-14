@@ -219,17 +219,32 @@ def test_batch_worker_threads_print_into_the_scope(sentinel, capsys):
     assert not _log.debug_active()
 
 
+@pytest.mark.parametrize("debug", [True, False])
+def test_batch_worker_threads_see_the_callers_debug_scope(sentinel, debug):
+    seen = {}
+
+    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+        seen[timespan[0]] = (
+            threading.current_thread() is threading.main_thread(),
+            _log.debug_active(),
+        )
+        return [pd.DataFrame({"a": [1]})]
+
+    sentinel.query_tables.side_effect = query
+    snt.exec_batch_query(FILTER, D0, _days(5), max_workers=3, debug=debug)
+    assert len(seen) == 5
+    assert any(not main for main, _ in seen.values())  # some windows ran in the pool
+    assert {active for _, active in seen.values()} == {debug}
+
+
 def test_batch_without_debug_prints_nothing_from_worker_threads(sentinel, capsys):
     snt.exec_batch_query(FILTER, D0, _days(5), max_workers=3)
     assert capsys.readouterr().out == ""
 
 
 def test_batch_failure_in_a_worker_is_printed_and_nothing_prints_afterwards(sentinel, capsys):
-    calls = []
-
     def query(kql, timespan, server_timeout=None, raise_on_partial=False):
-        calls.append(1)
-        if len(calls) == 3:
+        if timespan[0] == _days(2):
             raise QueryError("bad window")
         return [pd.DataFrame({"a": [1]})]
 
@@ -297,7 +312,9 @@ def test_concurrent_calls_do_not_see_each_others_scope(capsys):
     assert "quiet" not in out
 
 
-def test_a_plain_thread_started_inside_a_scope_is_not_in_it(capsys):
+def test_a_plain_thread_started_inside_a_scope_is_in_it_only_if_threads_inherit_context(capsys):
+    # Free-threaded builds start threads in a copy of the caller's context by default, so only
+    # in_current_context makes a worker see the scope on every build.
     with _log.debug_scope(True):
         thread = threading.Thread(target=child.info, args=("from a plain thread",))
         thread.start()
@@ -305,7 +322,7 @@ def test_a_plain_thread_started_inside_a_scope_is_not_in_it(capsys):
         child.info("from the caller")
     out = capsys.readouterr().out
     assert "from the caller" in out
-    assert "plain thread" not in out
+    assert ("plain thread" in out) == bool(sys.flags.thread_inherit_context)
 
 
 # --- never in the file --------------------------------------------------------------------------

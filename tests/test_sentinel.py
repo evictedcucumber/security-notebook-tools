@@ -11,12 +11,14 @@ import pytest
 from azure.core.exceptions import (
     AzureError,
     ClientAuthenticationError,
+    DecodeError,
     HttpResponseError,
     ODataV4Format,
     ServiceRequestError,
     ServiceRequestTimeoutError,
     ServiceResponseError,
     ServiceResponseTimeoutError,
+    TooManyRedirectsError,
 )
 from azure.identity import CredentialUnavailableError
 from azure.monitor.query import (
@@ -38,7 +40,7 @@ from security_notebook_tools._exceptions import (
     QueryTransientError,
 )
 from security_notebook_tools._log import debug_scope
-from security_notebook_tools._sentinel import SentinelClient
+from security_notebook_tools._sentinel import SentinelClient, _table_to_df
 from security_notebook_tools._tablepolicy import TablePolicy
 
 WS = "11111111-1111-1111-1111-111111111111"
@@ -266,9 +268,12 @@ def test_partial_raises(client):
     client._mock.query_workspace.return_value = LogsQueryPartialResult(
         partial_data=[_table()], partial_error="boom"
     )
-    with pytest.raises(PartialResultError) as ei:
+    with pytest.raises(PartialResultError, match="partial results: boom") as ei:
         client.query("T", raise_on_partial=True)
+    assert isinstance(ei.value, QueryError)
     assert ei.value.partial_error == "boom"
+    assert [t.name for t in ei.value.partial_data] == ["T"]
+    assert [row[1] for row in ei.value.partial_data[0].rows] == ["hi", "yo"]
 
 
 def test_failure(client):
@@ -410,6 +415,9 @@ def hung(client):
     with mock.patch("security_notebook_tools._sentinel._deadline_for", return_value=0.2):
         yield client, release, started
     release.set()
+    for thread in threading.enumerate():
+        if thread.name == "snt-sentinel-request":
+            thread.join(5)
 
 
 def test_hung_request_raises_a_timeout_error_at_the_deadline(hung):
@@ -425,21 +433,22 @@ def test_hung_request_raises_a_timeout_error_at_the_deadline(hung):
 
 def test_abandoned_request_does_not_keep_the_process_alive_or_leak(hung):
     client, release, _ = hung
-    before = threading.active_count()
+    before = set(threading.enumerate())
     with pytest.raises(QueryTimeoutError):
         client.query("T", server_timeout=300)
-    helpers = [t for t in threading.enumerate() if t.name == "snt-sentinel-request"]
-    assert len(helpers) == 1
-    assert helpers[0].daemon
+    started = [t for t in threading.enumerate() if t not in before]
+    assert [t.name for t in started] == ["snt-sentinel-request"]
+    helper = started[0]
+    assert helper.daemon
+    assert helper is not threading.current_thread()
+    assert helper.is_alive()  # abandoned, still blocked in the SDK call
     release.set()  # the SDK call returns late: the helper ends and its result is dropped
-    helpers[0].join(5)
-    assert not helpers[0].is_alive()
-    assert threading.active_count() == before
+    helper.join(5)
+    assert not helper.is_alive()
+    assert set(threading.enumerate()) == before
 
 
 def test_deadline_is_server_timeout_plus_the_client_delta(client):
-    from security_notebook_tools import _sentinel
-
     assert _sentinel._deadline_for(300) == 300 + _sentinel._CLIENT_SERVER_DELTA == 330
     assert _sentinel._deadline_for(None) is None
     assert _sentinel._deadline_for(0) is None
@@ -537,8 +546,6 @@ def test_unverifiable_tiers_do_not_send(client):
 
 
 def test_table_to_df_records_kql_types():
-    from security_notebook_tools._sentinel import _table_to_df
-
     table = LogsTable(
         name="T",
         columns=["A", "B", "C"],
@@ -551,8 +558,6 @@ def test_table_to_df_records_kql_types():
 
 
 def test_table_to_df_keeps_a_datetime_column_that_cannot_be_parsed():
-    from security_notebook_tools._sentinel import _table_to_df
-
     when = datetime(2024, 1, 1, tzinfo=UTC)
     table = LogsTable(
         name="T", columns=["A", "B"], columns_types=["datetime", "long"], rows=[[when, 1], ["?", 2]]
@@ -563,8 +568,6 @@ def test_table_to_df_keeps_a_datetime_column_that_cannot_be_parsed():
 
 
 def test_table_to_df_parses_datetime_columns_with_a_repeated_name():
-    from security_notebook_tools._sentinel import _table_to_df
-
     table = LogsTable(
         name="T",
         columns=["A", "A"],
@@ -573,6 +576,59 @@ def test_table_to_df_parses_datetime_columns_with_a_repeated_name():
     )
     df = _table_to_df(table)
     assert [str(dtype.tz) for dtype in df.dtypes] == ["UTC", "UTC"]
+
+
+@pytest.mark.parametrize(
+    ("error_type", "hint"),
+    [
+        (DecodeError, "could not be read; retry"),
+        (TooManyRedirectsError, "too many redirects"),
+    ],
+)
+def test_transport_http_errors_are_explained_query_errors(client, error_type, hint):
+    client._mock.query_workspace.side_effect = error_type("bad body")
+    with pytest.raises(QueryError, match=f"Sentinel query failed: .*{hint}") as ei:
+        client.query("T")
+    assert type(ei.value) is QueryError
+    assert isinstance(ei.value.__cause__, error_type)
+
+
+def test_proxy_manager_gets_the_keepalive_socket_options():
+    adapter = _sentinel._KeepAliveAdapter()
+    manager = adapter.proxy_manager_for("http://proxy.example:3128")
+    options = manager.connection_pool_kw["socket_options"]
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in options
+    assert (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) in options
+
+
+def _long_table(*values):
+    return LogsTable(
+        name="T", columns=["N"], columns_types=["long"], rows=[[value] for value in values]
+    )
+
+
+def test_long_column_with_nulls_is_nullable_int64_and_exact():
+    big = 2**53 + 1
+    df = _table_to_df(_long_table(1, None, big))
+    assert str(df["N"].dtype) == "Int64"
+    assert df["N"].isna().tolist() == [False, True, False]
+    assert int(df["N"].iloc[2]) == big
+    assert df.attrs["kql_types"] == {"N": "long"}
+
+
+def test_long_column_without_nulls_stays_int64_numpy():
+    df = _table_to_df(_long_table(1, 2))
+    assert df["N"].dtype == "int64"
+
+
+def test_int_column_with_nulls_is_nullable_int64():
+    table = LogsTable(name="T", columns=["N"], columns_types=["int"], rows=[[None], [3]])
+    assert str(_table_to_df(table)["N"].dtype) == "Int64"
+
+
+def test_real_column_with_nulls_stays_float():
+    table = LogsTable(name="T", columns=["N"], columns_types=["real"], rows=[[None], [1.5]])
+    assert _table_to_df(table)["N"].dtype == "float64"
 
 
 def _coded_error(status, code, inner=None):

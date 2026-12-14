@@ -32,6 +32,13 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
+def normalize_timespan(timespan: Timespan | None) -> Timespan | None:
+    """``timespan`` with naive datetimes read as UTC, so equal instants compare equal."""
+    if isinstance(timespan, tuple):
+        return tuple(_as_utc(v) if isinstance(v, datetime) else v for v in timespan)  # type: ignore[return-value]
+    return timespan
+
+
 def validate_timespan(timespan: object) -> None:
     """Raise ``ConfigurationError`` unless ``timespan`` is None or a valid range."""
     if timespan is None:

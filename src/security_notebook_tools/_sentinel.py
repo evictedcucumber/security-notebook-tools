@@ -195,13 +195,18 @@ def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str)
 def _table_to_df(table: LogsTable) -> pd.DataFrame:
     """Convert a result table to a DataFrame, parsing datetime columns as UTC.
 
-    Each column's KQL type is recorded in ``df.attrs[KQL_TYPES_ATTR]``.
+    Each column's KQL type is recorded in ``df.attrs[KQL_TYPES_ATTR]``. A ``long`` or ``int``
+    column with nulls is a nullable ``Int64``.
     """
     df = pd.DataFrame([list(row) for row in table.rows], columns=list(table.columns))
     kql_types = {}
     columns = zip(table.columns, table.columns_types, strict=False)
     for position, (name, typ) in enumerate(columns):
         kql_types[name] = str(typ).lower()
+        if kql_types[name] in ("long", "int") and df.iloc[:, position].isna().any():
+            # nulls would make pandas use float64, which loses long values above 2**53
+            raw = [row[position] for row in table.rows]
+            df.isetitem(position, pd.array(raw, dtype="Int64"))
         if kql_types[name] != "datetime":
             continue
         try:  # by position: a repeated column name would select a frame

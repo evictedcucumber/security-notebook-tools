@@ -1,13 +1,19 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
+from unittest import mock
 
 import pytest
 
+from security_notebook_tools import _sentinel
 from security_notebook_tools._exceptions import ConfigurationError
+from security_notebook_tools._tablepolicy import TablePolicy
 from security_notebook_tools._timerange import (
     DEFAULT_TIMESPAN,
+    _as_utc,
     has_time_filter,
     resolve_timespan,
+    timespan_start,
     validate_timespan,
+    validate_window_args,
 )
 
 
@@ -109,3 +115,107 @@ def test_validate_timespan_accepts(good):
 def test_validate_timespan_rejects(bad):
     with pytest.raises(ConfigurationError, match="timespan"):
         validate_timespan(bad)
+
+
+def test_as_utc_treats_naive_as_utc():
+    assert _as_utc(datetime(2026, 1, 1, 12)) == datetime(2026, 1, 1, 12, tzinfo=UTC)
+
+
+def test_as_utc_leaves_aware_values_alone():
+    plus2 = timezone(timedelta(hours=2))
+    value = datetime(2026, 1, 1, 12, tzinfo=plus2)
+    assert _as_utc(value) is value
+    assert _as_utc(value) == datetime(2026, 1, 1, 10, tzinfo=UTC)
+
+
+NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("timespan", "expected"),
+    [
+        (None, None),
+        (timedelta(days=2), datetime(2026, 5, 30, 12, tzinfo=UTC)),
+        ((A, timedelta(days=1)), A),
+        ((A, A + timedelta(days=1)), A),
+        ((datetime(2026, 1, 1), A + timedelta(days=1)), A),  # naive start is UTC
+        (
+            (datetime(2026, 1, 1, 2, tzinfo=timezone(timedelta(hours=2))), timedelta(days=1)),
+            A,
+        ),
+    ],
+)
+def test_timespan_start(timespan, expected):
+    assert timespan_start(timespan, NOW) == expected
+    if expected is not None:
+        assert timespan_start(timespan, NOW).tzinfo is not None
+
+
+@pytest.mark.parametrize(
+    ("start", "end"), [(A, None), (A, A), (timedelta(days=1), None), (timedelta(days=1), A)]
+)
+def test_validate_window_args_accepts(start, end):
+    assert validate_window_args(start, end, timedelta(hours=1)) is None
+
+
+@pytest.mark.parametrize(
+    ("args", "name"),
+    [
+        (("2026-01-01", None, timedelta(hours=1)), "start"),
+        ((None, None, timedelta(hours=1)), "start"),
+        ((A, timedelta(days=1), timedelta(hours=1)), "end"),
+        ((A, "x", timedelta(hours=1)), "end"),
+        ((A, None, 3600), "interval"),
+        ((A, None, None), "interval"),
+    ],
+)
+def test_validate_window_args_rejects(args, name):
+    with pytest.raises(ConfigurationError, match=f"{name} must be"):
+        validate_window_args(*args)
+
+
+RID = (
+    "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg"
+    "/providers/Microsoft.OperationalInsights/workspaces/sentinel-ws"
+)
+
+
+def _sentinel_client():
+    with mock.patch.object(_sentinel, "LogsQueryClient"):
+        client = _sentinel.SentinelClient(
+            "11111111-1111-1111-1111-111111111111", credential=mock.Mock(), resource_id=RID
+        )
+    return client
+
+
+@pytest.fixture
+def retention_client():
+    policy = TablePolicy(
+        customer_id="11111111-1111-1111-1111-111111111111",
+        tables={"syslog": ("Syslog", "Analytics")},
+        retention={"syslog": (90, 365)},
+    )
+    with mock.patch.object(_sentinel, "get_policy", return_value=policy) as gp:
+        client = _sentinel_client()
+        client.get_policy = gp
+        yield client
+
+
+def test_warn_retention_warns_when_the_range_starts_before_retention(retention_client):
+    with pytest.warns(UserWarning, match="Syslog") as record:
+        retention_client.warn_retention("Syslog | take 1", timedelta(days=200))
+    assert record[0].filename == __file__
+
+
+@pytest.mark.parametrize("timespan", [None, timedelta(days=10)])
+def test_warn_retention_is_quiet_within_retention_or_without_a_range(
+    retention_client, timespan, recwarn
+):
+    retention_client.warn_retention("Syslog | take 1", timespan)
+    assert len(recwarn) == 0
+
+
+def test_warn_retention_never_raises_when_the_policy_fails(retention_client, recwarn):
+    retention_client.get_policy.side_effect = RuntimeError("no ARM")
+    retention_client.warn_retention("Syslog | take 1", timedelta(days=200))
+    assert len(recwarn) == 0

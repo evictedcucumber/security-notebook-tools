@@ -6,6 +6,7 @@ import copy
 import logging
 import re
 import time
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -44,6 +45,7 @@ from ._errors import (
 )
 from ._exceptions import (
     ConfigurationError,
+    PartialResultError,
     QueryConnectionError,
     QueryError,
     QueryThrottledError,
@@ -52,9 +54,10 @@ from ._exceptions import (
 )
 from ._format import KQL_TYPES_ATTR
 from ._kql import reject_adx_constructs, tokenize
-from ._log import dependency_call, fingerprint, mask_name
+from ._log import dependency_call, fingerprint, mask_name, redact_exception_text
 from ._profile import STATISTICS_ATTR, adx_statistics
 from ._render import set_visualization
+from ._sentinel import _CLIENT_SERVER_DELTA, _call_with_deadline
 from ._tablepolicy import batch_checked, check_sentinel_query, get_policy, note_batch_checked
 
 logger = logging.getLogger("security_notebook_tools.adx")
@@ -83,6 +86,22 @@ def _visualizations(response: Any) -> dict[Any, Any]:
             except KeyError, IndexError, TypeError:
                 logger.debug("Skipping a malformed QueryProperties row", exc_info=True)
     return found
+
+
+def _visualization_of(dfs: list[pd.DataFrame]) -> Any:
+    return dfs[0].attrs.get("visualization") if dfs else None
+
+
+def _partial_error(response: Any) -> str | None:
+    """The errors the service reported next to a result it did return, or None.
+
+    The SDK does not raise for them: a result cut at ``truncationmaxrecords`` or
+    ``truncationmaxsize`` reports it only in the ``QueryCompletionInformation`` table.
+    """
+    count = getattr(response, "errors_count", 0)
+    if not isinstance(count, int) or count <= 0:
+        return None
+    return "; ".join(response.get_exceptions()) or "the service reported an error"
 
 
 def _attach_visualizations(response: Any, dfs: list[pd.DataFrame]) -> None:
@@ -250,13 +269,32 @@ class ADXClient:
         return props
 
     @staticmethod
+    def _send(kind: str, execute: Any, db: str, text: str, props: Any) -> Any:
+        """Send the request; with a ``servertimeout``, give up after it plus the client delta.
+
+        The SDK's read timeout restarts with every socket read, so it cannot bound the total time.
+        """
+        timeout = props.get_option(ClientRequestProperties.request_timeout_option_name, None)
+        if not isinstance(timeout, timedelta) or timeout <= timedelta(0):
+            return execute(db, text, props)
+        deadline = timeout.total_seconds() + _CLIENT_SERVER_DELTA
+        return _call_with_deadline(
+            lambda: execute(db, text, props),
+            deadline,
+            f"ADX {kind} failed: no answer within {deadline:g} s (servertimeout "
+            f"{timeout.total_seconds():g} s plus {_CLIENT_SERVER_DELTA} s), so the request was "
+            "abandoned (the server did not time the query out in time, or the connection hung). "
+            "Narrow the query or raise `timeout`",
+        )
+
+    @staticmethod
     def _call(kind: str, execute: Any, db: str, text: str, props: Any) -> Any:
         """Send the request and map known SDK failures to a ``QueryError``."""
         try:
             with dependency_call(
                 logger, f"Kusto {kind}", database=mask_name(db), kql=fingerprint(text)
             ):
-                return execute(db, text, props)
+                return ADXClient._send(kind, execute, db, text, props)
         except CredentialUnavailableError as exc:
             message = (
                 f"ADX {kind} failed: no Azure credential available ({exc}). Install the Azure "
@@ -325,6 +363,7 @@ class ADXClient:
         start = time.perf_counter()
         with unexpected_errors(logger, f"ADX {kind}"):
             response = self._call(kind, execute, db, text, props)
+            partial_error = _partial_error(response) if kind == "query" else None
             with dependency_call(logger, "pandas DataFrame conversion", target="adx") as call:
                 dfs = [_table_to_df(t) for t in response.primary_results]
                 _attach_visualizations(response, dfs)
@@ -338,6 +377,14 @@ class ADXClient:
             [len(df) for df in dfs],
             time.perf_counter() - start,
         )
+        if partial_error:
+            message = f"ADX query returned partial results: {partial_error}"
+            logger.warning(
+                "ADX query returned partial results: %s", redact_exception_text(partial_error)
+            )
+            error = PartialResultError(message, partial_error, dfs, _visualization_of(dfs))
+            error.statistics = dfs[0].attrs.get(STATISTICS_ATTR) if dfs else None
+            raise error
         return dfs
 
     def query_tables(
@@ -366,7 +413,11 @@ class ADXClient:
             QueryConnectionError: The connection failed before a response arrived.
             QueryThrottledError: The service throttled the request (HTTP 429 or a throttling
                 error).
-            QueryTimeoutError: The service timed the query out (HTTP 408/504 or a timeout code).
+            QueryTimeoutError: The service timed the query out (HTTP 408/504 or a timeout code),
+                or, with a ``servertimeout`` option, did not answer within it plus 30 s.
+            PartialResultError: The service returned only part of the result, for example cut at
+                a ``truncationmaxrecords`` or ``truncationmaxsize`` limit. ``partial_data`` holds
+                the tables.
         """
         return self._execute("query", kql, database, properties, profile)
 

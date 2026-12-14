@@ -6,13 +6,15 @@ import copy
 import logging
 import os
 import re
+import stat
+import sys
 import threading
 import time
 import warnings
 from collections import OrderedDict
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import timedelta
-from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,13 +31,13 @@ from ._config import (
 )
 from ._errors import public_call, unexpected_errors
 from ._exceptions import ConfigurationError, PartialResultError
-from ._log import dependency_call, fingerprint
+from ._log import clear_root_cache, dependency_call, fingerprint
 from ._profile import PROFILE_ATTR, STATISTICS_ATTR, profile_dict
 from ._profile_render import show_profile
 from ._render import set_visualization
 from ._sentinel import _CLIENT_SERVER_DELTA, SentinelClient, _table_to_df
 from ._tablepolicy import clear_policy_cache
-from ._timerange import Timespan, resolve_timespan, validate_timespan
+from ._timerange import Timespan, normalize_timespan, resolve_timespan, validate_timespan
 
 logger = logging.getLogger("security_notebook_tools.query")
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
@@ -48,7 +50,7 @@ MAX_TIMEOUT = min(
     timedelta.max // timedelta(seconds=1), int(threading.TIMEOUT_MAX) - _CLIENT_SERVER_DELTA
 )
 RESULT_CACHE_SIZE = 32
-# Cache memory bounds, by ``memory_usage(deep=True)``: a larger result is returned but not
+# Cache memory bounds, by ``_nbytes``: a larger result is returned but not
 # cached; past MAX_STORE_BYTES in one store, its oldest entries are dropped.
 MAX_ENTRY_BYTES = 128 * 1024**2
 MAX_STORE_BYTES = 512 * 1024**2
@@ -129,14 +131,11 @@ def _check_bool(name: str, value: object) -> None:
         raise ConfigurationError(f"{name} must be a bool, got {value!r}.")
 
 
-_clients: list[Any] = []  # every client created, so clear_cache() can close them
+# Most clients kept at once (one per account, kind and settings). An evicted client is dropped,
+# not closed, because a running query may still use it.
+MAX_CLIENTS = 16
+_clients: OrderedDict[tuple, Any] = OrderedDict()
 _clients_lock = threading.Lock()
-
-
-def _tracked(client: Any) -> Any:
-    with _clients_lock:
-        _clients.append(client)
-    return client
 
 
 def _new_sentinel_client(
@@ -162,13 +161,20 @@ def _close_client(client: Any) -> None:
         logger.debug("Closing a %s failed", type(client).__name__, exc_info=True)
 
 
-@cache
-def _cached_client(account: str, build, *args):
-    """Return the client ``build(*args)`` makes for this account, built once and remembered.
+def _cached_client(account: str, build, *args) -> tuple[Any, bool]:
+    """Return the client ``build(*args)`` makes for this account, and whether it was reused.
 
     A client keeps the access token it fetched for about an hour, so each account gets its own.
     """
-    return _tracked(build(*args))
+    key = (account, build, args)
+    with _clients_lock:
+        if key in _clients:
+            _clients.move_to_end(key)
+            return _clients[key], True
+        client = _clients[key] = build(*args)
+        while len(_clients) > MAX_CLIENTS:
+            _clients.popitem(last=False)
+        return client, False
 
 
 @contextmanager
@@ -181,18 +187,16 @@ def _client(account: str | None, build, args: tuple, *, note_reuse: bool = False
         finally:
             _close_client(client)
         return
-    before = _cached_client.cache_info().currsize
-    client = _cached_client(account, build, *args)
-    if note_reuse and _cached_client.cache_info().currsize == before:
+    client, reused = _cached_client(account, build, *args)
+    if note_reuse and reused:
         logger.debug("Reusing the cached %s", type(client).__name__)
     yield client
 
 
 def _clear_clients() -> None:
     """Drop the cached clients, closing those that can be."""
-    _cached_client.cache_clear()
     with _clients_lock:
-        clients = _clients[:]
+        clients = list(_clients.values())
         _clients.clear()
     for client in clients:
         _close_client(client)
@@ -257,7 +261,16 @@ def _adx_tables(
     with _client(account, _new_adx_client, (cluster_uri, tenant_id), note_reuse=True) as client:
         if is_command:
             return (client.show(kql, database, properties=props),)
-        return tuple(client.query_tables(kql, database, properties=props, **extra))
+        try:
+            return tuple(client.query_tables(kql, database, properties=props, **extra))
+        except PartialResultError as exc:
+            # query_tables already logged it; hand the data back without caching it.
+            tables = tuple(exc.partial_data or ())
+            if profile and (statistics := getattr(exc, "statistics", None)):
+                tables = tables or (pd.DataFrame(),)
+                tables[0].attrs[STATISTICS_ATTR] = statistics
+            logger.info("Partial result is returned but not stored in the result cache")
+            raise _PartialResult(tables, str(exc), exc.partial_error) from exc
 
 
 # Batch windows that timed out, so a re-run splits them at once instead of waiting a full timeout.
@@ -277,7 +290,7 @@ def _query_key(target: Target, kql: str, timespan: Timespan | None, timeout: int
             resolve_workspace_resource_id(),
             resolve_tenant_id(),
             kql,
-            timespan,
+            normalize_timespan(timespan),
             timeout,
         )
     cluster_uri = resolve_cluster_uri()
@@ -381,8 +394,42 @@ def _flag_partial(tables: list[pd.DataFrame], partial: bool) -> list[pd.DataFram
     return tables
 
 
+_SIZE_SAMPLE = 64
+
+
+def _nested_size(value: object) -> int:
+    """Bytes of a dict, list or set cell and everything inside it."""
+    size, pending = 0, [value]
+    while pending:
+        item = pending.pop()
+        size += sys.getsizeof(item)
+        if isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, (*_CONTAINERS, tuple)):
+            pending.extend(item)
+    return size
+
+
+def _frame_nbytes(df: pd.DataFrame) -> int:
+    """``memory_usage(deep=True)`` plus the nested contents of ``dynamic`` cells.
+
+    ``memory_usage`` counts only the outer object of a dict or list cell, so the contents are
+    sized on a sample of each object column and scaled up to its length.
+    """
+    size = int(df.memory_usage(index=True, deep=True).sum())
+    for position in range(df.shape[1]):
+        column = df.iloc[:, position]
+        if column.dtype != object or column.empty:
+            continue
+        sample = column.iloc[:: max(1, len(column) // _SIZE_SAMPLE)]
+        nested = sum(_nested_size(v) for v in sample if isinstance(v, _CONTAINERS))
+        size += nested * len(column) // len(sample)
+    return size
+
+
 def _nbytes(tables: _Tables) -> int:
-    return sum(int(df.memory_usage(index=True, deep=True).sum()) for df in tables)
+    return sum(_frame_nbytes(df) for df in tables)
 
 
 def _too_large(size: int) -> bool:
@@ -497,13 +544,14 @@ def _cached_call(
     return _copies(tables)
 
 
-def _warn_retention(kql: str, timespan: Timespan | None) -> None:
+def _warn_retention(kql: str, timespan: Timespan | None, account: str | None = None) -> None:
     """Warn if ``timespan`` is longer than the Analytics retention of the tables ``kql`` reads.
 
-    The client is the one for the account signed in when this call starts.
+    ``account`` is the key captured when the call started (default: the current one), so the
+    client matches the call's cache keys.
     """
     args = (resolve_workspace_id(), resolve_workspace_resource_id(), resolve_tenant_id())
-    with _client(account_key(), _new_sentinel_client, args, note_reuse=True) as client:
+    with _client(account or account_key(), _new_sentinel_client, args, note_reuse=True) as client:
         client.warn_retention(kql, timespan)
 
 
@@ -514,6 +562,30 @@ def _with_profile(tables: list[pd.DataFrame], started: float, profile: bool) -> 
     statistics = tables[0].attrs.pop(STATISTICS_ATTR, None)
     tables[0].attrs[PROFILE_ATTR] = profile_dict(statistics, time.perf_counter() - started)
     return tables
+
+
+def _partial_tables(
+    partial: _PartialResult,
+    started: float,
+    raise_on_partial: bool,
+    warn_partial: bool,
+    profile: bool,
+) -> list[pd.DataFrame]:
+    """Return the tables of a partial result flagged as partial, or raise ``PartialResultError``."""
+    # built fresh for this call and never cached, so no copy is needed
+    tables = list(partial.tables) or [pd.DataFrame()]
+    if raise_on_partial:
+        tables[0].attrs.pop(STATISTICS_ATTR, None)
+        raise PartialResultError(
+            partial.message,
+            partial.error,
+            _flag_partial(tables, True),
+            visualization=tables[0].attrs.get("visualization"),
+        ) from partial
+    if warn_partial:
+        # Attributed to the notebook cell, so the default filter does not hide a repeat.
+        warnings.warn(partial.message, skip_file_prefixes=(_PACKAGE_DIR,))
+    return _with_profile(_flag_partial(tables, True), started, profile)
 
 
 def _query_sentinel(
@@ -534,15 +606,15 @@ def _query_sentinel(
     warns once for its whole range instead. A partial result is not cached.
     """
     cache = cache and not profile
-    if check_retention:
-        _warn_retention(kql, timespan)
     account = account_key()
+    if check_retention:
+        _warn_retention(kql, timespan, account)
     args = (
         resolve_workspace_id(),
         resolve_workspace_resource_id(),
         resolve_tenant_id(),
         kql,
-        timespan,
+        normalize_timespan(timespan),
         timeout,
         profile,
     )
@@ -551,20 +623,7 @@ def _query_sentinel(
         tables = _cached_call(_sentinel_tables, account, args, cache=cache, batch=batch)
         return _with_profile(_flag_partial(tables, False), started, profile)
     except _PartialResult as partial:
-        # built fresh for this call and never cached, so no copy is needed
-        tables = list(partial.tables) or [pd.DataFrame()]
-        if raise_on_partial:
-            tables[0].attrs.pop(STATISTICS_ATTR, None)
-            raise PartialResultError(
-                partial.message,
-                partial.error,
-                _flag_partial(tables, True),
-                visualization=tables[0].attrs.get("visualization"),
-            ) from partial
-        if warn_partial:
-            # Attributed to the notebook cell, so the default filter does not hide a repeat.
-            warnings.warn(partial.message, skip_file_prefixes=(_PACKAGE_DIR,))
-        return _with_profile(_flag_partial(tables, True), started, profile)
+        return _partial_tables(partial, started, raise_on_partial, warn_partial, profile)
 
 
 def _query_adx(
@@ -572,10 +631,15 @@ def _query_adx(
     timeout: int,
     *,
     cache: bool = True,
+    raise_on_partial: bool = False,
+    warn_partial: bool = True,
     batch: BatchRun | None = None,
     profile: bool = False,
 ) -> list[pd.DataFrame]:
-    """Run ``kql`` (a query or ``.show`` command) on ADX and return all result tables."""
+    """Run ``kql`` (a query or ``.show`` command) on ADX and return all result tables.
+
+    A truncated or partially failed result is handled like a partial Sentinel result.
+    """
     cache = cache and not profile
     tenant_id = resolve_tenant_id()
     cluster_uri = resolve_cluster_uri()
@@ -583,8 +647,29 @@ def _query_adx(
     args = (cluster_uri, tenant_id, database, kql, timeout, profile)
     account = account_key()
     started = time.perf_counter()
-    tables = _cached_call(_adx_tables, account, args, cache=cache, batch=batch)
-    return _with_profile(_flag_partial(tables, False), started, profile)
+    try:
+        tables = _cached_call(_adx_tables, account, args, cache=cache, batch=batch)
+        return _with_profile(_flag_partial(tables, False), started, profile)
+    except _PartialResult as partial:
+        return _partial_tables(partial, started, raise_on_partial, warn_partial, profile)
+
+
+def _clear_stores() -> int:
+    """Empty the result and batch stores; return how many results they held."""
+    global _generation
+    with _results_lock:
+        _generation += 1
+        count = len(_results)
+        _results.clear()
+    with _batch_lock:
+        count += sum(len(windows) for windows in _batch_results.values())
+        _batch_results.clear()
+    return count
+
+
+def _clear_timed_out() -> None:
+    with _timed_out_lock:
+        _timed_out.clear()
 
 
 def clear_cache() -> None:
@@ -592,36 +677,46 @@ def clear_cache() -> None:
 
     The next query fetches fresh data, creates new clients and credentials, and re-reads the
     Sentinel table plans. It also forgets which batch windows timed out (see ``min_interval`` of
-    ``exec_batch_query``), so they are tried whole again. The old clients are closed.
+    ``exec_batch_query``), so they are tried whole again. The old clients are closed: a request
+    already sent still finishes, but a query of another thread that has not sent yet fails with a
+    ``QueryError``, so do not call it while a batch is running.
 
     Switching account (``az login``, ``az account set``) needs no call: results, table plans and
     clients are kept per signed-in account, so a query fetches again as the new one. Call it to
     force fresh data.
 
+    Raises:
+        Exception: Every step runs; if some fail, the first error is raised after the rest.
+
     Example:
         >>> from security_notebook_tools import clear_cache
         >>> clear_cache()
     """
-    global _cleared_at, _generation
-    _cleared_at = time.monotonic()
-    with _results_lock:
-        _generation += 1
-        results = len(_results)
-        _results.clear()
-    with _batch_lock:
-        results += sum(len(windows) for windows in _batch_results.values())
-        _batch_results.clear()
-    _clear_clients()
-    clear_credential_cache()
-    clear_account_cache()
-    clear_policy_cache()
-    with _timed_out_lock:
-        _timed_out.clear()
-    logger.info(
-        "clear_cache: dropped %d stored result(s), the clients, credentials, table plans and "
-        "the memory of timed-out batch windows",
-        results,
-    )
+    global _cleared_at
+    with public_call(logger, "clear_cache"):
+        _cleared_at = time.monotonic()
+        results = _clear_stores()
+        errors = []
+        for step in (
+            _clear_clients,
+            clear_credential_cache,
+            clear_account_cache,
+            clear_policy_cache,
+            _clear_timed_out,
+            clear_root_cache,
+        ):
+            try:
+                step()
+            except Exception as exc:
+                logger.debug("clear_cache step %s failed", step.__name__, exc_info=True)
+                errors.append(exc)
+        logger.info(
+            "clear_cache: dropped %d stored result(s), the clients, credentials, table plans and "
+            "the memory of timed-out batch windows",
+            results,
+        )
+        if errors:
+            raise errors[0]
 
 
 def _run_query(
@@ -656,7 +751,9 @@ def _run_query(
             raise ConfigurationError(
                 "timespan only applies to Sentinel; filter on time in the KQL for ADX."
             )
-        tables = _query_adx(kql, timeout, cache=cache, profile=profile)
+        tables = _query_adx(
+            kql, timeout, cache=cache, raise_on_partial=raise_on_partial, profile=profile
+        )
     else:
         raise ConfigurationError(f"Unknown target {target!r}; use 'sentinel' or 'adx'.")
     df = tables[0] if tables else _flag_partial([pd.DataFrame()], False)[0]
@@ -731,10 +828,10 @@ def exec_query(
         cache: If true (default), return a cached result for an identical earlier query and
             keep this one for later. Pass false to always run the query (the result is not
             stored and does not replace a cached one). See Caching above.
-        raise_on_partial: Sentinel only. If true, a partial result (the service returned some
-            data and an error) raises ``PartialResultError`` instead of being returned with a
-            warning. Default false. Has no effect with ``target="adx"``.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+        raise_on_partial: If true, a partial result (the service returned some data and an error,
+            or ADX truncated the result at its row or size limit) raises ``PartialResultError``
+            instead of being returned with a warning. Default false.
+        debug: If true, also show this call's DEBUG log records in the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
         profile: If true, also show the query's performance statistics (everything the service
             returns: CPU, memory, cache, data scanned, execution time ...) as a table in the
@@ -748,8 +845,8 @@ def exec_query(
         ``df.attrs["kql_types"]``: each column's KQL type (``"long"``, ``"dynamic"`` ...).
         ``df.attrs["visualization"]``: the render spec (``"visualization"`` is the lower-case chart
         type, plus the query's render properties), only if the query ends in ``| render ...``.
-        ``df.attrs["partial"]``: True if Sentinel returned only partial data (with a warning),
-        False otherwise, including on ADX.
+        ``df.attrs["partial"]``: True if only partial data was returned (with a warning), False
+        otherwise.
         A Sentinel ``UserWarning`` is emitted when the time range starts before a table's
         Analytics retention: older rows are in long-term retention and are not read.
 
@@ -759,9 +856,9 @@ def exec_query(
         QueryError: The service rejected or failed the query, or the table plans could not be
             verified (the query is then not sent). ``QueryThrottledError``, ``QueryConnectionError``
             and ``QueryTransientError`` mark failures worth retrying; none is exported.
-        PartialResultError: Only with ``raise_on_partial=True``, on Sentinel: the result was
-            partial. A ``QueryError``; ``partial_error`` holds the service error and
-            ``partial_data`` the list of DataFrames received so far (each with
+        PartialResultError: Only with ``raise_on_partial=True``: the result was partial (Sentinel
+            partial result, or ADX truncation). A ``QueryError``; ``partial_error`` holds the
+            service error and ``partial_data`` the list of DataFrames received so far (each with
             ``attrs["partial"]`` True).
 
     Example:
@@ -810,6 +907,9 @@ def exec_query(
         return df
 
 
+MAX_FILE_BYTES = 4 * 1024**2  # a query file is text; a larger one is not a query
+
+
 def exec_query_file(
     path: str | os.PathLike[str],
     timespan: Timespan | None = None,
@@ -849,7 +949,7 @@ def exec_query_file(
     Raises:
         ConfigurationError: ``path`` is not a ``str`` or ``os.PathLike``, does not end in
             ``.kql``, cannot be read (missing, not a regular file such as a directory or
-            pipe, a path with a null byte, no permission) or is not valid UTF-8, or
+            pipe, a path with a null byte, no permission), is over 4 MiB or is not valid UTF-8, or
             ``exec_query`` raises it for the file's text or the other arguments. It is also a
             ``ValueError``.
         QueryError: As for ``exec_query``.
@@ -869,11 +969,18 @@ def exec_query_file(
         file = Path(path)
         if file.suffix.lower() != ".kql":
             raise ConfigurationError(f"path must be a .kql file, got {file.name!r}.")
-        if file.exists() and not file.is_file():
-            raise ConfigurationError(f"Could not read {file.name!r}: not a regular file.")
         logger.debug("Reading KQL from %s", file)
         try:
+            info = file.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ConfigurationError(f"Could not read {file.name!r}: not a regular file.")
+            if info.st_size > MAX_FILE_BYTES:
+                raise ConfigurationError(
+                    f"{file.name!r} is {info.st_size} bytes; at most {MAX_FILE_BYTES} are read."
+                )
             kql = file.read_text(encoding="utf-8-sig")
+        except ConfigurationError:
+            raise
         except UnicodeDecodeError as exc:
             raise ConfigurationError(f"{file.name!r} is not valid UTF-8.") from exc
         except OSError as exc:
@@ -928,7 +1035,7 @@ def exec_query_runs(
         raise_on_partial: As for ``exec_query``. Default true: a partial run would skew the
             timings, and Log Analytics counts it as a failure, so repeating it can get the query
             blocked for several minutes.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
+        debug: If true, also show this call's DEBUG log records in the cell output, unredacted
             (they are never written to the log file). Default false. See docs/logging.md.
 
     Returns:
@@ -1027,10 +1134,9 @@ def _replacement_runs(
     return [dict(zip(replace, run, strict=True)) for run in zip(*columns, strict=True)]
 
 
-def _substitute(kql: str, mapping: dict[str, str]) -> str:
-    """Replace every placeholder in ``kql`` in one pass, longest first (``A`` never hits ``AB``)."""
-    pattern = re.compile("|".join(map(re.escape, sorted(mapping, key=len, reverse=True))))
-    return pattern.sub(lambda match: mapping[match.group()], kql)
+def _placeholder_pattern(placeholders: Iterable[str]) -> re.Pattern[str]:
+    """One pattern for all placeholders, longest first, so ``A`` never matches inside ``AB``."""
+    return re.compile("|".join(map(re.escape, sorted(placeholders, key=len, reverse=True))))
 
 
 def exec_query_replace(
@@ -1100,11 +1206,12 @@ def exec_query_replace(
         kql = _append_kql(kql, append)
         _check_kql(kql)
         runs = _replacement_runs(replace, values)
-        if any(placeholder not in kql for placeholder in runs[0]):
+        pattern = _placeholder_pattern(runs[0])
+        if set(pattern.findall(kql)) != runs[0].keys():
             raise ConfigurationError("Every string in replace must appear in the KQL.")
         frames = [
             exec_query(
-                _substitute(kql, mapping),
+                pattern.sub(lambda match, mapping=mapping: mapping[match.group()], kql),
                 timespan,
                 target=target,
                 timeout=timeout,

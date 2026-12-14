@@ -6,7 +6,9 @@ import pandas as pd
 import pytest
 
 import security_notebook_tools as snt
+from security_notebook_tools import _query, _sentinel
 from security_notebook_tools._exceptions import ConfigurationError
+from security_notebook_tools._tablepolicy import TablePolicy
 
 
 @pytest.fixture
@@ -76,21 +78,19 @@ def test_forwards_arguments(tmp_path):
         debug=True,
         profile=True,
     )
-
-
-def test_default_arguments_forwarded(tmp_path):
-    file = tmp_path / "q.kql"
-    file.write_text("T")
     with mock.patch("security_notebook_tools._query.exec_query") as eq:
         snt.exec_query_file(file)
-    kwargs = eq.call_args.kwargs
-    assert eq.call_args.args == ("T", None)
-    assert kwargs["append"] is None
-    assert kwargs["target"] == "sentinel"
-    assert kwargs["cache"] is True
-    assert kwargs["raise_on_partial"] is False
-    assert kwargs["debug"] is False
-    assert kwargs["profile"] is False
+    eq.assert_called_once_with(
+        "T | take 1",
+        None,
+        append=None,
+        target="sentinel",
+        timeout=300,
+        cache=True,
+        raise_on_partial=False,
+        debug=False,
+        profile=False,
+    )
 
 
 @pytest.mark.parametrize("name", ["q.txt", "q", "q.kql.txt", "q.kqlx"])
@@ -124,6 +124,61 @@ def test_directory(sentinel, tmp_path):
     sentinel.return_value.query_tables.assert_not_called()
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root ignores file permissions"
+)
+def test_unreadable_file(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_text("T")
+    file.chmod(0)
+    try:
+        with pytest.raises(ConfigurationError, match="Could not read") as info:
+            snt.exec_query_file(file)
+    finally:
+        file.chmod(0o600)
+    assert isinstance(info.value.__cause__, PermissionError)
+    sentinel.return_value.query_tables.assert_not_called()
+
+
+def test_file_over_size_cap_is_refused(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_bytes(b"T" * (_query.MAX_FILE_BYTES + 1))
+    with pytest.raises(ConfigurationError, match="at most"):
+        snt.exec_query_file(file)
+    sentinel.return_value.query_tables.assert_not_called()
+
+
+def test_file_at_size_cap_is_read(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_bytes(b"T" * _query.MAX_FILE_BYTES)
+    snt.exec_query_file(file)
+    assert len(sentinel.return_value.query_tables.call_args.args[0]) == _query.MAX_FILE_BYTES
+
+
+def test_cost_guard_applies_to_file_text(monkeypatch, tmp_path):
+    for var, value in (
+        ("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111"),
+        ("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222"),
+        ("SENTINEL_RESOURCE_GROUP", "rg"),
+        ("SENTINEL_WORKSPACE_NAME", "sentinel-ws"),
+    ):
+        monkeypatch.setenv(var, value)
+    policy = TablePolicy(
+        customer_id="11111111-1111-1111-1111-111111111111",
+        tables={"signinlogs": ("SigninLogs", "Analytics"), "basic_cl": ("Basic_CL", "Basic")},
+    )
+    file = tmp_path / "q.kql"
+    file.write_text("SigninLogs | union Basic_CL")
+    with (
+        mock.patch("security_notebook_tools._query.get_credential"),
+        mock.patch.object(_sentinel, "LogsQueryClient") as sdk,
+        mock.patch.object(_sentinel, "get_policy", return_value=policy),
+        pytest.raises(ConfigurationError, match="Basic_CL"),
+    ):
+        snt.exec_query_file(file)
+    sdk.return_value.query_workspace.assert_not_called()
+
+
 def test_null_byte_in_path(sentinel):
     with pytest.raises(ConfigurationError, match="Could not read") as info:
         snt.exec_query_file("a\x00b.kql")
@@ -148,7 +203,7 @@ def test_invalid_utf8(sentinel, tmp_path):
     sentinel.return_value.query_tables.assert_not_called()
 
 
-@pytest.mark.parametrize("content", ["", "  \n\t\n", "﻿"])
+@pytest.mark.parametrize("content", ["", "  \n\t\n", "\ufeff"])
 def test_blank_file(sentinel, tmp_path, content):
     file = tmp_path / "q.kql"
     file.write_text(content, encoding="utf-8")

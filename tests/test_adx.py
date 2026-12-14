@@ -1,6 +1,8 @@
 import errno
 import json
 import logging
+import threading
+from datetime import timedelta
 from unittest import mock
 
 import pandas as pd
@@ -19,9 +21,12 @@ from azure.kusto.data.exceptions import (
     KustoThrottlingError,
 )
 
+import security_notebook_tools as snt
+from security_notebook_tools import _adx as adx_module
 from security_notebook_tools._adx import ADXClient
 from security_notebook_tools._exceptions import (
     ConfigurationError,
+    PartialResultError,
     QueryConnectionError,
     QueryError,
     QueryThrottledError,
@@ -77,6 +82,7 @@ def test_show(patched):
         ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock()).show(".show tables")
         == "df"
     )
+    assert client.execute_mgmt.call_args.args[:2] == ("db", ".show tables")
 
 
 def test_no_database(patched):
@@ -92,9 +98,9 @@ def test_service_error(patched):
     client.execute_query.side_effect = KustoServiceError("bad", mock.Mock())
     client.execute_mgmt.side_effect = KustoServiceError("bad", mock.Mock())
     c = ADXClient("https://c.kusto.windows.net", "db", credential=mock.Mock())
-    with pytest.raises(QueryError):
+    with pytest.raises(QueryError, match="ADX query failed: bad"):
         c.query("T")
-    with pytest.raises(QueryError):
+    with pytest.raises(QueryError, match="ADX command failed: bad"):
         c.show(".show tables")
 
 
@@ -131,7 +137,7 @@ def test_throttling_maps_to_query_throttled_error(patched, error):
 def test_http_429_is_throttling(patched):
     client, _, _ = patched
     client.execute_query.side_effect = KustoServiceError("busy", mock.Mock(status_code=429))
-    with pytest.raises(QueryThrottledError):
+    with pytest.raises(QueryThrottledError, match="ADX query failed: busy"):
         _adx().query("T")
 
 
@@ -983,3 +989,124 @@ def test_kusto_kql_error_recognised_from_message_text(patched):
         "scalar expression named 'SeverityLevel' (service error code: General_BadRequest)"
     )
     assert ei.value.__cause__ is None
+
+
+# --- partial results and the client-side deadline -----------------------------------------------
+
+TRUNCATED = "Query result set has exceeded the internal record count limit"
+
+
+def _partial_response(*messages):
+    return mock.Mock(
+        primary_results=["t"],
+        tables=[],
+        errors_count=len(messages),
+        get_exceptions=lambda: messages,
+    )
+
+
+def test_truncated_result_raises_partial_result_error_with_the_data(patched):
+    client, _, conv = patched
+    frame = pd.DataFrame({"a": [1, 2]})
+    conv.side_effect = lambda t: frame
+    client.execute_query.return_value = _partial_response(TRUNCATED, "second")
+    with pytest.raises(PartialResultError, match="partial results") as ei:
+        _adx().query_tables("T")
+    assert ei.value.partial_error == f"{TRUNCATED}; second"
+    assert ei.value.partial_data == [frame]
+    assert isinstance(ei.value, QueryError)
+
+
+def test_partial_error_without_text_still_raises(patched):
+    client, _, conv = patched
+    conv.side_effect = lambda t: pd.DataFrame()
+    client.execute_query.return_value = _partial_response()
+    client.execute_query.return_value.errors_count = 1
+    with pytest.raises(PartialResultError) as ei:
+        _adx().query_tables("T")
+    assert ei.value.partial_error == "the service reported an error"
+
+
+def test_zero_errors_is_not_partial(patched):
+    client, _, conv = patched
+    conv.side_effect = lambda t: pd.DataFrame({"a": [1]})
+    client.execute_query.return_value = _partial_response()
+    assert _adx().query("T")["a"].tolist() == [1]
+
+
+def test_command_ignores_error_count(patched):
+    client, _, conv = patched
+    conv.side_effect = lambda t: pd.DataFrame({"a": [1]})
+    client.execute_mgmt.return_value = _partial_response(TRUNCATED)
+    assert _adx().show(".show tables")["a"].tolist() == [1]
+
+
+@pytest.fixture
+def adx_partial(patched, monkeypatch):
+    client, _, conv = patched
+    monkeypatch.setenv("ADX_CLUSTER_URI", "https://env.kusto.windows.net")
+    monkeypatch.setenv("ADX_DATABASE", "db1")
+    conv.side_effect = lambda t: pd.DataFrame({"a": [1, 2]})
+    client.execute_query.return_value = _partial_response(TRUNCATED)
+    with mock.patch("security_notebook_tools._query.get_credential"):
+        yield client
+
+
+def test_exec_query_returns_flagged_partial_with_a_warning(adx_partial):
+    with pytest.warns(UserWarning, match="partial results"):
+        df = snt.exec_query("T", target="adx")
+    assert df.attrs["partial"] is True
+    assert df["a"].tolist() == [1, 2]
+
+
+def test_exec_query_raise_on_partial_carries_flagged_tables(adx_partial):
+    with pytest.raises(PartialResultError) as ei:
+        snt.exec_query("T", target="adx", raise_on_partial=True)
+    assert ei.value.partial_error == TRUNCATED
+    assert [df.attrs["partial"] for df in ei.value.partial_data] == [True]
+
+
+def test_partial_result_is_not_cached(adx_partial):
+    with pytest.warns(UserWarning):
+        snt.exec_query("T", target="adx")
+    with pytest.warns(UserWarning):
+        snt.exec_query("T", target="adx")
+    assert adx_partial.execute_query.call_count == 2
+
+
+def test_complete_result_after_a_partial_one_is_flagged_complete(adx_partial):
+    with pytest.warns(UserWarning):
+        snt.exec_query("T", target="adx")
+    adx_partial.execute_query.return_value = _partial_response()
+    assert snt.exec_query("T", target="adx").attrs["partial"] is False
+
+
+@pytest.fixture
+def hung_adx(patched, monkeypatch):
+    """A Kusto client whose query blocks until the test ends; the 30 s grace is shrunk."""
+    client, _, _ = patched
+    release = threading.Event()
+    client.execute_query.side_effect = lambda *args: release.wait(5)
+    monkeypatch.setattr(adx_module, "_CLIENT_SERVER_DELTA", 0.02)
+    yield client
+    release.set()
+
+
+def test_client_deadline_raises_timeout_error(hung_adx):
+    props = {"servertimeout": timedelta(milliseconds=10)}
+    with pytest.raises(QueryTimeoutError, match="no answer within 0.03 s.*abandoned"):
+        _adx().query("T", properties=props)
+    hung_adx.execute_query.assert_called_once()
+
+
+def test_no_servertimeout_means_no_client_deadline(patched):
+    client, _, _ = patched
+    client.execute_query.return_value.primary_results = []
+    main = threading.current_thread()
+    seen = []
+    client.execute_query.side_effect = lambda *args: (
+        seen.append(threading.current_thread()),
+        client.execute_query.return_value,
+    )[1]
+    _adx().query("T")
+    assert seen == [main]
