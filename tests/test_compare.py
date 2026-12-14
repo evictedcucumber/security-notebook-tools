@@ -81,6 +81,46 @@ def test_debug_must_be_bool(pair, debug):
         compare_performance(*pair, debug=debug)
 
 
+@pytest.mark.parametrize("bad", [1, "yes", None])
+def test_ignore_empty_must_be_bool(pair, bad):
+    with pytest.raises(ConfigurationError, match="ignore_empty"):
+        compare_performance(*pair, ignore_empty=bad)
+
+
+@pytest.mark.parametrize("empty", [[], ()])
+def test_ignore_empty_drops_empty_arguments_and_their_labels(pair, empty):
+    out = compare_performance(pair[0], empty, pair[1], labels=["a", "b", "c"], ignore_empty=True)
+    assert [c[0] for c in out.data.columns[::2]] == ["a", "c"]
+    assert out.data.equals(compare_performance(*pair, labels=["a", "c"]).data)
+
+
+def test_ignore_empty_returns_empty_styler_below_two_queries(pair):
+    for queries in ([[], []], [pair[0], []], [[], (), pair[0]]):
+        out = compare_performance(*queries, ignore_empty=True)
+        assert isinstance(out, Styler)
+        assert out.data.empty
+
+
+def test_ignore_empty_labels_must_match_the_original_count(pair):
+    with pytest.raises(ConfigurationError, match="labels has 2"):
+        compare_performance(pair[0], [], pair[1], labels=["a", "b"], ignore_empty=True)
+    with pytest.raises(ConfigurationError, match="labels has 1"):
+        compare_performance(pair[0], [], labels=["a"], ignore_empty=True)
+
+
+def test_ignore_empty_still_validates_other_arguments(pair):
+    bare = pd.DataFrame({"a": [1]})
+    with pytest.raises(ConfigurationError, match="Argument 3.*profile=True"):
+        compare_performance(pair[0], [], bare, ignore_empty=True)
+
+
+def test_empty_list_and_single_query_still_raise_by_default(pair):
+    with pytest.raises(ConfigurationError, match="Argument 2 is an empty list"):
+        compare_performance(pair[0], [], pair[1])
+    with pytest.raises(ConfigurationError, match="at least 2"):
+        compare_performance(pair[0])
+
+
 def test_columns_for_three_frames(pair):
     data = compare_performance(*pair, pair[0]).data
     assert list(data.columns) == [
@@ -636,3 +676,14 @@ def test_unusable_profile_attr_is_a_configuration_error(profile):
     bad.attrs["profile"] = profile
     with pytest.raises(ConfigurationError, match="unusable query profile"):
         compare_performance(bad, _frame(**_profile()))
+
+
+def test_ignore_empty_still_needs_two_queries_when_none_is_empty(pair):
+    with pytest.raises(ConfigurationError, match="at least 2 queries"):
+        compare_performance(pair[0], ignore_empty=True)
+
+
+def test_ignore_empty_validates_the_remaining_query_below_two(pair):
+    bare = pd.DataFrame({"a": [1]})
+    with pytest.raises(ConfigurationError, match="Argument 2.*profile=True"):
+        compare_performance([], bare, ignore_empty=True)
