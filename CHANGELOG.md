@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `exec_query_file_replace(path, replace, values, ...)` runs the KQL in a `.kql` file with
+  `exec_query_replace`, one DataFrame per set of replacements.
+
 ## 17.0.0 - 2026-12-14
 
 ### Breaking

@@ -217,3 +217,43 @@ def test_crlf_normalised_to_lf(sentinel, tmp_path):
     file.write_bytes(b"T\r\n| take 1\r\n")
     snt.exec_query_file(file)
     assert sentinel.return_value.query_tables.call_args.args[0] == "T\n| take 1\n"
+
+
+def test_file_replace_runs_once_per_value(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_text("T | where a == 'X'\n")
+    frames = snt.exec_query_file_replace(file, "X", ["a", "b"])
+    assert len(frames) == 2
+    sent = [c.args[0] for c in sentinel.return_value.query_tables.call_args_list]
+    assert sent == ["T | where a == 'a'\n", "T | where a == 'b'\n"]
+
+
+def test_file_replace_applies_append_and_leaves_file_unchanged(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_text("T")
+    snt.exec_query_file_replace(file, "N", "5", append="| take N")
+    assert sentinel.return_value.query_tables.call_args.args[0] == "T\n| take 5"
+    assert file.read_text() == "T"
+
+
+@pytest.mark.parametrize("name", ["missing.kql", "q.txt"])
+def test_file_replace_file_errors(sentinel, tmp_path, name):
+    (tmp_path / "q.txt").write_text("T X")
+    with pytest.raises(ConfigurationError):
+        snt.exec_query_file_replace(tmp_path / name, "X", "a")
+    sentinel.return_value.query_tables.assert_not_called()
+
+
+def test_file_replace_missing_placeholder(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_text("T | take 1")
+    with pytest.raises(ConfigurationError):
+        snt.exec_query_file_replace(file, "X", "a")
+    sentinel.return_value.query_tables.assert_not_called()
+
+
+def test_file_replace_ignore_empty(sentinel, tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_text("T X")
+    assert snt.exec_query_file_replace(file, "X", [], ignore_empty=True) == []
+    sentinel.return_value.query_tables.assert_not_called()

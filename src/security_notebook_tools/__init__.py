@@ -25,6 +25,7 @@ from ._query import (
     clear_cache,
     exec_query,
     exec_query_file,
+    exec_query_file_replace,
     exec_query_replace,
     exec_query_runs,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "exec_batch_query",
     "exec_query",
     "exec_query_file",
+    "exec_query_file_replace",
     "exec_query_replace",
     "exec_query_runs",
     "merge_dataframe",

@@ -9,6 +9,7 @@ covers what spans several functions. The public API is the names below, importab
 | `exec_query` | Run KQL on Sentinel (default) or ADX and get a DataFrame |
 | `exec_query_file` | Run the KQL in a `.kql` file |
 | `exec_query_replace` | Run one query once per set of text replacements, one DataFrame each |
+| `exec_query_file_replace` | `exec_query_replace` on the KQL in a `.kql` file |
 | `exec_query_runs` | Run one query several times, profiled, to time it |
 | `exec_batch_query` | Run a query once per time window over a long period and merge the results |
 | `compare_performance` | Compare the query profiles of two or more queries |

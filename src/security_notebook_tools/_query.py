@@ -924,6 +924,35 @@ def exec_query(
 MAX_FILE_BYTES = 4 * 1024**2  # a query file is text; a larger one is not a query
 
 
+def _read_kql_file(path: object) -> str:
+    """Return the text of a ``.kql`` file, raising ``ConfigurationError`` if it cannot be read."""
+    if not isinstance(path, (str, os.PathLike)):
+        raise ConfigurationError(f"path must be a str or os.PathLike, got {type(path).__name__}.")
+    file = Path(path)
+    if file.suffix.lower() != ".kql":
+        raise ConfigurationError(f"path must be a .kql file, got {file.name!r}.")
+    logger.debug("Reading KQL from %s", file)
+    try:
+        info = file.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigurationError(f"Could not read {file.name!r}: not a regular file.")
+        if info.st_size > MAX_FILE_BYTES:
+            raise ConfigurationError(
+                f"{file.name!r} is {info.st_size} bytes; at most {MAX_FILE_BYTES} are read."
+            )
+        return file.read_text(encoding="utf-8-sig")
+    except ConfigurationError:
+        raise
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(f"{file.name!r} is not valid UTF-8.") from exc
+    except OSError as exc:
+        raise ConfigurationError(
+            f"Could not read {file.name!r}: {exc.strerror or type(exc).__name__}."
+        ) from exc
+    except ValueError as exc:
+        raise ConfigurationError(f"Could not read {file.name!r}: invalid path.") from exc
+
+
 def exec_query_file(
     path: str | os.PathLike[str],
     timespan: Timespan | None = None,
@@ -976,35 +1005,8 @@ def exec_query_file(
         >>> df = exec_query_file("queries/events.kql", target="adx")
     """
     with public_call(logger, "exec_query_file", target=target, debug=debug):
-        if not isinstance(path, (str, os.PathLike)):
-            raise ConfigurationError(
-                f"path must be a str or os.PathLike, got {type(path).__name__}."
-            )
-        file = Path(path)
-        if file.suffix.lower() != ".kql":
-            raise ConfigurationError(f"path must be a .kql file, got {file.name!r}.")
-        logger.debug("Reading KQL from %s", file)
-        try:
-            info = file.stat()
-            if not stat.S_ISREG(info.st_mode):
-                raise ConfigurationError(f"Could not read {file.name!r}: not a regular file.")
-            if info.st_size > MAX_FILE_BYTES:
-                raise ConfigurationError(
-                    f"{file.name!r} is {info.st_size} bytes; at most {MAX_FILE_BYTES} are read."
-                )
-            kql = file.read_text(encoding="utf-8-sig")
-        except ConfigurationError:
-            raise
-        except UnicodeDecodeError as exc:
-            raise ConfigurationError(f"{file.name!r} is not valid UTF-8.") from exc
-        except OSError as exc:
-            raise ConfigurationError(
-                f"Could not read {file.name!r}: {exc.strerror or type(exc).__name__}."
-            ) from exc
-        except ValueError as exc:
-            raise ConfigurationError(f"Could not read {file.name!r}: invalid path.") from exc
         return exec_query(
-            kql,
+            _read_kql_file(path),
             timespan,
             append=append,
             target=target,
@@ -1249,3 +1251,70 @@ def exec_query_replace(
         ]
         call.update(runs=len(frames))
         return frames
+
+
+def exec_query_file_replace(
+    path: str | os.PathLike[str],
+    replace: str | list[str],
+    values: str | list[str] | list[list[str]],
+    timespan: Timespan | None = None,
+    *,
+    append: str | None = None,
+    target: Target = "sentinel",
+    timeout: int = DEFAULT_TIMEOUT,
+    cache: bool = True,
+    raise_on_partial: bool = False,
+    ignore_empty: bool = False,
+    debug: bool = False,
+) -> list[pd.DataFrame]:
+    """Run the KQL in a ``.kql`` file with ``exec_query_replace``.
+
+    The file is read once per call as for ``exec_query_file``, and its text is passed to
+    ``exec_query_replace`` with the other arguments, so the same replacement rules, validation,
+    cost guard, time range rules and caching apply.
+
+    Args:
+        path: As for ``exec_query_file``; the file's text must contain every placeholder.
+        replace: As for ``exec_query_replace``.
+        values: As for ``exec_query_replace``.
+        timespan: As for ``exec_query``.
+        append: As for ``exec_query_replace``: added after the file's text before the
+            replacements are made; the file is not changed.
+        target: As for ``exec_query``.
+        timeout: As for ``exec_query``, per run.
+        cache: As for ``exec_query``.
+        raise_on_partial: As for ``exec_query``.
+        ignore_empty: As for ``exec_query_replace``.
+        debug: As for ``exec_query``.
+
+    Returns:
+        The list of DataFrames ``exec_query_replace`` returns for the file's text.
+
+    Raises:
+        ConfigurationError: ``path`` is invalid or the file cannot be read, as for
+            ``exec_query_file``, or ``exec_query_replace`` raises it. It is also a ``ValueError``.
+        QueryError: As for ``exec_query``.
+        PartialResultError: As for ``exec_query``.
+
+    Example:
+        >>> from security_notebook_tools import exec_query_file_replace
+        >>> frames = exec_query_file_replace(
+        ...     "queries/signins_by_user.kql",  # contains 'USER'
+        ...     "USER",
+        ...     ["alice@contoso.com", "bob@contoso.com"],
+        ... )  # two runs: alice, then bob
+    """
+    with public_call(logger, "exec_query_file_replace", target=target, debug=debug):
+        return exec_query_replace(
+            _read_kql_file(path),
+            replace,
+            values,
+            timespan,
+            append=append,
+            target=target,
+            timeout=timeout,
+            cache=cache,
+            raise_on_partial=raise_on_partial,
+            ignore_empty=ignore_empty,
+            debug=debug,
+        )
