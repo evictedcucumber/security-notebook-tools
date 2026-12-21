@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 import re
@@ -31,6 +32,7 @@ from ._config import (
 )
 from ._errors import public_call, unexpected_errors
 from ._exceptions import ConfigurationError, PartialResultError
+from ._format import KQL_TYPES_ATTR
 from ._log import clear_root_cache, dependency_call, fingerprint
 from ._profile import PROFILE_ATTR, STATISTICS_ATTR, profile_dict
 from ._profile_render import show_profile
@@ -386,6 +388,24 @@ def _copies(tables: tuple[pd.DataFrame, ...] | list[pd.DataFrame]) -> list[pd.Da
         frame.attrs = {key: copy.deepcopy(value) for key, value in df.attrs.items()}
         copies.append(frame)
     return copies
+
+
+def _parse_json(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError, RecursionError:  # a plain string, as Log Analytics returns string scalars
+        return value
+
+
+def parse_dynamic_columns(df: pd.DataFrame) -> None:
+    """Replace the JSON text in ``df``'s ``dynamic`` columns with the parsed values, in place."""
+    types = df.attrs.get(KQL_TYPES_ATTR) or {}
+    for position, name in enumerate(df.columns):
+        if types.get(name) == "dynamic":
+            values = [_parse_json(value) for value in df.iloc[:, position]]
+            df.isetitem(position, pd.Series(values, index=df.index, dtype=object))
 
 
 def _flag_partial(tables: list[pd.DataFrame], partial: bool) -> list[pd.DataFrame]:
@@ -785,6 +805,7 @@ def exec_query(
     raise_on_partial: bool = False,
     debug: bool = False,
     profile: bool = False,
+    parse_dynamic: bool = False,
 ) -> pd.DataFrame:
     """Run KQL against Microsoft Sentinel (default) or Azure Data Explorer (ADX).
 
@@ -852,6 +873,9 @@ def exec_query(
             notebook cell's output; the returned DataFrame is unchanged. The query always runs
             fresh, as with ``cache=False``, and on Sentinel it also bypasses the Log Analytics
             response cache (``Cache-Control: no-cache``). Default false.
+        parse_dynamic: If true, ``dynamic`` cells that hold JSON text (as Sentinel returns them)
+            are replaced with the parsed value (``dict``, ``list``, number ...) using
+            ``json.loads``; text that is not JSON is kept. Default false.
 
     Returns:
         The first result table, or an empty DataFrame if the query returned none. Sentinel
@@ -902,9 +926,11 @@ def exec_query(
         raise_on_partial=raise_on_partial,
         debug=debug,
         profile=profile,
+        parse_dynamic=parse_dynamic,
         kql=fingerprint(kql),
         append=fingerprint(append),
     ) as call:
+        _check_bool("parse_dynamic", parse_dynamic)
         df, tables = _run_query(
             _append_kql(kql, append),
             timespan,
@@ -917,6 +943,8 @@ def exec_query(
         )
         if profile:
             show_profile(df.attrs[PROFILE_ATTR], df.shape)
+        if parse_dynamic:
+            parse_dynamic_columns(df)
         call.update(tables=len(tables), rows=len(df), columns=len(df.columns))
         return df
 
@@ -964,6 +992,7 @@ def exec_query_file(
     raise_on_partial: bool = False,
     debug: bool = False,
     profile: bool = False,
+    parse_dynamic: bool = False,
 ) -> pd.DataFrame:
     """Run the KQL in a ``.kql`` file with ``exec_query``.
 
@@ -985,6 +1014,7 @@ def exec_query_file(
         raise_on_partial: As for ``exec_query``.
         debug: As for ``exec_query``.
         profile: As for ``exec_query``.
+        parse_dynamic: As for ``exec_query``.
 
     Returns:
         The DataFrame ``exec_query`` returns for the file's text (and ``append``).
@@ -1015,6 +1045,7 @@ def exec_query_file(
             raise_on_partial=raise_on_partial,
             debug=debug,
             profile=profile,
+            parse_dynamic=parse_dynamic,
         )
 
 
@@ -1171,6 +1202,7 @@ def exec_query_replace(
     raise_on_partial: bool = False,
     ignore_empty: bool = False,
     debug: bool = False,
+    parse_dynamic: bool = False,
 ) -> list[pd.DataFrame]:
     """Run a query once per set of text replacements and return one DataFrame per run.
 
@@ -1197,6 +1229,7 @@ def exec_query_replace(
         ignore_empty: If true, empty ``values`` lists (no runs) are accepted: no query is run and
             an empty list is returned. Default false: they raise.
         debug: As for ``exec_query``.
+        parse_dynamic: As for ``exec_query``.
 
     Returns:
         A list of DataFrames, one per run in the order of the values, each as ``exec_query``
@@ -1230,6 +1263,7 @@ def exec_query_replace(
         kql = _append_kql(kql, append)
         _check_kql(kql)
         _check_bool("ignore_empty", ignore_empty)
+        _check_bool("parse_dynamic", parse_dynamic)
         runs = _replacement_runs(replace, values, ignore_empty=ignore_empty)
         if not runs:  # exec_query checks these per run, and there is none
             _check_run_args(timespan, target, timeout, cache, raise_on_partial, debug, False)
@@ -1246,6 +1280,7 @@ def exec_query_replace(
                 cache=cache,
                 raise_on_partial=raise_on_partial,
                 debug=debug,
+                parse_dynamic=parse_dynamic,
             )
             for mapping in runs
         ]
@@ -1266,6 +1301,7 @@ def exec_query_file_replace(
     raise_on_partial: bool = False,
     ignore_empty: bool = False,
     debug: bool = False,
+    parse_dynamic: bool = False,
 ) -> list[pd.DataFrame]:
     """Run the KQL in a ``.kql`` file with ``exec_query_replace``.
 
@@ -1286,6 +1322,7 @@ def exec_query_file_replace(
         raise_on_partial: As for ``exec_query``.
         ignore_empty: As for ``exec_query_replace``.
         debug: As for ``exec_query``.
+        parse_dynamic: As for ``exec_query``.
 
     Returns:
         The list of DataFrames ``exec_query_replace`` returns for the file's text.
@@ -1317,4 +1354,5 @@ def exec_query_file_replace(
             raise_on_partial=raise_on_partial,
             ignore_empty=ignore_empty,
             debug=debug,
+            parse_dynamic=parse_dynamic,
         )

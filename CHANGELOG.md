@@ -6,6 +6,9 @@
 
 - `exec_query_file_replace(path, replace, values, ...)` runs the KQL in a `.kql` file with
   `exec_query_replace`, one DataFrame per set of replacements.
+- `exec_query`, `exec_query_file`, `exec_query_replace`, `exec_query_file_replace` and
+  `exec_batch_query` take `parse_dynamic=False`; when true, JSON text in `dynamic` columns is
+  parsed with `json.loads`.
 
 ## 17.0.0 - 2026-12-14
 
