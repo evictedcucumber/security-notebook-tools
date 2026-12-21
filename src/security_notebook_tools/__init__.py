@@ -32,7 +32,7 @@ from ._query import (
 from ._render import render_dataframe, render_dataframes
 from ._transpose import transpose_dataframe
 
-__version__ = "17.0.0"
+__version__ = "17.1.0"
 
 show_row_counts()
 del show_row_counts

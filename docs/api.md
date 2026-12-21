@@ -110,5 +110,5 @@ instead (see `help(exec_query)`).
 ```python
 import security_notebook_tools
 
-security_notebook_tools.__version__  # "17.0.0"
+security_notebook_tools.__version__  # "17.1.0"
 ```
