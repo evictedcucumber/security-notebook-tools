@@ -69,6 +69,12 @@ def test_names_rejects_non_string_or_empty_items(value):
         _names(value, "merge_on")
 
 
+@pytest.mark.parametrize("value", [5, None, True])
+def test_names_rejects_a_value_that_is_not_iterable(value):
+    with pytest.raises(ConfigurationError, match="merge_on must be a column name or a list"):
+        _names(value, "merge_on")
+
+
 def test_names_rejects_a_repeated_name():
     with pytest.raises(ConfigurationError, match=r"must not repeat a column, got \['a', 'a'\]"):
         _names(["a", "a"], "merge_on")

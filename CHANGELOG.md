@@ -13,6 +13,11 @@
   commit and tests and build before a push. The dev shell provides both tools.
 - Internal clean-up of the source, and more tests.
 
+### Fixed
+
+- `merge_dataframe` and `exec_batch_query` raise `ConfigurationError` instead of `TypeError` when
+  `merge_on` or `agg_column` is not a name or a list of names, such as a number.
+
 ### Docs
 
 - `docs/api.md` describes every function in full: arguments, return value, errors and examples.

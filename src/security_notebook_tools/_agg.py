@@ -50,7 +50,12 @@ def _check_agg_func(agg_func: Any, expected: str) -> None:
 
 
 def _names(value: str | Sequence[str], label: str) -> list[str]:
-    items = [value] if isinstance(value, str) else list(value)
+    try:
+        items = [value] if isinstance(value, str) else list(value)
+    except TypeError:
+        raise ConfigurationError(
+            f"{label} must be a column name or a list of names, got {value!r}."
+        ) from None
     if not items:
         raise ConfigurationError(f"{label} must not be empty.")
     for item in items:

@@ -1240,6 +1240,8 @@ def test_batch_agg_logs(two_days, caplog):
         ({"agg_func": "sum"}, "needs merge_on"),
         ({"merge_on": [], "agg_column": "n"}, "merge_on must not be empty"),
         ({"merge_on": "User", "agg_column": []}, "agg_column must not be empty"),
+        ({"merge_on": 5, "agg_column": "n"}, "merge_on must be a column name"),
+        ({"merge_on": "User", "agg_column": 5}, "agg_column must be a column name"),
         ({"merge_on": "", "agg_column": "n"}, "non-empty column names"),
         ({"merge_on": "User", "agg_column": ["n", 3]}, "non-empty column names"),
         ({"merge_on": ["User", "User"], "agg_column": "n"}, "repeat"),

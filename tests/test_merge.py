@@ -253,6 +253,14 @@ def test_empty_df_raises_by_default(empty):
         merge_dataframe(empty, "K", "V", ignore_empty=False)
 
 
+def test_column_arguments_that_are_not_names_raise():
+    df = pd.DataFrame({"K": ["a"], "V": [1]})
+    with pytest.raises(ConfigurationError, match="merge_on must be a column name"):
+        merge_dataframe(df, 5, "V")
+    with pytest.raises(ConfigurationError, match="agg_column must be a column name"):
+        merge_dataframe(df, "K", 5)
+
+
 def test_ignore_empty_still_validates_other_arguments():
     with pytest.raises(ConfigurationError, match="both merge_on and agg_column"):
         merge_dataframe([], "K", "K", ignore_empty=True)
