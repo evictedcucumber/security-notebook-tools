@@ -361,3 +361,45 @@ def test_public_call_logs_base_exceptions_as_interrupts_not_bugs(caplog, exc):
     message = warnings[0].getMessage()
     assert message.startswith("thing: interrupted after") and type(exc).__name__ in message
     assert "report" not in message and "bug" not in message
+
+
+_BATCH_LET = (
+    'let BatchStart = datetime("2026-01-01T00:00:00.000000Z"); '
+    'let BatchEnd = datetime("2026-01-02T00:00:00.000000Z");\n'
+)
+
+
+def test_kql_query_error_shifts_a_batch_position_up_a_line():
+    error = KqlError("syntax", "bad [line:position=3:4] x", 3, 4)
+    result = kql_query_error("p", error, [], _BATCH_LET + "T\nab cd")
+    assert str(result) == "p: KQL syntax error at line 2, column 4: bad [line:position=2:4] x"
+    assert result.__notes__ == ["2 | ab cd\n  |    ^"]
+
+
+def test_kql_query_error_rewrites_the_bracketed_position_form():
+    error = KqlError("syntax", "bad on line [2,4]", 2, 4)
+    result = kql_query_error("p", error, ["C1"], _BATCH_LET + "T\nab cd")
+    assert str(result) == (
+        "p: KQL syntax error at line 1, column 4: bad on line [1,4] (service error code: C1)"
+    )
+    assert not hasattr(result, "__notes__")  # column 4 is past "T"
+
+
+def test_kql_query_error_in_the_batch_line_has_no_position():
+    error = KqlError("syntax", "bad on line [1,4]", 1, 4)
+    result = kql_query_error("p", error, [], _BATCH_LET + "T\nab cd")
+    assert str(result) == "p: KQL syntax error: bad on line [1,4]"
+    assert not hasattr(result, "__notes__")
+
+
+def test_kql_query_error_without_a_batch_prefix_keeps_the_position_and_adds_a_caret():
+    error = KqlError("syntax", "bad on line [2,4]", 2, 4)
+    result = kql_query_error("p", error, [], "T\nab cd")
+    assert str(result) == "p: KQL syntax error at line 2, column 4: bad on line [2,4]"
+    assert result.__notes__ == ["2 | ab cd\n  |    ^"]
+
+
+def test_kql_query_error_without_a_position_has_no_where_or_excerpt():
+    result = kql_query_error("p", KqlError("semantic", "bad", None, None), [], "T")
+    assert str(result) == "p: KQL semantic error: bad"
+    assert not hasattr(result, "__notes__")

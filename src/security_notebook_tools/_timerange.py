@@ -19,6 +19,7 @@ logger = logging.getLogger("security_notebook_tools.timerange")
 Timespan = timedelta | tuple[datetime, datetime] | tuple[datetime, timedelta]
 DEFAULT_TIMESPAN = timedelta(days=1)
 
+_LET = re.compile(r"\blet\s+(\w+)\s*=\s*([^;]*)", re.IGNORECASE)
 _FILTER_START = re.compile(r"\b(?:where|filter)\b", re.IGNORECASE)
 _TIME_REF = re.compile(
     r"\b(?:TimeGenerated|Timestamp)\b"
@@ -75,9 +76,6 @@ def validate_window_args(start: object, end: object, interval: object) -> None:
         raise ConfigurationError(f"interval must be a timedelta, got {type(interval).__name__}.")
 
 
-_LET = re.compile(r"\blet\s+(\w+)\s*=\s*([^;]*)", re.IGNORECASE)
-
-
 def has_time_filter(kql: str) -> bool:
     """True if a ``where``/``filter`` clause references a time column, function or ``let`` var.
 
@@ -124,5 +122,4 @@ def timespan_start(timespan: Timespan | None, now: datetime) -> datetime | None:
         return None
     if isinstance(timespan, timedelta):
         return now - timespan
-    start = timespan[0]
-    return start.replace(tzinfo=UTC) if start.tzinfo is None else start
+    return _as_utc(timespan[0])

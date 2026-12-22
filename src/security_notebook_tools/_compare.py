@@ -6,7 +6,7 @@ import html
 import logging
 import math
 import statistics
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple
 
 import pandas as pd
@@ -17,17 +17,8 @@ from ._exceptions import ConfigurationError
 from ._format import _TABLE_STYLES
 from ._log import dependency_call
 from ._profile import PROFILE_ATTR, total_profile
-from ._profile_render import (
-    INPUT,
-    SHARDS,
-    USAGE,
-    Stats,
-    fmt_bytes,
-    fmt_count,
-    fmt_seconds,
-    ratio,
-)
-from ._query import _check_bool
+from ._profile_render import FORMATS, HIGHER, METRICS, NEUTRAL, Metric, Stats
+from ._util import _check_bool
 
 logger = logging.getLogger("security_notebook_tools.compare")
 
@@ -36,102 +27,8 @@ VS_BEST = "vs best"
 BETTER_COLOR = "#2e7d32"
 WORSE_COLOR = "#c62828"
 
-_FORMATS: dict[str, Callable[[float], str]] = {
-    "seconds": fmt_seconds,
-    "bytes": fmt_bytes,
-    "count": fmt_count,
-    "percent": "{:.1f}%".format,
-}
-_LOWER, _HIGHER, _NEUTRAL = -1, 1, 0
 _WEIGHTS = {"Time": 2, "CPU": 2, "Data scanned": 1, "Memory": 1, "Network": 1, "Cache": 0}
-
-
-class _Metric(NamedTuple):
-    section: str
-    name: str
-    unit: str
-    direction: int
-    get: Callable[[Stats], float | None] | None  # None: not read from a profile
-
-
-def _number(key: str) -> Callable[[Stats], float | None]:
-    return lambda s: s.number(key)
-
-
-def _seconds(key: str) -> Callable[[Stats], float | None]:
-    return lambda s: s.seconds(key)
-
-
-def _share(hit: str, total: str) -> Callable[[Stats], float | None]:
-    def get(stats: Stats) -> float | None:
-        a, b = stats.number(hit), stats.number(total)
-        return None if a is None or not b else a / b * 100
-
-    return get
-
-
-def _hit_ratio(prefix: str) -> Callable[[Stats], float | None]:
-    return lambda s: ratio(s.number(prefix + "hitbytes"), s.number(prefix + "missbytes"))
-
-
-def _shape(index: int) -> Callable[[Stats], float | None]:
-    return lambda s: None if s.shape is None else float(s.shape[index])
-
-
-_METRICS = [
-    _Metric("Time", "Wall time (client)", "seconds", _LOWER, _number("clientelapsedseconds")),
-    _Metric("Time", "Execution time (service)", "seconds", _LOWER, _seconds("executiontime")),
-    _Metric("CPU", "Total", "seconds", _LOWER, _seconds(USAGE + "cpu.totalcpu")),
-    _Metric("CPU", "User", "seconds", _LOWER, _seconds(USAGE + "cpu.user")),
-    _Metric("CPU", "Kernel", "seconds", _LOWER, _seconds(USAGE + "cpu.kernel")),
-    _Metric("Memory", "Peak per node", "bytes", _LOWER, _number(USAGE + "memory.peakpernode")),
-    _Metric("Data scanned", "Rows scanned", "count", _LOWER, _number(INPUT + "rows.scanned")),
-    _Metric("Data scanned", "Extents scanned", "count", _LOWER, _number(INPUT + "extents.scanned")),
-    _Metric(
-        "Data scanned", "Rowstore rows", "count", _LOWER, _number(INPUT + "rowstores.scannedrows")
-    ),
-    _Metric(
-        "Data scanned",
-        "Rowstore size",
-        "bytes",
-        _LOWER,
-        _number(INPUT + "rowstores.scannedvaluessize"),
-    ),
-    _Metric(
-        "Cache",
-        "Memory cache hit",
-        "percent",
-        _HIGHER,
-        _share(USAGE + "cache.memory.hits", USAGE + "cache.memory.total"),
-    ),
-    _Metric(
-        "Cache",
-        "Disk cache hit",
-        "percent",
-        _HIGHER,
-        _share(USAGE + "cache.disk.hits", USAGE + "cache.disk.total"),
-    ),
-    _Metric("Cache", "Hot shard hit", "percent", _HIGHER, _hit_ratio(SHARDS + "hot.")),
-    _Metric("Cache", "Cold shard hit", "percent", _HIGHER, _hit_ratio(SHARDS + "cold.")),
-    _Metric("Cache", "Bypass", "bytes", _LOWER, _number(SHARDS + "bypassbytes")),
-    _Metric(
-        "Network",
-        "Inter-cluster",
-        "bytes",
-        _LOWER,
-        _number(USAGE + "network.interclustertotalbytes"),
-    ),
-    _Metric(
-        "Network",
-        "Cross-cluster",
-        "bytes",
-        _LOWER,
-        _number(USAGE + "network.crossclustertotalbytes"),
-    ),
-    _Metric("Result", "Rows returned", "count", _NEUTRAL, _shape(0)),
-    _Metric("Result", "Columns returned", "count", _NEUTRAL, _shape(1)),
-]
-_RUNS = _Metric("Result", "Runs", "count", _NEUTRAL, None)
+_RUNS = Metric("Result", "Runs", "count", NEUTRAL, None)
 
 
 def _stats(frame: pd.DataFrame) -> Stats:
@@ -141,18 +38,22 @@ def _stats(frame: pd.DataFrame) -> Stats:
         profile = {
             k: v for k, v in total_profile(profile, 0).items() if k != "client_elapsed_seconds"
         }
-    return Stats(profile, (frame.shape[0], frame.shape[1]))
+    return Stats(profile, frame.shape)
 
 
-def _best(metric: _Metric, medians: list[float]) -> float:
+def _best_of(metric: Metric, values: Iterable[float]) -> float:
+    return max(values) if metric.direction == HIGHER else min(values)
+
+
+def _best(metric: Metric, medians: list[float]) -> float:
     """The best median of a row; NaN for a neutral row or fewer than two values."""
     values = [m for m in medians if not pd.isna(m)]
-    if metric.direction == _NEUTRAL or len(values) < 2:
+    if metric.direction == NEUTRAL or len(values) < 2:
         return float("nan")
-    return max(values) if metric.direction == _HIGHER else min(values)
+    return _best_of(metric, values)
 
 
-def _change(metric: _Metric, base: float, value: float) -> float:
+def _change(metric: Metric, base: float, value: float) -> float:
     """Percentage points for percent metrics, else the relative change in percent."""
     if pd.isna(base) or pd.isna(value):
         return float("nan")
@@ -163,7 +64,7 @@ def _change(metric: _Metric, base: float, value: float) -> float:
     return (value - base) / base * 100
 
 
-def _spread(metric: _Metric, values: list[float]) -> float:
+def _spread(metric: Metric, values: list[float]) -> float:
     """Max minus min of the runs: percentage points, else percent of the median."""
     if len(values) < 2:
         return float("nan")
@@ -182,12 +83,14 @@ _Ranges = list[list[_Range]]
 
 def _build(
     queries: list[list[pd.DataFrame]], labels: list[str]
-) -> tuple[pd.DataFrame, list[_Metric], _Ranges]:
+) -> tuple[pd.DataFrame, list[Metric], _Ranges]:
     """The numeric frame, the metrics of its rows and each row's per-query (min, max) runs."""
     stats = [[_stats(f) for f in runs] for runs in queries]
     metrics, rows, ranges = [], [], []
     candidates = [
-        (m, [[v for s in runs if (v := m.get(s)) is not None] for runs in stats]) for m in _METRICS
+        (m, [[v for s in runs if (v := m.get(s)) is not None] for runs in stats])
+        for m in METRICS
+        if m.get
     ]
     if any(len(runs) > 1 for runs in queries):
         candidates.append((_RUNS, [[float(len(runs))] for runs in queries]))
@@ -232,15 +135,15 @@ def _overlap(a: _Range, b: _Range) -> bool:
     return a is not None and b is not None and not (a[1] < b[0] or b[1] < a[0])
 
 
-def _styles(data: pd.DataFrame, metrics: list[_Metric], ranges: _Ranges) -> pd.DataFrame:
+def _styles(data: pd.DataFrame, metrics: list[Metric], ranges: _Ranges) -> pd.DataFrame:
     """CSS per cell: bold best values, green clear winners, red changes outside the noise."""
     css = pd.DataFrame("", index=data.index, columns=data.columns)
     labels = list(dict.fromkeys(c[0] for c in data.columns))
     for position, metric in enumerate(metrics):
-        if metric.direction == _NEUTRAL:
+        if metric.direction == NEUTRAL:
             continue
         values = data.iloc[position].xs("Value", level=1).dropna()
-        best = values.max() if metric.direction == _HIGHER else values.min()
+        best = _best_of(metric, values)
         winners = [labels.index(q) for q in values.index[values == best]]
         if values.nunique() > 1:
             for query in values.index[values == best]:
@@ -299,15 +202,15 @@ def _join(names: list[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _beats(metric: _Metric, ranges: list[_Range], medians: list[float], q: int, r: int) -> bool:
+def _beats(metric: Metric, ranges: list[_Range], medians: list[float], q: int, r: int) -> bool:
     """Whether query q clearly beats r: a strictly better median outside the noise."""
     if pd.isna(medians[q]) or pd.isna(medians[r]) or _overlap(ranges[q], ranges[r]):
         return False
-    return medians[q] > medians[r] if metric.direction == _HIGHER else medians[q] < medians[r]
+    return medians[q] > medians[r] if metric.direction == HIGHER else medians[q] < medians[r]
 
 
 def _winner_detail(
-    rows: list[int], metrics: list[_Metric], ranges: _Ranges, medians: list[list[float]], q: int
+    rows: list[int], metrics: list[Metric], ranges: _Ranges, medians: list[list[float]], q: int
 ) -> str:
     """The rows where q has the best median and clearly beats the runner-up, with the change."""
     parts = []
@@ -316,7 +219,7 @@ def _winner_detail(
         others = [k for k in range(len(row)) if k != q and not pd.isna(row[k])]
         if pd.isna(row[q]) or not others:
             continue
-        pick = max if metric.direction == _HIGHER else min
+        pick = max if metric.direction == HIGHER else min
         runner_up = pick(others, key=lambda k, row=row: row[k])
         if _beats(metric, ranges[i], row, q, runner_up):
             change = _format_change(metric.unit)(_change(metric, row[runner_up], row[q]))
@@ -326,7 +229,7 @@ def _winner_detail(
 
 def _category(
     rows: list[int],
-    metrics: list[_Metric],
+    metrics: list[Metric],
     ranges: _Ranges,
     medians: list[list[float]],
     labels: list[str],
@@ -380,7 +283,7 @@ def _overall(winners: dict[str, int | None], labels: list[str]) -> str:
 
 def _summarize(
     data: pd.DataFrame,
-    metrics: list[_Metric],
+    metrics: list[Metric],
     ranges: _Ranges,
     labels: list[str],
     single_runs: list[str],
@@ -389,7 +292,7 @@ def _summarize(
     medians = data.xs("Value", axis=1, level=1)[labels].to_numpy().tolist()
     sections: dict[str, list[int]] = {}
     for i, metric in enumerate(metrics):
-        if metric.direction != _NEUTRAL:
+        if metric.direction != NEUTRAL:
             sections.setdefault(metric.section, []).append(i)
     results = {s: _category(rows, metrics, ranges, medians, labels) for s, rows in sections.items()}
     winners = {s: winner for s, (winner, _) in results.items()}
@@ -413,7 +316,7 @@ def _summarize(
 
 def _style(
     data: pd.DataFrame,
-    metrics: list[_Metric],
+    metrics: list[Metric],
     ranges: _Ranges,
     caption: str,
     summary: _Summary | None = None,
@@ -428,7 +331,7 @@ def _style(
         for (section, name), metric in zip(data.index, metrics, strict=True):
             row = [(section, name)]
             styler = (
-                styler.format(_FORMATS[metric.unit], subset=(row, value_columns), na_rep="")
+                styler.format(FORMATS[metric.unit], subset=(row, value_columns), na_rep="")
                 .format(_format_spread(metric.unit), subset=(row, spread_columns), na_rep="")
                 .format(_format_change(metric.unit), subset=(row, change_columns), na_rep="")
             )
@@ -511,42 +414,9 @@ def compare_performance(
 ) -> Styler:
     """Compare the query-performance statistics of two or more queries side by side.
 
-    Run each query with ``profile=True`` first, or with ``exec_query_runs`` for several runs. Each
-    argument is one query: a DataFrame (one run) or a list of DataFrames (several runs). The table
-    has one row per metric and a "Value" column per query (the median over its runs). "vs best" is
-    the change from the best query in that row, red only when the run ranges do not overlap. In a
-    notebook a short analysis names the best query per category and overall.
-
-    Args:
-        *queries: Two or more queries. Each is a DataFrame or a non-empty list or tuple of
-            DataFrames from ``exec_query``, ``exec_query_file``, ``exec_query_runs`` or
-            ``exec_batch_query`` called with ``profile=True``.
-        labels: Optional column names, one non-empty, distinct string per query in argument
-            order. Default "Query 1" ... "Query N".
-        ignore_empty: If true, an argument that is an empty list or tuple is dropped with its
-            label (``labels`` still has one per argument), and if fewer than two queries remain
-            an empty Styler is returned instead of raising. Default false: they raise.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Returns:
-        A pandas ``Styler``; its ``.data`` is the numeric DataFrame with a (Section, Metric) row
-        index and (Label, Value / Spread / vs best) columns. It is empty if ``ignore_empty`` is
-        true and fewer than two queries remain.
-
-    Raises:
-        ConfigurationError: fewer than two queries, an argument that is neither a DataFrame nor a
-            list of them, an empty list, a frame without a profile (run it with
-            ``profile=True``; the message names the argument and run), ``labels`` that are not a
-            sequence of non-empty distinct strings or do not match the number of queries, or
-            ``debug`` or ``ignore_empty`` is not a bool. (With ``ignore_empty``, an empty list is
-            not an error.) It is also a ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import compare_performance, exec_query_runs
-        >>> a = exec_query_runs("SigninLogs | take 100", 5)
-        >>> b = exec_query_runs("SigninLogs | where ResultType == 0 | take 100", 5)
-        >>> compare_performance(a, b, labels=["all", "success"])
+    Run each query with ``profile=True`` first. In a notebook a short analysis names the best
+    query per category and overall.
+    See docs/api.md for the arguments, return value and errors.
     """
     with public_call(logger, "compare_performance", debug=debug, queries=len(queries)) as call:
         _check_bool("debug", debug)

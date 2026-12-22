@@ -1,11 +1,13 @@
 import re
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from security_notebook_tools import display_dataframe, pivot_dataframe
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import KQL_TYPES_ATTR, PIVOT_TOTALS_ATTR
+from security_notebook_tools._pivot import _nullable_ints, _with_nulls
 
 
 @pytest.fixture
@@ -319,3 +321,74 @@ def test_unused_repeated_column_is_fine():
 def test_none_kql_types_attr_is_tolerated(df):
     df.attrs[KQL_TYPES_ATTR] = None
     assert _rows(pivot_dataframe(df, "User", "App")) == [["a", 2, 1], ["b", 2, 0], [None, 0, 1]]
+
+
+def test_empty_pivot_total_dtypes(df):
+    empty = df.iloc[0:0]
+    counted = pivot_dataframe(empty, "User", "Result", totals=True)
+    assert counted["Total"].dtype == "int64"
+    summed = pivot_dataframe(empty, "User", "Result", "Bytes", totals=True)
+    assert summed["Total"].dtype == "float64"
+    several = pivot_dataframe(empty, "User", "Result", ["Bytes", "App"], totals=True)
+    assert list(several.columns) == ["User", "Bytes_Total", "App_Total"]
+    assert several.dtypes.iloc[1:].eq("float64").all()
+
+
+def test_empty_pivot_totals_metadata_has_no_row(df):
+    out = pivot_dataframe(df.iloc[0:0], "User", "Result", totals=True)
+    assert out.attrs[PIVOT_TOTALS_ATTR]["row"] is None
+
+
+@pytest.mark.parametrize(
+    ("series", "fill_value", "dtype"),
+    [
+        (pd.Series([1, 2], dtype="int64"), None, "Int64"),
+        (pd.Series([1, 2], dtype="uint8"), 0, "Int64"),
+        (pd.Series([1, 2], dtype="int64"), 0.5, "int64"),
+        (pd.Series([1, 2], dtype="int64"), True, "int64"),
+        (pd.Series([1.0, 2.0]), None, "float64"),
+        (pd.Series([True, False]), None, "bool"),
+    ],
+)
+def test_nullable_ints(series, fill_value, dtype):
+    assert _nullable_ints(series, fill_value).dtype == dtype
+
+
+def test_nullable_ints_leaves_other_dtypes_alone():
+    strings = pd.Series(["a", "b"])
+    assert _nullable_ints(strings, None).dtype == strings.dtype
+
+
+@pytest.mark.parametrize(
+    ("dtype", "expected"),
+    [
+        (np.dtype("int8"), "Int8"),
+        (np.dtype("int64"), "Int64"),
+        (np.dtype("uint8"), "UInt8"),
+        (np.dtype("uint32"), "UInt32"),
+        (np.dtype("bool"), "boolean"),
+        (np.dtype("float64"), np.dtype("float64")),
+        (np.dtype("object"), np.dtype("object")),
+        (pd.Int64Dtype(), pd.Int64Dtype()),
+        (pd.BooleanDtype(), pd.BooleanDtype()),
+    ],
+)
+def test_with_nulls(dtype, expected):
+    assert _with_nulls(dtype) == expected
+
+
+def test_totals_keep_uint_and_bool_index_dtypes():
+    df = pd.DataFrame(
+        {
+            "i": ["a", "b"],
+            "u": pd.Series([1, 2], dtype="uint8"),
+            "f": [True, False],
+            "c": ["x", "y"],
+        }
+    )
+    out = pivot_dataframe(df, ["i", "u", "f"], "c", totals=True)
+    assert out["u"].dtype == "UInt8"
+    assert out["f"].dtype == "boolean"
+    assert out["u"].tolist()[:2] == [1, 2]
+    assert pd.isna(out["u"].iloc[-1])
+    assert pd.isna(out["f"].iloc[-1])

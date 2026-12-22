@@ -1025,7 +1025,7 @@ def test_other_bad_requests_keep_the_hints_and_the_chain(client):
 
 
 def test_largest_allowed_timeout_does_not_overflow_the_deadline_wait(client):
-    from security_notebook_tools import _query
+    from security_notebook_tools import _util
 
     client._mock.query_workspace.return_value = LogsQueryResult(tables=[_table()])
-    assert len(client.query("T", server_timeout=_query.MAX_TIMEOUT)) == 2
+    assert len(client.query("T", server_timeout=_util.MAX_TIMEOUT)) == 2

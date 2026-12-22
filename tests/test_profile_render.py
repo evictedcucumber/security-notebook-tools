@@ -223,10 +223,22 @@ def test_batch_text_on_stderr(plain, capsys):
     assert "2026-01-01 → 2026-01-02" in err
 
 
+class _Html:
+    def __init__(self, data):
+        self.data = data
+
+    def _repr_html_(self):
+        return self.data
+
+
+def _ipython_display(display):
+    return SimpleNamespace(display=display, HTML=_Html)
+
+
 def test_ipython_displays_summary_and_details(monkeypatch):
     monkeypatch.setattr(render, "_in_ipython", lambda: True)
     display = mock.Mock()
-    monkeypatch.setitem(sys.modules, "IPython.display", SimpleNamespace(display=display))
+    monkeypatch.setitem(sys.modules, "IPython.display", _ipython_display(display))
     show_profile(profile_dict(SENTINEL, 1), (1, 1))
     assert display.call_count == 2
     assert "Query profile" in display.call_args_list[0].args[0].to_html()
@@ -236,7 +248,7 @@ def test_ipython_displays_summary_and_details(monkeypatch):
 def test_ipython_batch_displays_totals_and_windows(monkeypatch):
     monkeypatch.setattr(render, "_in_ipython", lambda: True)
     display = mock.Mock()
-    monkeypatch.setitem(sys.modules, "IPython.display", SimpleNamespace(display=display))
+    monkeypatch.setitem(sys.modules, "IPython.display", _ipython_display(display))
     show_batch_profile([_window(1, 2.0)], {"windows": 1, "client_elapsed_seconds": 1}, None)
     assert display.call_count == 2
     assert "Windows" in display.call_args_list[1].args[0].to_html()
@@ -245,7 +257,7 @@ def test_ipython_batch_displays_totals_and_windows(monkeypatch):
 def test_show_never_raises(monkeypatch):
     monkeypatch.setattr(render, "_in_ipython", lambda: True)
     monkeypatch.setitem(
-        sys.modules, "IPython.display", SimpleNamespace(display=mock.Mock(side_effect=OSError))
+        sys.modules, "IPython.display", _ipython_display(mock.Mock(side_effect=OSError))
     )
     show_profile(profile_dict(SENTINEL, 1))
     show_batch_profile([_window(1, 2.0)], {"windows": 1}, None)
@@ -255,7 +267,7 @@ def test_show_never_raises(monkeypatch):
 def test_show_logs_a_warning_when_it_fails(monkeypatch, caplog):
     monkeypatch.setattr(render, "_in_ipython", lambda: True)
     monkeypatch.setitem(
-        sys.modules, "IPython.display", SimpleNamespace(display=mock.Mock(side_effect=OSError("x")))
+        sys.modules, "IPython.display", _ipython_display(mock.Mock(side_effect=OSError("x")))
     )
     show_profile(profile_dict(SENTINEL, 1))
     show_batch_profile([_window(1, 2.0)], {"windows": 1}, None)
@@ -285,7 +297,7 @@ def test_ipython_batch_with_no_windows_shows_the_empty_table(monkeypatch, caplog
 def _batch_display(monkeypatch, windows):
     monkeypatch.setattr(render, "_in_ipython", lambda: True)
     display = mock.Mock()
-    monkeypatch.setitem(sys.modules, "IPython.display", SimpleNamespace(display=display))
+    monkeypatch.setitem(sys.modules, "IPython.display", _ipython_display(display))
     show_batch_profile(windows, {"windows": len(windows), "client_elapsed_seconds": 1}, None)
     return display
 

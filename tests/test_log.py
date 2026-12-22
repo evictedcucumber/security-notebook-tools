@@ -991,3 +991,24 @@ def test_redact_masks_single_case_opaque_tokens(token):
 )
 def test_redact_keeps_long_words_without_digits_or_with_separators(text):
     assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a 'b", "a '…"),  # unclosed: the rest is cut off
+        ("'abc\\", "'…"),  # a trailing escape runs past the end
+        ('say "a\\"b" z', 'say "…" z'),  # an escaped quote does not close
+        ("b'x' r\"y\"", "'…' \"…\""),  # one prefix letter is part of the literal
+        ("rb'x'", "'…'"),  # two prefix letters
+        ("@'x'", "'…'"),
+        ("rrb'x'", "rrb'x'"),  # three letters: a word, so the quote is an apostrophe
+        ("xb'x'", "xb'x'"),
+        ("it doesn't 'x'", "it doesn't '…'"),
+        ("'a'b c' d", "'…' d"),  # a quote followed by a word character does not close
+        ("'a''b'", "'…''…'"),
+        ("`q` t", "`…` t"),
+    ],
+)
+def test_strip_quoted_exact_output(text, expected):
+    assert _log._strip_quoted(text) == expected

@@ -28,8 +28,7 @@ from pandas.io.formats.style import Styler
 from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._log import dependency_call
-from ._profile import _in_ipython
-from ._util import warn_user
+from ._util import _in_ipython, warn_user
 
 logger = logging.getLogger("security_notebook_tools.format")
 
@@ -213,10 +212,10 @@ def _cell_formatter(kql_type: str) -> Callable[[Any], str]:
 
 
 def _pivot_totals(df: pd.DataFrame, view: pd.DataFrame) -> tuple[list[Any], Any]:
-    """Return the total columns and row label that ``pivot_totals`` records and ``view`` still has.
+    """Return the total columns and row that ``pivot_totals`` records and ``view`` still has.
 
     The row must be in ``view`` once with ``"Total"`` in its ``label_column``, so a stale label
-    (after ``reset_index``) is ignored; it is ``None`` otherwise.
+    (after ``reset_index``) is ignored.
     """
     meta = df.attrs.get(PIVOT_TOTALS_ATTR)
     if not isinstance(meta, dict):
@@ -255,6 +254,11 @@ def _check_display_args(df: Any, max_rows: Any, debug: Any) -> None:
     if not isinstance(debug, bool):
         raise ConfigurationError(f"debug must be a bool, got {debug!r}.")
     _check_row_limit("max_rows", max_rows)
+
+
+def _check_title(title: Any, requirement: str) -> None:
+    if title is not None and not isinstance(title, str):
+        raise ConfigurationError(f"{requirement}, got {type(title).__name__}.")
 
 
 def _display(name: str, item: Any) -> None:
@@ -301,9 +305,9 @@ def _style_dataframe(
         view = df.tail(max_rows) if from_end else df.head(max_rows)
     recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
 
-    kql_types: list[str] = []
-    for position, name in enumerate(view.columns):
-        kql_types.append(_kql_type(view, position, name, recorded))
+    kql_types = [
+        _kql_type(view, position, name, recorded) for position, name in enumerate(view.columns)
+    ]
 
     with dependency_call(
         logger, "pandas Styler", level=log_level, rows=len(view), columns=len(view.columns)
@@ -375,66 +379,21 @@ def display_dataframe(
 ) -> None:
     """Show a query result as a formatted table in the notebook cell's output.
 
-    The table is shown wherever the call is in the cell, so there is no need to wrap it in
-    ``display``; call it several times or in a loop to show several tables.
-
-    Values are shown the way Kusto returns them, by each column's KQL type: ``long`` and
-    ``int`` as integers (also when nulls made pandas store them as floats), ``real`` as the
-    shortest float that round-trips, ``bool`` as ``true``/``false``, ``datetime`` as ISO 8601
-    with ``Z`` for UTC, ``timespan`` as ``[d.]hh:mm:ss[.fffffff]`` and ``dynamic`` as
-    single-line JSON (a list stays a list, an object an object). Nulls are shown as empty
-    cells. The types come from ``df.attrs["kql_types"]``, which ``exec_query`` sets;
-    columns without a recorded type (for example ones you added) are typed from their dtype
-    and values. A caption above the table gives the row count.
-
-    Numbers have the integer part grouped in threes with spaces (``1 000 000.5``).
-
-    Text is left-aligned and numbers right-aligned; wide tables scroll horizontally.
-
-    The total row and columns of a ``pivot_dataframe`` result with ``totals=True`` are shown
-    bold and set off by a rule (and the row by a shaded background). They are found from
-    ``df.attrs["pivot_totals"]``, not by name, so an ordinary row or column that happens to be
-    called or contain ``"Total"`` is formatted like any other. The marking survives filtering and
-    sorting; the row is no longer marked once its index label changes (for example after
-    ``reset_index``) or it is cut off by ``max_rows``.
-
-    Args:
-        df: The DataFrame to show, usually the result of ``exec_query``. It is not
-            modified.
-        title: A heading shown above the table, like those of ``display_dataframe_by``. It
-            is HTML-escaped. Default none; ``""`` also shows no heading.
-        max_rows: Show at most this many rows (default 1000), with the caption giving the total;
-            ``None`` shows every row. Rendering very large tables can make a notebook slow:
-            pandas' cap of 262,144 cells (``styler.render.max_elements``) is lifted for the
-            table, so every cell is written to the page.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Raises:
-        ConfigurationError: ``df`` is not a DataFrame, ``title`` is not a string, ``debug`` is not
-            a bool, ``max_rows`` is not a positive integer or ``None``, or no IPython kernel (such
-            as a Jupyter notebook) is running. It is also a ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import display_dataframe, exec_query
-        >>> df = exec_query("SigninLogs | take 100")
-        >>> display_dataframe(df)
-        >>> display_dataframe(df, title="Recent sign-ins")
-        >>> display_dataframe(df, max_rows=None)  # every row
+    Values are shown the way Kusto returns them, by each column's KQL type. Needs a running IPython
+    kernel. See docs/api.md for the arguments and errors.
     """
     shape = getattr(df, "shape", None)
     with public_call(
         logger,
         "display_dataframe",
-        rejected=(ValueError, ConfigurationError),
+        rejected=(ValueError,),
         debug=debug,
         rows=shape[0] if shape else None,
         columns=shape[1] if shape else None,
         max_rows=max_rows,
     ) as call:
         _check_display_args(df, max_rows, debug)
-        if title is not None and not isinstance(title, str):
-            raise ConfigurationError(f"title must be a string, got {type(title).__name__}.")
+        _check_title(title, "title must be a string")
         styler = _style_dataframe(df, max_rows, hide_index=_has_default_index(df))
         call.update(shown_rows=len(styler.data))
         if title:
@@ -448,10 +407,10 @@ def display_dataframe(
 def frames_and_per_table(
     dfs: Any, *, ignore_empty: Any = False, **per_table: Any
 ) -> tuple[list[Any], dict[str, list[Any]]]:
-    """Check ``dfs`` is a list or tuple and each ``per_table`` value is None or one entry per frame.
+    """Check ``dfs`` is a list or tuple and each ``per_table`` value is None or one per frame.
 
-    Returns the frames as a list and each ``per_table`` value as a list (None becomes all None,
-    and so does an empty one when ``ignore_empty`` is true).
+    Returns the frames and each ``per_table`` value as lists (None, and an empty one when
+    ``ignore_empty`` is true, becomes all None).
     """
     if not isinstance(ignore_empty, bool):
         raise ConfigurationError(f"ignore_empty must be a bool, got {ignore_empty!r}.")
@@ -481,44 +440,20 @@ def display_dataframes(
 ) -> None:
     """Show each DataFrame of a list with ``display_dataframe``, in order.
 
-    Use it on the list ``exec_query_replace`` or ``exec_query_runs`` returns. Each frame is
-    shown as ``display_dataframe`` shows it; the arguments are checked before any is shown.
-
-    Args:
-        dfs: A list or tuple of DataFrames. An empty one shows nothing.
-        titles: One heading per frame, in the same order, each a string or None (no heading).
-            Default none: no headings.
-        max_rows: As for ``display_dataframe``, applied to every frame.
-        ignore_empty: If true, an empty ``titles`` list is accepted and treated as None (no
-            headings). Default false: it raises.
-        debug: As for ``display_dataframe``.
-
-    Raises:
-        ConfigurationError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with
-            one entry per frame (an empty one is allowed with ``ignore_empty``), ``ignore_empty``
-            is not a bool, ``display_dataframe`` raises it for a frame, or no IPython kernel
-            (such as a Jupyter notebook) is running. It is also a ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import display_dataframes, exec_query_replace
-        >>> users = ["alice@contoso.com", "bob@contoso.com"]
-        >>> frames = exec_query_replace("SigninLogs | where UserPrincipalName == 'U'", "U", users)
-        >>> display_dataframes(frames, titles=users)
+    The arguments are checked before any frame is shown. See docs/api.md for the arguments and
+    errors.
     """
     with public_call(
         logger,
         "display_dataframes",
-        rejected=(ValueError, ConfigurationError),
+        rejected=(ValueError,),
         debug=debug,
         frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
     ):
         frames, lists = frames_and_per_table(dfs, ignore_empty=ignore_empty, titles=titles)
         for df, title in zip(frames, lists["titles"], strict=True):
             _check_display_args(df, max_rows, debug)
-            if title is not None and not isinstance(title, str):
-                raise ConfigurationError(
-                    f"titles must hold strings or None, got {type(title).__name__}."
-                )
+            _check_title(title, "titles must hold strings or None")
         for df, title in zip(frames, lists["titles"], strict=True):
             display_dataframe(df, title=title, max_rows=max_rows, debug=debug)
 
@@ -526,7 +461,7 @@ def display_dataframes(
 class SplitTables:
     """The HTML of one or more headed tables, rendered by Jupyter as one cell output."""
 
-    def __init__(self, html_text: str, tables: int = 0) -> None:
+    def __init__(self, html_text: str, tables: int) -> None:
         """Hold the already escaped HTML of the headings and ``tables`` tables."""
         self._html = html_text
         self._tables = tables
@@ -559,6 +494,46 @@ def _shown_positions(names: list[Any], key: Any, columns: Any) -> list[int]:
     return [names.index(name) for name in _named_columns(names, "columns", columns)]
 
 
+def _sort_directions(ascending: Any, columns: int) -> bool | list[bool]:
+    """Return ``ascending`` if it is a bool, else it as a list with one bool per sort column."""
+    if isinstance(ascending, bool):
+        return ascending
+    try:
+        directions = list(ascending)
+    except TypeError:
+        directions = None
+    if (
+        directions is None
+        or len(directions) != columns
+        or not all(isinstance(d, bool) for d in directions)
+    ):
+        raise ConfigurationError(
+            f"ascending must be a bool or one bool per sort_by column, got {ascending!r}."
+        )
+    return directions
+
+
+def _group_rows(df: pd.DataFrame, key_position: int) -> dict[tuple[bool, bool, str], list[int]]:
+    """Row positions of ``df`` by the rendered value of its key column, in order of appearance."""
+    recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
+    key = df.columns[key_position]
+    render_cell = _cell_formatter(_kql_type(df, key_position, key, recorded))
+    groups: dict[tuple[bool, bool, str], list[int]] = {}
+    for row, value in enumerate(df.iloc[:, key_position]):
+        text = render_cell(value)
+        groups.setdefault((_is_null(value), text == "", text), []).append(row)
+    return groups
+
+
+def _sorted_rows(table: pd.DataFrame, sort_names: list[Any], ascending: Any) -> pd.DataFrame:
+    try:
+        return table.sort_values(sort_names, ascending=ascending, kind="stable")
+    except TypeError:
+        raise ConfigurationError(
+            f"sort_by {sort_names!r} has values that cannot be compared."
+        ) from None
+
+
 def display_dataframe_by(
     df: pd.DataFrame,
     key: Any,
@@ -573,55 +548,14 @@ def display_dataframe_by(
 ) -> None:
     """Show one headed, formatted table per distinct value of a column, in one cell output.
 
-    Each heading is the value, rendered like a cell of its KQL type. Each table holds that value's
-    rows without the ``key`` column, formatted as by ``display_dataframe``. Values appear in
-    order of first appearance, so a query's ``order by`` decides the order; row order is kept
-    unless ``sort_by`` is given. Rows with a null ``key`` are grouped under ``(null)`` and empty
-    strings under ``(empty)``, so no row is dropped; a value that is literally the text ``(null)``
-    or ``(empty)`` is a group of its own with the same heading. Headings are HTML-escaped. With
-    ``columns=[]`` each table has no columns, only its row count. A ``df`` with no rows shows
-    ``No rows.``. At most the first ``MAX_GROUPS`` (100) values are shown, with a warning.
-
-    Args:
-        df: The DataFrame to split, usually the result of ``exec_query``. It is not modified.
-        key: The column to split on.
-        columns: The column name(s) to show in each table, in this order; may include ``key``.
-            ``None`` (default) shows every column but ``key``.
-        sort_by: The column name(s) to sort each table's rows by, which need not be shown. Ties
-            keep their order and nulls go last. ``None`` (default) keeps the rows' order.
-        ascending: Sort ascending (default) or, if false, descending; or a list with one bool per
-            ``sort_by`` column.
-        head: Show only the first this many rows of each table, after sorting, with a caption
-            giving that table's total. ``None`` (default) shows up to ``max_rows``.
-        tail: As ``head``, but the last rows.
-        max_rows: Show at most this many rows per table (default 1000), with a caption giving that
-            table's total; ``None`` shows every row.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Raises:
-        ConfigurationError: ``df`` is not a DataFrame, ``key`` or a name in ``columns`` or
-            ``sort_by`` does not name exactly one column, a name in ``columns`` or ``sort_by`` is
-            repeated, the ``sort_by`` values cannot be compared, ``ascending`` is not a bool or
-            one bool per ``sort_by`` column, ``debug`` is not a bool, ``head``, ``tail`` or
-            ``max_rows`` is not a positive integer or ``None``, both ``head`` and ``tail`` are
-            given, or no IPython kernel (such as a Jupyter notebook) is running. It is also a
-            ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import display_dataframe_by, exec_query
-        >>> df = exec_query(
-        ...     "SigninLogs | summarize n = count() by ResultType, UserPrincipalName"
-        ... )
-        >>> display_dataframe_by(df, "ResultType")
-        >>> display_dataframe_by(df, "ResultType", columns=["UserPrincipalName"])
-        >>> display_dataframe_by(df, "ResultType", sort_by="n", ascending=False, head=10)
+    Null and empty keys are grouped under ``(null)`` and ``(empty)``, so no row is dropped. See
+    docs/api.md for the arguments and errors.
     """
     shape = getattr(df, "shape", None)
     with public_call(
         logger,
         "display_dataframe_by",
-        rejected=(ValueError, ConfigurationError),
+        rejected=(ValueError,),
         debug=debug,
         rows=shape[0] if shape else None,
         columns=shape[1] if shape else None,
@@ -643,28 +577,8 @@ def display_dataframe_by(
             raise ConfigurationError(f"key must name exactly one column of df, got {key!r}.")
         shown = _shown_positions(names, key, columns)
         sort_names = [] if sort_by is None else _named_columns(names, "sort_by", sort_by)
-        if not isinstance(ascending, bool):
-            try:
-                directions = list(ascending)
-            except TypeError:
-                directions = None
-            if (
-                directions is None
-                or len(directions) != len(sort_names)
-                or not all(isinstance(d, bool) for d in directions)
-            ):
-                raise ConfigurationError(
-                    f"ascending must be a bool or one bool per sort_by column, got {ascending!r}."
-                )
-            ascending = directions
-        key_position = names.index(key)
-        recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
-        render_cell = _cell_formatter(_kql_type(df, key_position, key, recorded))
-
-        groups: dict[tuple[bool, bool, str], list[int]] = {}
-        for row, value in enumerate(df.iloc[:, key_position]):
-            text = render_cell(value)
-            groups.setdefault((_is_null(value), text == "", text), []).append(row)
+        ascending = _sort_directions(ascending, len(sort_names))
+        groups = _group_rows(df, names.index(key))
 
         if len(groups) > MAX_GROUPS:
             warn_user(
@@ -678,12 +592,7 @@ def display_dataframe_by(
             heading = _NULL_HEADING if is_null else _EMPTY_HEADING if is_empty else text
             table = df.iloc[rows]
             if sort_names:
-                try:
-                    table = table.sort_values(sort_names, ascending=ascending, kind="stable")
-                except TypeError:
-                    raise ConfigurationError(
-                        f"sort_by {sort_names!r} has values that cannot be compared."
-                    ) from None
+                table = _sorted_rows(table, sort_names, ascending)
             styler = _style_dataframe(
                 table.iloc[:, shown],
                 limit,

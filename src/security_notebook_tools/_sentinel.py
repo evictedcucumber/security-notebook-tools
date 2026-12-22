@@ -9,10 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import socket
-import threading
 import time
 import warnings
-from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -68,7 +66,6 @@ from ._log import (
     dependency_call,
     describe_timespan,
     fingerprint,
-    in_current_context,
     mask_id,
     redact_exception_text,
 )
@@ -82,16 +79,10 @@ from ._tablepolicy import (
     retention_notice,
 )
 from ._timerange import Timespan, timespan_start
+from ._util import _CLIENT_SERVER_DELTA, _TOO_MANY_REQUESTS, _call_with_deadline
 
 logger = logging.getLogger("security_notebook_tools.sentinel")
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
-
-_TOO_MANY_REQUESTS = 429
-
-# Extra seconds the HTTP read waits beyond ``server_timeout``, so the server's own timeout
-# error arrives before the socket gives up (azure-core's default read timeout is 300 s).
-_CLIENT_SERVER_DELTA = 30
-
 
 # A long query leaves the connection silent until the answer; a firewall, NAT or load balancer
 # drops silent connections after a few minutes (Azure's default is 4). Probe well inside that.
@@ -147,51 +138,6 @@ def _deadline_for(server_timeout: int | None) -> float | None:
     return server_timeout + _CLIENT_SERVER_DELTA if server_timeout else None
 
 
-def _call_with_deadline[T](func: Callable[[], T], deadline: float, message: str) -> T:
-    """Run ``func`` on a helper thread and give up on it after ``deadline`` seconds.
-
-    The read timeout restarts with every socket read, so it cannot bound the total time. A timed-out
-    call is not cancelled (its daemon thread and socket stay busy until the SDK call ends), and
-    the shared client is deliberately not closed to abort it, which would break other requests.
-
-    Raises:
-        QueryTimeoutError: ``func`` did not finish within ``deadline`` seconds.
-    """
-    outcome: dict[str, Any] = {}
-    finished = threading.Event()
-    started = time.perf_counter()
-
-    def work() -> None:
-        try:
-            outcome["value"] = func()
-        except BaseException as exc:
-            outcome["error"] = exc
-        finally:
-            finished.set()
-            if outcome.get("abandoned"):
-                logger.debug(
-                    "The abandoned Log Analytics request ended after %.1fs (%s); its result "
-                    "was dropped",
-                    time.perf_counter() - started,
-                    "failed" if "error" in outcome else "returned",
-                )
-
-    thread = threading.Thread(
-        target=in_current_context(work), name="snt-sentinel-request", daemon=True
-    )
-    thread.start()
-    if not finished.wait(deadline):
-        outcome["abandoned"] = True
-        logger.debug(
-            "Log Analytics request still running after %.1fs; abandoning its helper thread",
-            deadline,
-        )
-        raise QueryTimeoutError(message)
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["value"]
-
-
 def _table_to_df(table: LogsTable) -> pd.DataFrame:
     """Convert a result table to a DataFrame, parsing datetime columns as UTC.
 
@@ -202,12 +148,12 @@ def _table_to_df(table: LogsTable) -> pd.DataFrame:
     kql_types = {}
     columns = zip(table.columns, table.columns_types, strict=False)
     for position, (name, typ) in enumerate(columns):
-        kql_types[name] = str(typ).lower()
-        if kql_types[name] in ("long", "int") and df.iloc[:, position].isna().any():
+        kql_type = kql_types[name] = str(typ).lower()
+        if kql_type in ("long", "int") and df.iloc[:, position].isna().any():
             # nulls would make pandas use float64, which loses long values above 2**53
             raw = [row[position] for row in table.rows]
             df.isetitem(position, pd.array(raw, dtype="Int64"))
-        if kql_types[name] != "datetime":
+        if kql_type != "datetime":
             continue
         try:  # by position: a repeated column name would select a frame
             df.isetitem(position, pd.to_datetime(df.iloc[:, position], utc=True))
@@ -254,9 +200,9 @@ class SentinelClient:
         )
 
     def close(self) -> None:
-        """Close the Log Analytics client; later requests fail with a ``QueryError``.
+        """Close the client; later requests fail with ``QueryError``.
 
-        A request already on the wire, including one abandoned after its deadline, still finishes.
+        A request already on the wire, even one abandoned after its deadline, still finishes.
         """
         self._closed = True
         self._client.close()
@@ -308,9 +254,9 @@ class SentinelClient:
     def _run(
         self, kql: str, timespan: Timespan | None, server_timeout: int | None, profile: bool = False
     ) -> LogsQueryResult | LogsQueryPartialResult:
-        """Send the query and map every known SDK failure to a ``QueryError`` that explains it.
+        """Send the query and map known SDK failures to a ``QueryError``.
 
-        Anything not mapped here propagates; the caller turns it into an "unexpected" error.
+        Anything else propagates; the caller turns it into an "unexpected" error.
         """
         try:
             with dependency_call(
@@ -387,9 +333,9 @@ class SentinelClient:
             raise QueryError(_CLOSED_MESSAGE) from exc
 
     def warn_retention(self, kql: str, timespan: Timespan | None) -> None:
-        """Warn if ``timespan`` reaches back past what the tables ``kql`` reads keep in Analytics.
+        """Warn if ``timespan`` reaches back past the Analytics retention of the tables read.
 
-        Logs at WARNING (table names, never the query). Advice only; never raises.
+        Logs table names, never the query. Advice only; never raises.
         """
         try:
             now = datetime.now(UTC)
@@ -425,8 +371,8 @@ class SentinelClient:
     ) -> list[pd.DataFrame]:
         """Run ``kql`` and return every result table as a DataFrame.
 
-        The query may only read Analytics-plan tables. ``server_timeout`` also raises the HTTP read
-        timeout, so a value above azure-core's default takes effect. ``profile`` keeps the service
+        Only Analytics-plan tables may be read. ``server_timeout`` also raises the HTTP read
+        timeout, so values above azure-core's default take effect. ``profile`` keeps the service
         statistics in ``attrs[STATISTICS_ATTR]`` of the first table.
 
         Raises:
@@ -463,14 +409,14 @@ class SentinelClient:
             tables = result.tables
         elif result.status == LogsQueryStatus.PARTIAL:
             err = result.partial_error
-            hint = describe_codes([c for c in [getattr(err, "code", None)] if c])
-            msg = f"Sentinel query returned partial results: {err}"
-            if hint:
-                msg += f" ({hint})"
+            code = getattr(err, "code", None)
+            hint = describe_codes([code] if code else [])
+            suffix = f" ({hint})" if hint else ""
+            msg = f"Sentinel query returned partial results: {err}{suffix}"
             logger.warning(
                 "Sentinel query returned partial results: %s%s",
                 redact_exception_text(str(err)),
-                f" ({hint})" if hint else "",
+                suffix,
             )
             if raise_on_partial:
                 error = PartialResultError(

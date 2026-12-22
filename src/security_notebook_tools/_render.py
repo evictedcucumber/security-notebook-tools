@@ -221,13 +221,17 @@ def check_spec(df: Any) -> dict[str, Any]:
             f"KQL query with `| render <charttype>` ({', '.join(sorted(SUPPORTED_TYPES))}) and "
             "run it with exec_query."
         )
-    chart = spec[VISUALIZATION_ATTR].lower()
+    chart = _chart_type(spec)
     if chart not in SUPPORTED_TYPES:
         raise ConfigurationError(
             f"render_dataframe cannot draw `render {chart[:40]}`; supported chart types are "
             f"{', '.join(sorted(SUPPORTED_TYPES))}."
         )
     return spec
+
+
+def _chart_type(spec: dict[str, Any]) -> str:
+    return spec[VISUALIZATION_ATTR].lower()
 
 
 def _kind_of(df: pd.DataFrame, position: int) -> str:
@@ -253,6 +257,11 @@ def _need(df: pd.DataFrame, names: Iterable[str], label: str) -> None:
         )
 
 
+def _is_null_scalar(value: Any) -> bool:
+    """Whether a cell is a null scalar (``None``, NaN, ``NA``, ``NaT``); containers are not."""
+    return pd.api.types.is_scalar(value) and bool(pd.isna(value))
+
+
 def _labels(series: pd.Series, kind: str) -> list[Any]:
     """Axis or legend values: numbers (coerced), UTC ISO datetime strings, else escaped text."""
     if kind == "datetime":
@@ -261,11 +270,6 @@ def _labels(series: pd.Series, kind: str) -> list[Any]:
     if kind == "numeric":
         return [None if pd.isna(v) else v for v in pd.to_numeric(series, errors="coerce")]
     return ["(null)" if _is_null_scalar(v) else _esc(v) for v in series]
-
-
-def _is_null_scalar(value: Any) -> bool:
-    """Whether a cell is a null scalar (``None``, NaN, ``NA``, ``NaT``); containers are not."""
-    return pd.api.types.is_scalar(value) and bool(pd.isna(value))
 
 
 def _numbers(series: pd.Series) -> pd.Series:
@@ -290,13 +294,8 @@ def _as_list(value: Any) -> list[Any] | None:
     return value.tolist() if hasattr(value, "tolist") and getattr(value, "ndim", 0) == 1 else None
 
 
-def _expand_arrays(df: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Explode the array columns of a ``make-series`` result into rows (scalar frames pass through).
-
-    Scalar columns are repeated and the spec gets the resolved ``xcolumn`` and ``ycolumns``.
-    """
-    if not df.columns.is_unique:
-        return df, spec
+def _array_columns(df: pd.DataFrame) -> dict[Any, pd.Series]:
+    """The columns whose cells are all arrays (or null), each as a series of lists."""
     arrays: dict[Any, pd.Series] = {}
     for name in df.columns:
         cells = [_as_list(v) for v in df[name]]
@@ -308,39 +307,62 @@ def _expand_arrays(df: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.DataFrame
             )
         ):
             arrays[name] = pd.Series(cells, index=df.index, dtype=object)
-    if not arrays:
-        return df, spec
+    return arrays
 
-    def first_item(name: Any) -> Any:
-        return next((i for cell in arrays[name] if cell for i in cell if i is not None), None)
 
-    def is_number(item: Any) -> bool:
-        return isinstance(item, int | float) and not isinstance(item, bool)
+def _first_item(cells: pd.Series) -> Any:
+    return next((i for cell in cells if cell for i in cell if i is not None), None)
 
-    def is_time(item: Any) -> bool:
-        if isinstance(item, datetime):  # pd.Timestamp is a datetime too
-            return True
-        try:
-            return isinstance(item, str) and not pd.isna(pd.Timestamp(item))
-        except ValueError, TypeError:
-            return False
 
+def _is_number(item: Any) -> bool:
+    return isinstance(item, int | float) and not isinstance(item, bool)
+
+
+def _is_time(item: Any) -> bool:
+    if isinstance(item, datetime):  # pd.Timestamp is a datetime too
+        return True
+    try:
+        return isinstance(item, str) and not pd.isna(pd.Timestamp(item))
+    except ValueError, TypeError:
+        return False
+
+
+def _series_axes(
+    arrays: dict[Any, pd.Series], spec: dict[str, Any]
+) -> tuple[Any, list[Any], list[Any]]:
+    """Resolve the ``x``, ``y`` and anomaly array columns; only ``x`` if it is not an array."""
     anomaly = [c for c in spec.get("anomalycolumns") or [] if c in arrays]
     x = spec.get("xcolumn")
     if x is None:
         # make-series puts the aggregates before the axis column, so a time axis beats a number
-        x = next((c for c in arrays if is_time(first_item(c))), None)
+        x = next((c for c in arrays if _is_time(_first_item(arrays[c]))), None)
         if x is None:
-            x = next((c for c in arrays if is_number(first_item(c))), None)
+            x = next((c for c in arrays if _is_number(_first_item(arrays[c]))), None)
     if x not in arrays:
-        return df, spec
+        return x, [], []
     if spec.get("ycolumns"):
         y = [c for c in spec["ycolumns"] if c in arrays]
     else:
-        y = [c for c in arrays if c != x and c not in anomaly and is_number(first_item(c))]
+        y = [
+            c for c in arrays if c != x and c not in anomaly and _is_number(_first_item(arrays[c]))
+        ]
+    return x, y, anomaly
+
+
+def _expand_arrays(df: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Explode the array columns of a ``make-series`` result into rows (scalar frames pass through).
+
+    Scalar columns are repeated and the spec gets the resolved ``xcolumn`` and ``ycolumns``.
+    """
+    if not df.columns.is_unique:
+        return df, spec
+    arrays = _array_columns(df)
+    if not arrays:
+        return df, spec
+    x, y, anomaly = _series_axes(arrays, spec)
     expand = list(dict.fromkeys([x, *y, *anomaly]))
     if len(expand) < 2:
-        return df, spec  # a lone list column (say, a dynamic tag list) is not a make-series
+        return df, spec  # no x array, or a lone list column (say, tags): not a make-series
     out = df.copy()
     for name in expand:
         out[name] = arrays[name]
@@ -352,7 +374,7 @@ def _expand_arrays(df: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.DataFrame
             "The array columns of the result (make-series) differ in length within a row."
         ) from exc
     types = dict(df.attrs.get(KQL_TYPES_ATTR) or {})
-    if out[x].dropna().map(is_time).all() and out[x].notna().any():
+    if out[x].dropna().map(_is_time).all() and out[x].notna().any():
         out[x] = pd.to_datetime(out[x], utc=True, errors="coerce")
         types[x] = "datetime"
     else:
@@ -622,21 +644,21 @@ def _hidden_keys(hidden: Any) -> list[str]:
 
 def _hide(fig: Any, chart: str, keys: list[str]) -> None:
     """Start the legend entries ``keys`` switched off; a key not in the legend warns."""
+    escaped = [_esc(key) for key in keys]
     if chart == "piechart":
         labels = fig.data[0].labels
         entries = [] if labels is None else list(labels)
-        fig.update_layout(hiddenlabels=[_esc(key) for key in keys if _esc(key) in entries])
+        fig.update_layout(hiddenlabels=[e for e in escaped if e in entries])
     elif chart in ("card", "table"):
         entries = []  # no legend to click
     else:
         entries = [trace.name for trace in fig.data]
-        escaped = {_esc(key) for key in keys}
         for trace in fig.data:
             if trace.name in escaped:
                 trace.visible = "legendonly"
-    if any(_esc(key) in entries for key in keys):
+    if any(e in entries for e in escaped):
         fig.update_layout(showlegend=True)
-    if missing := [key for key in keys if _esc(key) not in entries]:
+    if missing := [key for key, e in zip(keys, escaped, strict=True) if e not in entries]:
         warn_user(
             logger,
             f"hidden names {[key[:80] for key in missing]}, which the chart's legend does not "
@@ -646,7 +668,7 @@ def _hide(fig: Any, chart: str, keys: list[str]) -> None:
 
 def build_figure(df: pd.DataFrame, spec: dict[str, Any]) -> Any:
     """Build the Plotly figure for ``df`` from a checked ``spec``; no public-call logging."""
-    chart = spec[VISUALIZATION_ATTR].lower()
+    chart = _chart_type(spec)
     go = _load_plotly()
     # Everything that can fail on bad input is checked before the dependency call, so a
     # user error is logged once (by public_call) and not also as a plotly failure.
@@ -698,78 +720,8 @@ def render_dataframe(
 ) -> Any:
     """Draw the chart a query asked for with ``| render <charttype>``.
 
-    ``exec_query`` and ``exec_batch_query`` store the render operator's chart type and
-    properties in ``df.attrs["visualization"]``; this draws them with Plotly. It needs the optional
-    ``charts`` extra: ``pip install "security-notebook-tools[charts]"``.
-
-    Supported chart types, with KQL's defaults when the render does not name columns (x is
-    ``xcolumn`` or the first column, for ``timechart`` the first datetime column; y is
-    ``ycolumns`` or every numeric column that is not x; ``series`` or the remaining non-numeric
-    columns split the data into one line or bar group per value):
-
-    * ``timechart``, ``linechart``: lines.
-    * ``areachart``: filled lines; ``kind=stacked`` or ``stacked100`` stacks them.
-      ``stackedareachart``: stacked areas (``kind=stacked100`` for percentages).
-    * ``columnchart`` (vertical bars) and ``barchart`` (horizontal bars): ``kind`` ``default`` or
-      ``unstacked`` groups the bars, ``stacked`` stacks them, ``stacked100`` stacks to 100%.
-    * ``piechart``: the x column labels the slices, the first y column sizes them.
-    * ``scatterchart``: markers.
-    * ``anomalychart``: lines, with a marker on the first y column wherever an ``anomalycolumns``
-      column of the same row (or array element, for ``make-series``) is not zero.
-    * ``card``: the first column of the first row as a single value.
-    * ``table``: a Plotly table of the whole frame.
-
-    A ``make-series`` result (one row per series, with the x axis and every aggregate as an array)
-    is expanded first: the arrays of each row are exploded together and scalar columns such as
-    the ``by`` key become the series. A chart is limited to ``MAX_TRACES`` (100) traces, series
-    values times y columns.
-    A chart or table draws at most the first ``MAX_FIGURE_ROWS`` (10,000) rows, with a warning.
-
-    Honoured properties: ``title``, ``xtitle``, ``ytitle``, ``legend=hidden``, ``ymin`` and
-    ``ymax`` (both needed), ``xmin`` and ``xmax`` (numeric x, both needed), ``xaxis`` and ``yaxis``
-    (``log`` or ``linear``; in a ``barchart`` ``xaxis`` is the category axis), ``accumulate``.
-    ``ysplit`` is ignored. Any other chart type (``pivotchart``, ``ladderchart``, ``timepivot``,
-    ``3Dchart``, ``treemap``, ``sankey``, ``plotly`` ...) is refused; figure JSON in the data is
-    never interpreted.
-
-    Charts use a dark theme with the Dracula colours (a changed ``plotly.io.templates.default``
-    is used instead) and the legend sits below the chart; both can be changed on the figure.
-
-    ``title`` sets the chart's title, replacing any ``title`` in the render properties, and is
-    escaped like them. ``title=""`` draws no title.
-
-    ``hidden`` starts legend entries switched off (a click draws them): a y column, a series
-    value, ``series: column`` when there are several y columns, or a ``piechart`` slice. A name
-    the legend lacks warns. The legend is shown whenever an entry is hidden.
-
-    Args:
-        df: A result with ``attrs["visualization"]``. It is not modified.
-        title: The chart's title. Default none, which keeps the render's ``title``, if any.
-        hidden: A legend entry, or a list of them, to start switched off. Default none.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Returns:
-        A ``plotly.graph_objects.Figure``. Jupyter renders it when it is the last expression in a
-        cell; call ``.show()`` elsewhere.
-
-    Raises:
-        ConfigurationError: ``df`` is not a DataFrame, ``title`` is not a string, ``hidden`` is not
-            a string or an iterable of strings, ``debug`` is not a bool, ``df`` has no
-            ``attrs["visualization"]``, its chart type is not supported, a column the render names
-            is not in ``df``, no column can be plotted, Plotly is not installed (the message gives
-            the install command), a ``make-series`` row has arrays of unequal lengths, there are
-            more than ``MAX_TRACES`` traces, or a ``card``
-            is drawn from an empty frame. It is also a ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import exec_query, render_dataframe
-        >>> df = exec_query(
-        ...     "SigninLogs | summarize n = count() by bin(TimeGenerated, 1h) | render timechart"
-        ... )
-        >>> render_dataframe(df)
-        >>> render_dataframe(df, title="Sign-ins per hour")
-        >>> render_dataframe(df, hidden="n")  # starts switched off; click "n" in the legend
+    Needs the optional ``charts`` extra. Figure JSON in the data is never interpreted. See
+    docs/api.md for the chart types, arguments, return value and errors.
     """
     shape = getattr(df, "shape", None)
     with public_call(
@@ -790,7 +742,7 @@ def render_dataframe(
         spec = check_spec(df)
         if title is not None:
             spec = {**spec, "title": title}
-        chart = spec[VISUALIZATION_ATTR].lower()
+        chart = _chart_type(spec)
         call.update(chart=chart)
         fig = build_figure(df, spec)
         if keys:
@@ -809,43 +761,14 @@ def render_dataframes(
 ) -> None:
     """Draw the chart of each DataFrame of a list with ``render_dataframe``, in order.
 
-    Use it on the list ``exec_query_replace`` or ``exec_query_runs`` returns. Every chart
-    is built before any is shown, so an error shows none, and each is then shown in the cell's
-    output (a list of figures returned from a cell would not be drawn).
-
-    Args:
-        dfs: A list or tuple of DataFrames, each with ``attrs["visualization"]``. An empty one
-            shows nothing.
-        titles: One chart title per frame, in the same order, each as ``title`` of
-            ``render_dataframe`` (None keeps the render's title). Default none.
-        hidden: As ``hidden`` of ``render_dataframe``, applied to every chart: a legend entry
-            or a list of them. Default none.
-        ignore_empty: If true, an empty ``titles`` list is accepted and treated as None (no
-            titles). Default false: it raises.
-        debug: As for ``render_dataframe``.
-
-    Raises:
-        ConfigurationError: ``dfs`` is not a list or tuple, ``titles`` is not a list or tuple with
-            one entry per frame (an empty one is allowed with ``ignore_empty``), ``ignore_empty``
-            is not a bool, ``hidden`` is not a legend entry or a list of them,
-            ``render_dataframe`` raises it for a frame, or no IPython kernel (such as a Jupyter
-            notebook) is running. It is also a ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import exec_query_replace, render_dataframes
-        >>> apps = ["Teams", "Outlook"]
-        >>> frames = exec_query_replace(
-        ...     "SigninLogs | where AppDisplayName == 'APP'"
-        ...     " | summarize n = count() by bin(TimeGenerated, 1h) | render timechart",
-        ...     "APP",
-        ...     apps,
-        ... )
-        >>> render_dataframes(frames, titles=apps)
+    Every chart is built before any is shown, so an error shows none. Each is shown in the cell's
+    output, as a list of figures returned from a cell would not be drawn. See docs/api.md for the
+    arguments and errors.
     """
     with public_call(
         logger,
         "render_dataframes",
-        rejected=(ValueError, ConfigurationError),
+        rejected=(ValueError,),
         debug=debug is True,
         frames=len(dfs) if isinstance(dfs, (list, tuple)) else None,
     ):

@@ -108,11 +108,18 @@ def displayed(monkeypatch):
 
 
 @pytest.fixture
-def sentinel(monkeypatch):
-    monkeypatch.setenv("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111")
-    monkeypatch.setenv("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222")
-    monkeypatch.setenv("SENTINEL_RESOURCE_GROUP", "rg")
-    monkeypatch.setenv("SENTINEL_WORKSPACE_NAME", "sentinel-ws")
+def sentinel_env(monkeypatch):
+    for name, value in (
+        ("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111"),
+        ("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222"),
+        ("SENTINEL_RESOURCE_GROUP", "rg"),
+        ("SENTINEL_WORKSPACE_NAME", "sentinel-ws"),
+    ):
+        monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def sentinel(sentinel_env):
     with (
         mock.patch("security_notebook_tools._query.SentinelClient") as cls,
         mock.patch("security_notebook_tools._query.get_credential") as cred,
@@ -134,22 +141,18 @@ def adx(monkeypatch):
         yield cls, cred
 
 
-# --- result cache -------------------------------------------------------------------------------
+# --- shared test helpers --------------------------------------------------------------------------
 
 
 def _sdk_calls(cls):
     return cls.return_value.query_tables.call_count
 
 
-# --- retention warning --------------------------------------------------------------------------
+# --- retention warning and partial results --------------------------------------------------------
 
 
 @pytest.fixture
-def retention(monkeypatch):
-    monkeypatch.setenv("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111")
-    monkeypatch.setenv("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222")
-    monkeypatch.setenv("SENTINEL_RESOURCE_GROUP", "rg")
-    monkeypatch.setenv("SENTINEL_WORKSPACE_NAME", "sentinel-ws")
+def retention(sentinel_env):
     policy = TablePolicy(
         customer_id="11111111-1111-1111-1111-111111111111",
         tables={"syslog": ("Syslog", "Analytics")},
@@ -191,7 +194,7 @@ def _partial_sentinel(monkeypatch):
     return stack, sdk
 
 
-# --- memory bounds, timeout range, client close, timeout memory ------------------------------
+# --- big frames and the ARM table-policy fakes ----------------------------------------------------
 
 
 def _big_frame(rows=200):

@@ -4,20 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-import sys
 from datetime import timedelta
 from typing import Any
+
+from ._util import _parse_timespan
 
 logger = logging.getLogger("security_notebook_tools.profile")
 
 STATISTICS_ATTR = "_statistics"
 PROFILE_ATTR = "profile"
-
-
-def _in_ipython() -> bool:
-    get_ipython = getattr(sys.modules.get("IPython"), "get_ipython", None)
-    return get_ipython is not None and get_ipython() is not None
 
 
 def adx_statistics(response: Any) -> dict | None:
@@ -55,30 +50,6 @@ def profile_dict(statistics: dict | None, elapsed: float) -> dict[str, Any]:
     except Exception:
         logger.debug("Could not flatten the query statistics", exc_info=True)
     return profile
-
-
-_TIMESPAN = re.compile(r"(?:(\d+)\.)?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,7}))?")
-
-
-def _parse_timespan(value: Any) -> timedelta | None:
-    """A Kusto timespan string (``[d.]hh:mm:ss[.fffffff]``) as a ``timedelta``, else None.
-
-    None too if it is longer than a ``timedelta`` can hold.
-    """
-    match = _TIMESPAN.fullmatch(value) if isinstance(value, str) else None
-    if match is None:
-        return None
-    days, hours, minutes, seconds, fraction = match.groups()
-    try:
-        return timedelta(
-            days=int(days or 0),
-            hours=int(hours),
-            minutes=int(minutes),
-            seconds=int(seconds),
-            microseconds=int((fraction or "0").ljust(7, "0")) // 10,
-        )
-    except OverflowError:  # beyond what a timedelta holds
-        return None
 
 
 def _format_timespan(value: timedelta) -> str:

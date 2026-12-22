@@ -18,6 +18,7 @@ from ._exceptions import ConfigurationError, QueryError, SecurityNotebookToolsEr
 from ._kql import BATCH_PREFIX_RE
 from ._log import (
     MAX_CHAIN,
+    TRACEBACK_TEXT_LIMIT,
     clear_failure_mark,
     debug_scope,
     describe_exception,
@@ -96,16 +97,8 @@ def _chain(exc: BaseException) -> list[BaseException]:
     return out
 
 
-def find_os_error(exc: BaseException) -> OSError | None:
-    found = [e for e in _chain(exc) if isinstance(e, OSError)]
-    return found[-1] if found else None
-
-
 def is_network_error(exc: BaseException) -> bool:
-    """Whether ``exc``'s chain holds a socket-level failure (reset, refused, timeout, DNS).
-
-    Other OS errors, such as ``FileNotFoundError`` for a missing ``az`` CLI, do not count.
-    """
+    """Whether ``exc``'s chain holds a socket-level failure; other ``OSError`` s do not count."""
     return any(
         isinstance(e, ConnectionError | TimeoutError | socket.gaierror)
         or (isinstance(e, OSError) and e.errno in _BY_ERRNO)
@@ -114,19 +107,19 @@ def is_network_error(exc: BaseException) -> bool:
 
 
 def describe_network_error(exc: BaseException) -> str:
-    """Explain a network failure from the innermost ``OSError`` in the exception chain.
+    """Explain a network failure from the innermost ``OSError`` in the chain.
 
-    Without an ``OSError``, it is the innermost exception's type and message, with a timeout
-    hint when the chain holds a timeout.
+    Without one, the innermost exception's type and message, plus a timeout hint if it has one.
     """
-    os_error = find_os_error(exc)
-    if os_error is None:
-        chain = _chain(exc)
+    chain = _chain(exc)
+    os_errors = [e for e in chain if isinstance(e, OSError)]
+    if not os_errors:
         inner = chain[-1]
         text = f"{type(inner).__name__}: {inner}"
         if any(type(e).__name__.endswith(("TimeoutError", "Timeout")) for e in chain):
             return f"{_TIMED_OUT} ({text})"
         return text
+    os_error = os_errors[-1]
     code = os_error.errno
     tag = f"[Errno {code}] " if code is not None else ""
     if isinstance(os_error, socket.gaierror):
@@ -215,15 +208,18 @@ def azure_error_codes(exc: BaseException) -> list[str]:
         return []
 
 
+def _kusto_api_errors(exc: BaseException) -> list[Any]:
+    """The API errors of a Kusto exception, or an empty list for any other exception."""
+    if hasattr(exc, "get_api_errors"):
+        return list(exc.get_api_errors())
+    if hasattr(exc, "get_api_error"):
+        return [exc.get_api_error()]
+    return []
+
+
 def kusto_error_codes(exc: BaseException, attr: str = "code") -> list[str]:
     try:
-        if hasattr(exc, "get_api_errors"):
-            errors = list(exc.get_api_errors())
-        elif hasattr(exc, "get_api_error"):
-            errors = [exc.get_api_error()]
-        else:
-            return []
-        codes = [getattr(e, attr, None) for e in errors]
+        codes = [getattr(e, attr, None) for e in _kusto_api_errors(exc)]
         return list(dict.fromkeys(c for c in codes if isinstance(c, str) and c))
     except Exception:
         return []
@@ -241,10 +237,9 @@ def describe_codes(codes: Iterable[str]) -> str | None:
 
 
 def is_timeout(status: int | None, codes: Iterable[str]) -> bool:
-    """Whether a service failure means the query ran out of time.
+    """Whether a service failure means the query ran out of time (HTTP 408/504, or a timeout code).
 
-    HTTP 408/504 do; so does a "timeout"/"timedout" code, unless the status is retried
-    (429, 502, 503), which keeps its transient classification.
+    A retried status (429, 502, 503) stays transient even with a timeout code.
     """
     if status in TIMEOUT_STATUS:
         return True
@@ -318,10 +313,10 @@ def _parse_position(message: str) -> tuple[int | None, int | None]:
 
 
 def azure_kql_error(exc: BaseException) -> KqlError | None:
-    """The KQL error in a Log Analytics ``HttpResponseError``, or None when it is another one.
+    """The KQL error in a Log Analytics ``HttpResponseError``, or None.
 
-    The message is the innermost one of the ``innererror`` chain; the position comes from its
-    ``line`` and ``pos`` fields, or else from the message text. ``pos`` is read as 1-based.
+    The message is the innermost ``innererror``'s; the position comes from its ``line`` and
+    ``pos`` (1-based) fields, else from the message text.
     """
     try:
         error = getattr(exc, "error", None)
@@ -350,8 +345,7 @@ def azure_kql_error(exc: BaseException) -> KqlError | None:
 def kusto_kql_error(exc: BaseException) -> KqlError | None:
     """The KQL error in a Kusto API error, or None when it is another one."""
     try:
-        errors = exc.get_api_errors() if hasattr(exc, "get_api_errors") else [exc.get_api_error()]
-        for error in errors:
+        for error in _kusto_api_errors(exc):
             message = error.description or error.message
             if not isinstance(message, str) or not message:
                 continue
@@ -369,8 +363,8 @@ def kusto_kql_error(exc: BaseException) -> KqlError | None:
 def _user_position(kql: str, error: KqlError) -> tuple[str, int | None, int | None]:
     """The query as the user wrote it and the error's position in it.
 
-    A batch sends one ``let`` line before the user's query; it is dropped and the line number
-    lowered by one. An error inside that line has no position in the user's query.
+    A batch's leading ``let`` line is dropped and the line number lowered by one; an error inside
+    that line has no position.
     """
     if error.line is None or error.column is None:
         return kql, None, None
@@ -393,8 +387,8 @@ def _excerpt(kql: str, line: int, column: int) -> str | None:
 def kql_query_error(prefix: str, error: KqlError, codes: Iterable[str], kql: str) -> QueryError:
     """Build the ``QueryError`` for a KQL error, to raise ``from None``.
 
-    The offending query line with a caret is a note, so it never reaches the log. ``kql`` is the
-    text that was sent, including a batch's ``let`` line.
+    The offending line with a caret is a note, so it never reaches the log. ``kql`` is the text
+    sent, including a batch's ``let`` line.
     """
     sent, line, column = _user_position(kql, error)
     where = f" at line {line}, column {column}" if line and column else ""
@@ -429,8 +423,7 @@ def log_unexpected(logger: logging.Logger, operation: str, exc: BaseException) -
 def unexpected(logger: logging.Logger, operation: str, exc: BaseException) -> QueryError:
     """Log an unanticipated error and return a ``QueryError`` to ``raise ... from exc``.
 
-    The returned error is marked as logged (the public boundary stays silent) and as unhandled
-    (the cell card titles it "Unknown error" and asks the reader to report it).
+    It is marked as logged (the public boundary stays silent) and unhandled ("Unknown error" card).
     """
     log_unexpected(logger, operation, exc)
     name = type(exc).__name__
@@ -496,11 +489,17 @@ def _logged_call(
             elapsed = time.perf_counter() - start
             if isinstance(exc, rejected):
                 logger.warning(
-                    "%s: rejected after %.2fs: %s", name, elapsed, describe_exception(exc, 300)
+                    "%s: rejected after %.2fs: %s",
+                    name,
+                    elapsed,
+                    describe_exception(exc, TRACEBACK_TEXT_LIMIT),
                 )
             elif isinstance(exc, SecurityNotebookToolsError):
                 logger.error(
-                    "%s: failed after %.2fs: %s", name, elapsed, describe_exception(exc, 300)
+                    "%s: failed after %.2fs: %s",
+                    name,
+                    elapsed,
+                    describe_exception(exc, TRACEBACK_TEXT_LIMIT),
                 )
             else:
                 log_unexpected(logger, name, exc)

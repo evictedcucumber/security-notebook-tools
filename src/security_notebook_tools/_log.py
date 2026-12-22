@@ -38,12 +38,12 @@ from typing import IO, Any
 PACKAGE_LOGGER = "security_notebook_tools"
 THIRD_PARTY_LOGGERS = ("azure",)
 LOG_FILE_NAME = "notebooks.log"
-LOG_FORMAT = "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s%(snt_notebook)s: %(message)s"
-DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
+_LOG_FORMAT = "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s%(snt_notebook)s: %(message)s"
+_DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
 _ROOT_MARKERS = (".git", "pyproject.toml")
 _MAX_LOG_BYTES = 10 * 1024**2  # past this the file starts over, even within the same UTC day
 _EXCEPTION_TEXT_LIMIT = 200
-_TRACEBACK_TEXT_LIMIT = 300
+TRACEBACK_TEXT_LIMIT = 300
 MAX_CHAIN = 20
 _LOGGED_ATTR = "_snt_failure_logged"
 _NOTEBOOK_ATTR = "snt_notebook"
@@ -104,11 +104,7 @@ _PREFIX_LETTERS = frozenset("bBrRuUfFhH@")
 
 
 class SafeText(str):
-    """Text a helper has already made safe to log (a fingerprint, a masked name ...).
-
-    :func:`format_fields` writes only simple values and these; everything else becomes
-    ``<TypeName>``.
-    """
+    """Text already made safe to log (a fingerprint, a masked name); see :func:`format_fields`."""
 
     __slots__ = ()
 
@@ -146,10 +142,9 @@ def _mask_long_token(match: re.Match[str]) -> str:
 
 
 def redact(text: str) -> str:
-    """Mask secrets and personal data in ``text`` (safe to call twice).
+    """Mask tokens, credentials, URL queries, emails, IPs, GUIDs, user names and random strings.
 
-    Covers tokens, credentials, URL queries, emails, IPs, GUIDs, home-directory user names and
-    long random strings. Input past 4096 characters is cut off.
+    Safe to call twice. Input past 4096 characters is cut off.
     """
     if len(text) > _MAX_INPUT:
         text = text[:_MAX_INPUT] + "…"
@@ -186,9 +181,9 @@ def _opening(text: str, i: int) -> int | None:
 
 
 def _strip_quoted(text: str) -> str:
-    """Replace every quoted literal with ``'…'``; text after an unclosed quote is cut off.
+    """Replace each quoted literal with ``'…'``; text after an unclosed quote is cut off.
 
-    A quote closes at the next same quote that no word character follows (``'user's name'``).
+    A quote closes at the next same quote not followed by a word character (``'user's name'``).
     """
     out: list[str] = []
     i, n = 0, len(text)
@@ -243,10 +238,9 @@ _FINGERPRINT_KEY = secrets.token_bytes(32)  # per process: a short query cannot 
 
 
 def fingerprint(text: object) -> SafeText:
-    """Identify KQL (or other text) in a log line without revealing it.
+    """Identify KQL in a log line without revealing it: ``hmac:<12 hex> len=<chars>``.
 
-    Returns ``hmac:<12 hex digits> len=<characters>`` (a per-process key: stable within a
-    session, not guessable); for a non-string, ``<TypeName>``.
+    The key is per process, so it is stable within a session. A non-string gives ``<TypeName>``.
     """
     if not isinstance(text, str):
         return SafeText(f"<{type(text).__name__}>")
@@ -256,11 +250,7 @@ def fingerprint(text: object) -> SafeText:
 
 
 def mask_id(value: str | None) -> SafeText:
-    """Mask an identifier for a log line: a GUID keeps its first four digits (``1a2b…``).
-
-    Anything that is not a GUID (a tenant domain, say) is replaced by ``<id>``; ``None`` is
-    ``none``.
-    """
+    """Mask an identifier: a GUID keeps its first four digits (``1a2b…``), else ``<id>``."""
     if not value:
         return SafeText("none")
     value = value.strip()
@@ -276,11 +266,7 @@ def mask_name(value: str | None) -> SafeText:
 
 
 def describe_timespan(timespan: object) -> SafeText:
-    """Describe a ``timespan`` argument for a log line; a value of another type is never logged.
-
-    Returns a ``timedelta`` as its duration, a tuple of up to two datetimes/timedeltas item by
-    item, ``none`` for ``None`` and ``<TypeName>`` otherwise.
-    """
+    """Describe a ``timespan`` argument for a log line; other types log only as ``<TypeName>``."""
     if timespan is None:
         return SafeText("none")
     if isinstance(timespan, timedelta):
@@ -314,12 +300,10 @@ def _simple(value: object, *, quote: bool = False) -> str:
 
 
 def format_fields(fields: Mapping[str, Any]) -> str:
-    """Render ``fields`` as `` key=value`` pairs; this never raises.
+    """Render ``fields`` as `` key=value`` pairs; never raises.
 
-    Only plain values are written: ints, floats, bools, timedeltas, datetimes, short
-    identifier-like strings, text from the masking helpers (:class:`SafeText`), and lists or
-    tuples of those (cut after 20 items). Anything else is written as ``<TypeName>``; ``None`` is
-    left out.
+    Only numbers, bools, datetimes, short identifier-like strings, :class:`SafeText` and lists of
+    those (cut after 20 items) are written. Anything else is ``<TypeName>``; ``None`` is left out.
     """
     parts: list[str] = []
     try:
@@ -387,11 +371,10 @@ class _LazyFields:
 def dependency_call(
     logger: logging.Logger, name: str, *, level: int = logging.INFO, **fields: Any
 ) -> Iterator[dict[str, Any]]:
-    """Log a call into a dependency (an SDK, pandas, IPython): start, outcome and duration.
+    """Log a call into a dependency (SDK, pandas, IPython): DEBUG on entry, then its outcome.
 
-    DEBUG on entry, ``level`` on success, WARNING on failure (the exception then propagates). A
-    failure already reported by a nested ``dependency_call`` is only logged at DEBUG. Yields a
-    dict for result facts (``call["rows"] = 10``).
+    Success logs at ``level``, failure at WARNING (the exception propagates), or at DEBUG if a
+    nested call already reported it. Yields a dict for result facts (``call["rows"] = 10``).
     """
     result: dict[str, Any] = {}
     depth = getattr(_calls, "depth", 0)
@@ -432,7 +415,7 @@ def dependency_call(
 
 
 class _DebugScope:
-    """A debug scope: the stream of the cell that asked for it (None: use stdout).
+    """A debug scope: the stream of the cell that asked for it.
 
     Context copies share the object, so ending the scope (``active = False``) also silences a
     worker thread that outlives the call, such as one left running after a ``KeyboardInterrupt``.
@@ -521,9 +504,8 @@ def clear_root_cache() -> None:
 def project_root(start: Path | None = None) -> Path:
     """Find the nearest ancestor of ``start`` (default: the working directory) with a marker.
 
-    The walk stops at the home directory; outside home, at the first directory the current user
-    does not own, so a marker planted in ``/tmp`` is ignored. With no marker, ``start`` itself.
-    The default is cached per working directory.
+    The walk stops at the home directory, or outside home at the first directory the user does
+    not own, so a marker planted in ``/tmp`` is ignored. With no marker, ``start`` itself.
     """
     if start is None:
         key = os.getcwd()
@@ -580,7 +562,7 @@ def _exception_line(exc: BaseException) -> str:
         if cls.__module__ in ("builtins", "__main__")
         else (f"{cls.__module__}.{cls.__qualname__}")
     )
-    text = redact_exception_text(exc, _TRACEBACK_TEXT_LIMIT)
+    text = redact_exception_text(exc, TRACEBACK_TEXT_LIMIT)
     return f"{name}: {text}" if text else name
 
 
@@ -620,10 +602,9 @@ _NOTEBOOK_UNSAFE = re.compile(r"[^\w .+()-]")
 
 
 def notebook_name() -> str | None:
-    """Return the file name of the running notebook (VS Code, ipykernel or Jupyter Server), or None.
+    """The sanitised file name of the running notebook (last path part, 64 characters), or None.
 
-    Looked up on every call. Only the last path component is kept, sanitised and cut to 64
-    characters. IPython is not imported if it is not loaded already. Never raises.
+    IPython is not imported if it is not loaded already. Never raises.
     """
     try:
         candidates: list[object] = []
@@ -653,9 +634,9 @@ _CONTROL_CHARS = re.compile(
 
 
 def escape_controls(text: str) -> str:
-    r"""Replace control, zero-width and bidi characters with visible escapes (``\x1b``, ``\u202e``).
+    r"""Replace control, zero-width and bidi characters with visible escapes (``\x1b``).
 
-    Tab is kept. Line feeds are handled by the caller, which splits and escapes them.
+    Tab is kept; the caller handles line feeds.
     """
     return _CONTROL_CHARS.sub(
         lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 0x100 else f"\\u{ord(m[0]):04x}", text
@@ -718,7 +699,7 @@ class _ProjectFileHandler(logging.Handler):
 
     def __init__(self, level: int = logging.INFO) -> None:
         super().__init__(level)
-        self.setFormatter(_RedactingFormatter(LOG_FORMAT, DATE_FORMAT))
+        self.setFormatter(_RedactingFormatter(_LOG_FORMAT, _DATE_FORMAT))
         self._stream: IO[str] | None = None
         self._path: Path | None = None
         self._identity: tuple[int, int] | None = None
@@ -800,7 +781,7 @@ class _CellHandler(logging.Handler):
 
     def __init__(self, level: int = logging.DEBUG) -> None:
         super().__init__(level)
-        self.setFormatter(_UtcFormatter(LOG_FORMAT, DATE_FORMAT))
+        self.setFormatter(_UtcFormatter(_LOG_FORMAT, _DATE_FORMAT))
 
     def filter(self, record: logging.LogRecord) -> bool:  # type: ignore[override]
         return debug_active() and super().filter(record)
@@ -808,9 +789,8 @@ class _CellHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             scope = _debug.get()
-            stream = scope.stream if scope is not None else None
-            if stream is None:
-                stream = sys.stdout
+            assert scope is not None  # filter() passed: a debug scope is active
+            stream = scope.stream
             stream.write(self.format(record) + "\n")
             flush = getattr(stream, "flush", None)
             if flush is not None:

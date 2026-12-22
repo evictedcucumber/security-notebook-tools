@@ -57,8 +57,8 @@ from ._kql import reject_adx_constructs, tokenize
 from ._log import dependency_call, fingerprint, mask_name, redact_exception_text
 from ._profile import STATISTICS_ATTR, adx_statistics
 from ._render import set_visualization
-from ._sentinel import _CLIENT_SERVER_DELTA, _call_with_deadline
 from ._tablepolicy import batch_checked, check_sentinel_query, get_policy, note_batch_checked
+from ._util import _CLIENT_SERVER_DELTA, _TOO_MANY_REQUESTS, _call_with_deadline
 
 logger = logging.getLogger("security_notebook_tools.adx")
 
@@ -86,10 +86,6 @@ def _visualizations(response: Any) -> dict[Any, Any]:
             except KeyError, IndexError, TypeError:
                 logger.debug("Skipping a malformed QueryProperties row", exc_info=True)
     return found
-
-
-def _visualization_of(dfs: list[pd.DataFrame]) -> Any:
-    return dfs[0].attrs.get("visualization") if dfs else None
 
 
 def _partial_error(response: Any) -> str | None:
@@ -121,9 +117,33 @@ _PLAIN_SHOW_RE = re.compile(r"\.show(?:[ \t]+[A-Za-z0-9_.-]+)+", re.IGNORECASE |
 _SHOW_ONLY = "Only '.show' management commands are allowed; ADX access is read-only."
 # A server-side throttle can arrive as a KustoServiceError rather than a KustoThrottlingError.
 _THROTTLED_RE = re.compile(r"TooManyRequests|throttl", re.IGNORECASE)
-_TOO_MANY_REQUESTS = 429
 # Kusto's server-enforced read-only request option (the SDK has no constant for it).
 _READONLY_OPTION = "request_readonly"
+
+
+def _starts_with_show(tokens: list[Any]) -> bool:
+    """Whether the tokens begin with ``.show`` as one unquoted, unspaced word."""
+    if len(tokens) < 2:
+        return False
+    dot, name = tokens[0], tokens[1]
+    return (
+        dot.is_p(".")
+        and name.kind == "id"
+        and not name.quoted
+        and not name.spaced
+        and name.low == "show"
+        and (len(tokens) == 2 or tokens[2].spaced or tokens[2].is_p("|"))
+    )
+
+
+def _is_member_access(tokens: list[Any], i: int) -> bool:
+    """Whether the ``.`` at ``i`` is a member access (``a.b``, ``f().b``), not a new command."""
+    if i + 1 >= len(tokens) or tokens[i].spaced or tokens[i + 1].spaced:
+        return False
+    before = tokens[i - 1]
+    return (before.kind == "id" or before.is_p(")") or before.is_p("]")) and (
+        tokens[i + 1].kind == "id"
+    )
 
 
 def _check_read_only_command(text: str) -> None:
@@ -133,25 +153,12 @@ def _check_read_only_command(text: str) -> None:
         ConfigurationError: The command is not a single read-only ``.show``.
     """
     tokens = tokenize(text)
-    if len(tokens) < 2 or not (
-        tokens[0].is_p(".")
-        and tokens[1].kind == "id"
-        and not tokens[1].quoted
-        and not tokens[1].spaced
-        and tokens[1].low == "show"
-        and (len(tokens) == 2 or tokens[2].spaced or tokens[2].is_p("|"))
-    ):
+    if not _starts_with_show(tokens):
         raise ConfigurationError(_SHOW_ONLY)
     for i, token in enumerate(tokens[2:], start=2):
         if token.is_p(";"):
             raise ConfigurationError(f"{_SHOW_ONLY} A second statement is not allowed.")
-        if token.is_p(".") and not (
-            i + 1 < len(tokens)
-            and not token.spaced
-            and not tokens[i + 1].spaced
-            and (tokens[i - 1].kind == "id" or tokens[i - 1].is_p(")") or tokens[i - 1].is_p("]"))
-            and tokens[i + 1].kind == "id"
-        ):
+        if token.is_p(".") and not _is_member_access(tokens, i):
             raise ConfigurationError(f"{_SHOW_ONLY} A second command is not allowed.")
 
 
@@ -172,8 +179,8 @@ def _check_not_a_command(text: str) -> None:
 def _throttled(exc: KustoError, status: int | None, codes: list[str]) -> bool:
     """Whether the service throttled the request, judged by status and error codes only.
 
-    The message is not searched: it echoes query text, so a column named ``ThrottledCount`` in a
-    semantic error would make a permanent failure look retryable.
+    The message is not searched: it echoes query text, so a column ``ThrottledCount`` would make
+    a permanent failure look retryable.
     """
     if isinstance(exc, KustoThrottlingError) or status == _TOO_MANY_REQUESTS:
         return True
@@ -223,7 +230,7 @@ class ADXClient:
         logger.debug("ADX cluster_uri=%s database=%s", self.cluster_uri, self.database)
 
     def close(self) -> None:
-        """Close the underlying Kusto client; later requests fail with a ``QueryError``."""
+        """Close the Kusto client; later requests fail with ``QueryError``."""
         self._client.close()
 
     def _db(self, database: str | None) -> str:
@@ -250,9 +257,9 @@ class ADXClient:
 
     @staticmethod
     def _props(properties: Properties) -> ClientRequestProperties:
-        """Copy ``properties`` with read-only forced on, in any spelling.
+        """Copy ``properties`` with read-only forced on, in any option spelling.
 
-        A plain copy, not the caller's object or subclass, so serialisation cannot be altered.
+        A plain copy, so a caller's subclass cannot alter serialisation.
         """
         props = ClientRequestProperties()
         if isinstance(properties, ClientRequestProperties):
@@ -270,9 +277,9 @@ class ADXClient:
 
     @staticmethod
     def _send(kind: str, execute: Any, db: str, text: str, props: Any) -> Any:
-        """Send the request; with a ``servertimeout``, give up after it plus the client delta.
+        """Send the request, giving up after ``servertimeout`` plus the client delta, if set.
 
-        The SDK's read timeout restarts with every socket read, so it cannot bound the total time.
+        The SDK's read timeout restarts on every socket read, so it cannot bound the total time.
         """
         timeout = props.get_option(ClientRequestProperties.request_timeout_option_name, None)
         if not isinstance(timeout, timedelta) or timeout <= timedelta(0):
@@ -382,7 +389,9 @@ class ADXClient:
             logger.warning(
                 "ADX query returned partial results: %s", redact_exception_text(partial_error)
             )
-            error = PartialResultError(message, partial_error, dfs, _visualization_of(dfs))
+            error = PartialResultError(
+                message, partial_error, dfs, dfs[0].attrs.get("visualization") if dfs else None
+            )
             error.statistics = dfs[0].attrs.get(STATISTICS_ATTR) if dfs else None
             raise error
         return dfs
@@ -397,27 +406,21 @@ class ADXClient:
     ) -> list[pd.DataFrame]:
         """Run ``kql`` and return all primary result tables as DataFrames.
 
-        Args:
-            kql: The KQL query.
-            database: Defaults to the client's database.
-            properties: Request options, as a dict or ``ClientRequestProperties``.
-            profile: Keep resource statistics in ``attrs["_statistics"]`` of the first table.
+        ``properties`` is a dict or ``ClientRequestProperties``. ``profile`` keeps resource
+        statistics in ``attrs["_statistics"]`` of the first table.
 
         Raises:
-            ConfigurationError: No database, the KQL uses a construct that could reach the Sentinel
-                data lake or a workspace, or, on a workspace URL, the database is not that
-                workspace or the cost guard rejects the query.
-            QueryError: The table plans of a workspace URL could not be verified, or the service
+            ConfigurationError: No database, a construct that could reach the Sentinel data lake
+                or a workspace, or, on a workspace URL, another database or a cost-guard rejection.
+            QueryError: A workspace URL's table plans could not be verified, or the service
                 returned an error.
             QueryTransientError: A failure that may succeed if retried.
             QueryConnectionError: The connection failed before a response arrived.
-            QueryThrottledError: The service throttled the request (HTTP 429 or a throttling
-                error).
-            QueryTimeoutError: The service timed the query out (HTTP 408/504 or a timeout code),
-                or, with a ``servertimeout`` option, did not answer within it plus 30 s.
-            PartialResultError: The service returned only part of the result, for example cut at
-                a ``truncationmaxrecords`` or ``truncationmaxsize`` limit. ``partial_data`` holds
-                the tables.
+            QueryThrottledError: The service throttled the request (HTTP 429 or error code).
+            QueryTimeoutError: The service timed out (HTTP 408/504 or code), or a
+                ``servertimeout`` plus 30 s passed without an answer.
+            PartialResultError: The result was cut, for example at ``truncationmaxrecords``;
+                ``partial_data`` holds the tables.
         """
         return self._execute("query", kql, database, properties, profile)
 

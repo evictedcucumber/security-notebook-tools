@@ -33,19 +33,18 @@ _unknown_logged = False  # the "account unknown" notice is logged once per unkno
 def get_credential(tenant_id: str | None = None) -> AzureCliCredential:
     """Return the cached ``AzureCliCredential`` for the tenant (default ``$AZURE_TENANT_ID``).
 
-    With no tenant, the CLI's current tenant is used.
+    With no tenant at all, the CLI's current tenant is used.
     """
     tenant_id = resolve_tenant_id(tenant_id)
     tenant_desc = mask_id(tenant_id) if tenant_id else SafeText("CLI default tenant")
     with _lock:
-        credential = _cache.get(tenant_id)
-        if credential is None:
-            tenant_kw = {"tenant_id": tenant_id} if tenant_id else {}
-            with dependency_call(logger, "AzureCliCredential creation", tenant=tenant_desc):
-                credential = _cache[tenant_id] = AzureCliCredential(**tenant_kw)
+        if (credential := _cache.get(tenant_id)) is not None:
+            logger.debug("Reusing cached AzureCliCredential (%s)", tenant_desc)
             return credential
-    logger.debug("Reusing cached AzureCliCredential (%s)", tenant_desc)
-    return credential
+        tenant_kw = {"tenant_id": tenant_id} if tenant_id else {}
+        with dependency_call(logger, "AzureCliCredential creation", tenant=tenant_desc):
+            credential = _cache[tenant_id] = AzureCliCredential(**tenant_kw)
+        return credential
 
 
 def clear_credential_cache() -> None:
@@ -104,7 +103,6 @@ def _parse_account(data: bytes) -> str | None:
             default.get("environmentName") or "",
         )
     except (
-        OSError,
         ValueError,
         KeyError,
         TypeError,

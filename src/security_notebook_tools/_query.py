@@ -35,20 +35,16 @@ from ._log import clear_root_cache, dependency_call, fingerprint
 from ._profile import PROFILE_ATTR, STATISTICS_ATTR, profile_dict
 from ._profile_render import show_profile
 from ._render import set_visualization
-from ._sentinel import _CLIENT_SERVER_DELTA, SentinelClient, _table_to_df
+from ._sentinel import SentinelClient, _table_to_df
 from ._tablepolicy import clear_policy_cache
 from ._timerange import Timespan, normalize_timespan, resolve_timespan, validate_timespan
+from ._util import _append_kql, _check_bool, _check_kql, _check_timeout
 
 logger = logging.getLogger("security_notebook_tools.query")
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 Target = Literal["sentinel", "adx"]
 DEFAULT_TIMEOUT = 300
-# Largest timeout (seconds) a ``timedelta`` and a thread wait (``threading.TIMEOUT_MAX``, 49 days
-# on Windows) can hold, with the Sentinel deadline margin added.
-MAX_TIMEOUT = min(
-    timedelta.max // timedelta(seconds=1), int(threading.TIMEOUT_MAX) - _CLIENT_SERVER_DELTA
-)
 RESULT_CACHE_SIZE = 32
 # Cache memory bounds, by ``_nbytes``: a larger result is returned but not
 # cached; past MAX_STORE_BYTES in one store, its oldest entries are dropped.
@@ -96,39 +92,6 @@ class _PartialResult(Exception):  # internal control flow, not an error
         self.tables = tables
         self.message = message
         self.error = error
-
-
-def _check_kql(kql: object) -> None:
-    """Raise ``ConfigurationError`` unless ``kql`` is a non-blank string (never echoes it)."""
-    if not isinstance(kql, str):
-        raise ConfigurationError(f"kql must be a string, got {type(kql).__name__}.")
-    if not kql.strip():
-        raise ConfigurationError("kql must not be blank.")
-
-
-def _append_kql(kql: object, append: object) -> object:
-    if append is None:
-        return kql
-    _check_kql(kql)
-    if not isinstance(append, str):
-        raise ConfigurationError(f"append must be a string, got {type(append).__name__}.")
-    if not append.strip():
-        raise ConfigurationError("append must not be blank.")
-    return f"{kql.rstrip()}\n{append.strip()}"
-
-
-def _check_timeout(timeout: object) -> None:
-    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
-        raise ConfigurationError(
-            f"timeout must be a positive integer number of seconds, got {timeout!r}."
-        )
-    if timeout > MAX_TIMEOUT:
-        raise ConfigurationError(f"timeout must be at most {MAX_TIMEOUT} seconds.")
-
-
-def _check_bool(name: str, value: object) -> None:
-    if not isinstance(value, bool):
-        raise ConfigurationError(f"{name} must be a bool, got {value!r}.")
 
 
 # Most clients kept at once (one per account, kind and settings). An evicted client is dropped,
@@ -202,6 +165,17 @@ def _clear_clients() -> None:
         _close_client(client)
 
 
+def _partial_result(
+    tables: tuple[pd.DataFrame, ...], exc: PartialResultError, profile: bool
+) -> _PartialResult:
+    """Wrap a partial result for the caller; it is logged already and not cached."""
+    if profile and (statistics := getattr(exc, "statistics", None)):
+        tables = tables or (pd.DataFrame(),)
+        tables[0].attrs[STATISTICS_ATTR] = statistics
+    logger.info("Partial result is returned but not stored in the result cache")
+    return _PartialResult(tables, str(exc), exc.partial_error)
+
+
 def _sentinel_tables(
     account: str | None,
     workspace_id: str,
@@ -228,15 +202,10 @@ def _sentinel_tables(
                 )
             )
     except PartialResultError as exc:
-        # query_tables already logged it; hand the data back without caching it.
         with dependency_call(logger, "pandas DataFrame conversion", target="sentinel_partial"):
             tables = tuple(_table_to_df(t) for t in exc.partial_data or ())
             set_visualization(list(tables), exc.visualization)
-            if profile and (statistics := getattr(exc, "statistics", None)):
-                tables = tables or (pd.DataFrame(),)
-                tables[0].attrs[STATISTICS_ATTR] = statistics
-        logger.info("Partial result is returned but not stored in the result cache")
-        raise _PartialResult(tables, str(exc), exc.partial_error) from exc
+        raise _partial_result(tables, exc, profile) from exc
 
 
 def _adx_tables(
@@ -264,13 +233,7 @@ def _adx_tables(
         try:
             return tuple(client.query_tables(kql, database, properties=props, **extra))
         except PartialResultError as exc:
-            # query_tables already logged it; hand the data back without caching it.
-            tables = tuple(exc.partial_data or ())
-            if profile and (statistics := getattr(exc, "statistics", None)):
-                tables = tables or (pd.DataFrame(),)
-                tables[0].attrs[STATISTICS_ATTR] = statistics
-            logger.info("Partial result is returned but not stored in the result cache")
-            raise _PartialResult(tables, str(exc), exc.partial_error) from exc
+            raise _partial_result(tuple(exc.partial_data or ()), exc, profile) from exc
 
 
 # Batch windows that timed out, so a re-run splits them at once instead of waiting a full timeout.
@@ -673,24 +636,11 @@ def _clear_timed_out() -> None:
 
 
 def clear_cache() -> None:
-    """Forget cached query results, and the cached clients, credentials and table plans.
+    """Forget cached query results, clients, credentials and table plans.
 
-    The next query fetches fresh data, creates new clients and credentials, and re-reads the
-    Sentinel table plans. It also forgets which batch windows timed out (see ``min_interval`` of
-    ``exec_batch_query``), so they are tried whole again. The old clients are closed: a request
-    already sent still finishes, but a query of another thread that has not sent yet fails with a
-    ``QueryError``, so do not call it while a batch is running.
-
-    Switching account (``az login``, ``az account set``) needs no call: results, table plans and
-    clients are kept per signed-in account, so a query fetches again as the new one. Call it to
-    force fresh data.
-
-    Raises:
-        Exception: Every step runs; if some fail, the first error is raised after the rest.
-
-    Example:
-        >>> from security_notebook_tools import clear_cache
-        >>> clear_cache()
+    Do not call it while a batch is running: a query of another thread that has not sent yet
+    fails with a ``QueryError``.
+    See docs/api.md for the arguments, return value and errors.
     """
     global _cleared_at
     with public_call(logger, "clear_cache"):
@@ -788,110 +738,9 @@ def exec_query(
 ) -> pd.DataFrame:
     """Run KQL against Microsoft Sentinel (default) or Azure Data Explorer (ADX).
 
-    Authentication uses the Azure CLI, so run ``az login`` first. Connection details come from
-    environment variables, read on every call:
-
-    * Sentinel: ``SENTINEL_WORKSPACE_ID``, ``SENTINEL_SUBSCRIPTION_ID``,
-      ``SENTINEL_RESOURCE_GROUP`` and ``SENTINEL_WORKSPACE_NAME`` (the last three locate the
-      workspace in Azure for the cost guard below).
-    * ADX: ``ADX_CLUSTER_URI`` and ``ADX_DATABASE``. To use ADX features on a Sentinel workspace
-      (such as ``render anomalychart``), set ``ADX_CLUSTER_URI`` to its workspace URL and leave
-      ``ADX_DATABASE`` unset; see docs/notebook-setup.md.
-    * Both: ``AZURE_TENANT_ID`` (optional; defaults to the Azure CLI's current tenant).
-
-    Cost guard (Sentinel, and ADX on a workspace URL): a query may only read Analytics-plan
-    tables, because other plans bill per GB scanned. A query that fails the check, or whose table
-    plans cannot be read, is never sent. Best effort, not a guarantee; see docs/cost-guard.md.
-
-    Time range (Sentinel only) works like the Log Analytics portal's time picker:
-
-    * The KQL has its own time filter and no ``timespan`` is given: no API time range is sent
-      ("set in query").
-    * The KQL has no time filter and no ``timespan`` is given: the last 1 day is used.
-    * ``timespan`` is given and the KQL has no time filter: ``timespan`` is used.
-    * ``timespan`` is given and the KQL also has a time filter: both apply (so the narrower
-      range wins) and a warning is logged.
-
-    A time filter is a ``where`` or ``filter`` clause on ``TimeGenerated``, ``Timestamp`` or a
-    time function such as ``ago()``. One the check cannot see (in a stored function, say) is
-    missed, and one anywhere in the query counts for the whole query, so filter every table the
-    query reads or pass ``timespan``.
-
-    Caching: identical queries are answered from memory, so a relative time range is not
-    re-evaluated on a hit. Failures, partial results and very large results are not cached. Use
-    ``cache=False`` or ``clear_cache()`` for fresh data.
-
-    Args:
-        kql: The KQL query, a non-blank string. With ``target="adx"``, text starting with ``.``
-            is run as a management command, but only ``.show`` commands are allowed; any other
-            raises ``ConfigurationError`` without contacting the service. ADX requests are
-            read-only. With ``target="sentinel"`` or a workspace URL the query must pass the cost
-            guard above.
-        timespan: Sentinel only. A ``timedelta`` (the period ending now), a
-            ``(start, end)`` tuple of datetimes, or a ``(start, timedelta)`` tuple. See the
-            time range rules above. Passing it with ``target="adx"`` raises an error; filter
-            on time in the KQL instead.
-        append: KQL to add after ``kql`` for this call, such as ``"| sample 10"``, so a saved
-            query can be reused with an extra step. It goes on a new line after ``kql`` (so a
-            trailing ``//`` comment does not swallow it) and the combined text is what runs:
-            the checks above, the time range rules and the cache key all see it. Default None
-            (nothing added); otherwise a non-blank string.
-        target: ``"sentinel"`` (default) or ``"adx"``.
-        timeout: Server-side timeout in seconds (default 300); must be a positive
-            ``int`` of at most about 292 years (49 days on Windows). Applies to both targets.
-        cache: If true (default), return a cached result for an identical earlier query and
-            keep this one for later. Pass false to always run the query (the result is not
-            stored and does not replace a cached one). See Caching above.
-        raise_on_partial: If true, a partial result (the service returned some data and an error,
-            or ADX truncated the result at its row or size limit) raises ``PartialResultError``
-            instead of being returned with a warning. Default false.
-        debug: If true, also show this call's DEBUG log records in the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-        profile: If true, also show the query's performance statistics (everything the service
-            returns: CPU, memory, cache, data scanned, execution time ...) as a table in the
-            notebook cell's output; the returned DataFrame is unchanged. The query always runs
-            fresh, as with ``cache=False``, and on Sentinel it also bypasses the Log Analytics
-            response cache (``Cache-Control: no-cache``). Default false.
-
-    Returns:
-        The first result table, or an empty DataFrame if the query returned none. Sentinel
-        datetime columns are UTC-aware and nested ``dynamic`` values are copies.
-        ``df.attrs["kql_types"]``: each column's KQL type (``"long"``, ``"dynamic"`` ...).
-        ``df.attrs["visualization"]``: the render spec (``"visualization"`` is the lower-case chart
-        type, plus the query's render properties), only if the query ends in ``| render ...``.
-        ``df.attrs["partial"]``: True if only partial data was returned (with a warning), False
-        otherwise.
-        A Sentinel ``UserWarning`` is emitted when the time range starts before a table's
-        Analytics retention: older rows are in long-term retention and are not read.
-
-    Raises:
-        ConfigurationError: Invalid arguments, environment variables or KQL, or the cost guard
-            rejects the query. Also a ``ValueError``.
-        QueryError: The service rejected or failed the query, or the table plans could not be
-            verified (the query is then not sent). ``QueryThrottledError``, ``QueryConnectionError``
-            and ``QueryTransientError`` mark failures worth retrying; none is exported.
-        PartialResultError: Only with ``raise_on_partial=True``: the result was partial (Sentinel
-            partial result, or ADX truncation). A ``QueryError``; ``partial_error`` holds the
-            service error and ``partial_data`` the list of DataFrames received so far (each with
-            ``attrs["partial"]`` True).
-
-    Example:
-        >>> from datetime import timedelta
-        >>> from security_notebook_tools import exec_query
-        >>> df = exec_query("SigninLogs | take 100")  # last 1 day by default
-        >>> df = exec_query("SigninLogs | where TimeGenerated > ago(7d)")  # set in query
-        >>> df = exec_query("SigninLogs | take 100", timedelta(days=7))  # explicit range
-        >>> df = exec_query("SigninLogs", append="| sample 10")  # 10 sample rows
-        >>> df = exec_query("Events | take 100", target="adx", timeout=600)
-        >>> tables = exec_query(".show tables", target="adx")  # management command
-        >>> # With $ADX_CLUSTER_URI set to a workspace URL:
-        >>> df = exec_query(
-        ...     "SigninLogs | where TimeGenerated > ago(7d)"
-        ...     " | make-series n=count() on TimeGenerated step 1h"
-        ...     " | extend (a, s, b) = series_decompose_anomalies(n)"
-        ...     " | render anomalychart with (anomalycolumns=a)",
-        ...     target="adx",
-        ... )
+    Sentinel queries pass the best-effort cost guard (docs/cost-guard.md): only Analytics-plan
+    tables may be read.
+    See docs/api.md for the arguments, return value and errors.
     """
     with public_call(
         logger,
@@ -967,42 +816,8 @@ def exec_query_file(
 ) -> pd.DataFrame:
     """Run the KQL in a ``.kql`` file with ``exec_query``.
 
-    The file is read as UTF-8 on every call (a leading byte order mark is dropped and line endings
-    become LF), and its text is passed to ``exec_query`` with the other arguments, so the same
-    validation, cost guard, time range rules and caching apply. The result cache is keyed by the
-    KQL text, so an edited file runs as a new query.
-
-    Args:
-        path: Path to the file, a ``str`` or ``os.PathLike``. Its suffix must be ``.kql``
-            (case-insensitive). A relative path is resolved against the current working
-            directory (the notebook's folder in Jupyter).
-        timespan: As for ``exec_query``.
-        append: As for ``exec_query``: KQL added after the file's text for this call; the file
-            is not changed.
-        target: As for ``exec_query``.
-        timeout: As for ``exec_query``.
-        cache: As for ``exec_query``.
-        raise_on_partial: As for ``exec_query``.
-        debug: As for ``exec_query``.
-        profile: As for ``exec_query``.
-
-    Returns:
-        The DataFrame ``exec_query`` returns for the file's text (and ``append``).
-
-    Raises:
-        ConfigurationError: ``path`` is not a ``str`` or ``os.PathLike``, does not end in
-            ``.kql``, cannot be read (missing, not a regular file such as a directory or
-            pipe, a path with a null byte, no permission), is over 4 MiB or is not valid UTF-8, or
-            ``exec_query`` raises it for the file's text or the other arguments. It is also a
-            ``ValueError``.
-        QueryError: As for ``exec_query``.
-        PartialResultError: As for ``exec_query``.
-
-    Example:
-        >>> from security_notebook_tools import exec_query_file
-        >>> df = exec_query_file("queries/failed_signins.kql")
-        >>> df = exec_query_file("queries/failed_signins.kql", append="| sample 10")
-        >>> df = exec_query_file("queries/events.kql", target="adx")
+    The file is read on every call, so an edited file runs as a new query.
+    See docs/api.md for the arguments, return value and errors.
     """
     with public_call(logger, "exec_query_file", target=target, debug=debug):
         return exec_query(
@@ -1021,6 +836,11 @@ def exec_query_file(
 MAX_RUNS = 100
 
 
+def _check_int_range(name: str, value: Any, low: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= MAX_RUNS:
+        raise ConfigurationError(f"{name} must be an int from {low} to {MAX_RUNS}, got {value!r}.")
+
+
 def exec_query_runs(
     kql: str,
     runs: int,
@@ -1035,41 +855,8 @@ def exec_query_runs(
 ) -> list[pd.DataFrame]:
     """Run the same query several times, profiled, and return one DataFrame per run.
 
-    Pass the list to ``compare_performance`` for the median and spread. Runs go one after another
-    and, as with ``exec_query(..., profile=True)``, bypass every cache and show no profile table.
-    The ``warmup`` runs go first and are discarded; they count against the service's query limits
-    like any run. Other arguments, the cost guard and time range rules are those of ``exec_query``.
-
-    Args:
-        kql: The KQL query, as for ``exec_query``.
-        runs: How many times to run it, an ``int`` from 1 to 100.
-        timespan: As for ``exec_query``.
-        append: As for ``exec_query``.
-        target: ``"sentinel"`` (default) or ``"adx"``.
-        timeout: Server-side timeout in seconds per run (default 300).
-        warmup: How many unmeasured runs to do first, an ``int`` from 0 to 100. Default 2.
-        raise_on_partial: As for ``exec_query``. Default true: a partial run would skew the
-            timings, and Log Analytics counts it as a failure, so repeating it can get the query
-            blocked for several minutes.
-        debug: If true, also show this call's DEBUG log records in the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Returns:
-        A list of ``runs`` independent DataFrames, in run order. Each has the attributes of
-        ``exec_query(..., profile=True)`` plus ``df.attrs["run"]``, the 1-based run number. If a
-        run, warm-up included, fails, its error is raised and no list is returned.
-
-    Raises:
-        ConfigurationError: ``runs`` or ``warmup`` is out of range, or as for ``exec_query``.
-            Also a ``ValueError``.
-        QueryError: As for ``exec_query``.
-        PartialResultError: As for ``exec_query``.
-
-    Example:
-        >>> from security_notebook_tools import compare_performance, exec_query_runs
-        >>> a = exec_query_runs("SigninLogs | take 100", 5)
-        >>> b = exec_query_runs("SigninLogs | where ResultType == 0 | take 100", 5)
-        >>> compare_performance(a, b, labels=["all", "success"])
+    Pass the list to ``compare_performance``.
+    See docs/api.md for the arguments, return value and errors.
     """
     with public_call(
         logger,
@@ -1084,10 +871,8 @@ def exec_query_runs(
         append=fingerprint(append),
     ) as call:
         kql = _append_kql(kql, append)
-        if isinstance(runs, bool) or not isinstance(runs, int) or not 1 <= runs <= MAX_RUNS:
-            raise ConfigurationError(f"runs must be an int from 1 to {MAX_RUNS}, got {runs!r}.")
-        if isinstance(warmup, bool) or not isinstance(warmup, int) or not 0 <= warmup <= MAX_RUNS:
-            raise ConfigurationError(f"warmup must be an int from 0 to {MAX_RUNS}, got {warmup!r}.")
+        _check_int_range("runs", runs, 1)
+        _check_int_range("warmup", warmup, 0)
 
         def run(kind: str, number: int, total: int) -> pd.DataFrame:
             started = time.perf_counter()
@@ -1122,14 +907,15 @@ def exec_query_runs(
 
 
 def _replacement_runs(
-    replace: str | list[str],
-    values: str | list[str] | list[list[str]],
+    replace: Any,
+    values: Any,
     *,
     ignore_empty: bool = False,
 ) -> list[dict[str, str]]:
-    """Validate ``replace`` and ``values`` and return each run's placeholder-to-value mapping."""
-    if isinstance(replace, str):
-        replace, values = [replace], [values]
+    """Validate ``replace`` and ``values`` and return each run's placeholder-to-value mapping.
+
+    A single placeholder must already be wrapped in a list, with ``values`` wrapped to match.
+    """
     if not isinstance(replace, list) or not replace:
         raise ConfigurationError("replace must be a string or a non-empty list of strings.")
     for placeholder in replace:
@@ -1174,50 +960,8 @@ def exec_query_replace(
 ) -> list[pd.DataFrame]:
     """Run a query once per set of text replacements and return one DataFrame per run.
 
-    Each string in ``replace`` is a placeholder in the KQL and the matching entry of ``values``
-    lists what to put in its place, one value per run: run ``n`` replaces every placeholder with
-    its ``n``-th value. All placeholders are replaced in one pass (longest first, so ``"TEST"``
-    does not match inside ``"TEST1"``, and a value is never replaced again). The text is replaced
-    as is, with no quoting. The runs go one after another, and each is an ``exec_query`` call
-    with the replaced text, so the same validation, cost guard, time range rules and caching
-    apply.
-
-    Args:
-        kql: The KQL query, as for ``exec_query``; it must contain every placeholder.
-        replace: A placeholder, or a list of distinct placeholders: non-empty strings.
-        values: For one placeholder, a string (one run) or a list of strings (one run each). For
-            a list of placeholders, a list with one entry per placeholder, each a string or a list
-            of strings; every entry must have the same number of strings, the number of runs.
-        timespan: As for ``exec_query``.
-        append: As for ``exec_query``: added after ``kql`` before the replacements are made.
-        target: As for ``exec_query``.
-        timeout: As for ``exec_query``, per run.
-        cache: As for ``exec_query``.
-        raise_on_partial: As for ``exec_query``.
-        ignore_empty: If true, empty ``values`` lists (no runs) are accepted: no query is run and
-            an empty list is returned. Default false: they raise.
-        debug: As for ``exec_query``.
-
-    Returns:
-        A list of DataFrames, one per run in the order of the values, each as ``exec_query``
-        returns it (empty if there are no runs and ``ignore_empty`` is true). If a run fails, its
-        error is raised and no list is returned.
-
-    Raises:
-        ConfigurationError: ``replace`` or ``values`` does not have the shape above, a
-            placeholder is not in the KQL, ``ignore_empty`` is not a bool, or ``exec_query``
-            raises it for a run. It is also a
-            ``ValueError``.
-        QueryError: As for ``exec_query``.
-        PartialResultError: As for ``exec_query``.
-
-    Example:
-        >>> from security_notebook_tools import exec_query_replace
-        >>> frames = exec_query_replace(
-        ...     "SigninLogs | where UserPrincipalName == 'USER' and AppDisplayName == 'APP'",
-        ...     ["USER", "APP"],
-        ...     [["alice@contoso.com", "bob@contoso.com"], ["Teams", "Outlook"]],
-        ... )  # two runs: alice and Teams, then bob and Outlook
+    The text is replaced as is, with no quoting.
+    See docs/api.md for the arguments, return value and errors.
     """
     with public_call(
         logger,
@@ -1230,10 +974,12 @@ def exec_query_replace(
         kql = _append_kql(kql, append)
         _check_kql(kql)
         _check_bool("ignore_empty", ignore_empty)
+        if isinstance(replace, str):
+            replace, values = [replace], [values]
         runs = _replacement_runs(replace, values, ignore_empty=ignore_empty)
         if not runs:  # exec_query checks these per run, and there is none
             _check_run_args(timespan, target, timeout, cache, raise_on_partial, debug, False)
-        placeholders = {replace} if isinstance(replace, str) else set(replace)
+        placeholders = set(replace)
         pattern = _placeholder_pattern(placeholders)
         if set(pattern.findall(kql)) != placeholders:
             raise ConfigurationError("Every string in replace must appear in the KQL.")
@@ -1269,40 +1015,7 @@ def exec_query_file_replace(
 ) -> list[pd.DataFrame]:
     """Run the KQL in a ``.kql`` file with ``exec_query_replace``.
 
-    The file is read once per call as for ``exec_query_file``, and its text is passed to
-    ``exec_query_replace`` with the other arguments, so the same replacement rules, validation,
-    cost guard, time range rules and caching apply.
-
-    Args:
-        path: As for ``exec_query_file``; the file's text must contain every placeholder.
-        replace: As for ``exec_query_replace``.
-        values: As for ``exec_query_replace``.
-        timespan: As for ``exec_query``.
-        append: As for ``exec_query_replace``: added after the file's text before the
-            replacements are made; the file is not changed.
-        target: As for ``exec_query``.
-        timeout: As for ``exec_query``, per run.
-        cache: As for ``exec_query``.
-        raise_on_partial: As for ``exec_query``.
-        ignore_empty: As for ``exec_query_replace``.
-        debug: As for ``exec_query``.
-
-    Returns:
-        The list of DataFrames ``exec_query_replace`` returns for the file's text.
-
-    Raises:
-        ConfigurationError: ``path`` is invalid or the file cannot be read, as for
-            ``exec_query_file``, or ``exec_query_replace`` raises it. It is also a ``ValueError``.
-        QueryError: As for ``exec_query``.
-        PartialResultError: As for ``exec_query``.
-
-    Example:
-        >>> from security_notebook_tools import exec_query_file_replace
-        >>> frames = exec_query_file_replace(
-        ...     "queries/signins_by_user.kql",  # contains 'USER'
-        ...     "USER",
-        ...     ["alice@contoso.com", "bob@contoso.com"],
-        ... )  # two runs: alice, then bob
+    See docs/api.md for the arguments, return value and errors.
     """
     with public_call(logger, "exec_query_file_replace", target=target, debug=debug):
         return exec_query_replace(

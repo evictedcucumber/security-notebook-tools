@@ -10,9 +10,10 @@ from datetime import datetime
 from typing import Any, NamedTuple
 
 import pandas as pd
+from pandas.io.formats.style import Styler
 
 from ._log import describe_exception
-from ._profile import _in_ipython, _parse_timespan
+from ._util import _in_ipython, _parse_timespan
 
 logger = logging.getLogger("security_notebook_tools.profile_render")
 
@@ -38,11 +39,11 @@ def fmt_bytes(value: float) -> str:
     """Bytes scaled to B, KiB, MiB, GiB or TiB with one decimal."""
     if abs(round(value)) < 1024:
         return f"{round(value)} B"
-    for unit in ("KiB", "MiB", "GiB", "TiB"):
+    for unit in ("KiB", "MiB", "GiB"):
         value /= 1024
-        if abs(round(value, 1)) < 1024 or unit == "TiB":
+        if abs(round(value, 1)) < 1024:
             return f"{value:.1f} {unit}"
-    raise AssertionError  # pragma: no cover
+    return f"{value / 1024:.1f} TiB"
 
 
 def fmt_seconds(value: float) -> str:
@@ -98,20 +99,62 @@ class Row(NamedTuple):
     share: float | None = None
 
 
+Getter = Callable[[Stats], float | None]
 Builder = Callable[[Stats], "tuple[str, float | None] | None"]
+LOWER, HIGHER, NEUTRAL = -1, 1, 0
+FORMATS: dict[str, Callable[[float], str]] = {
+    "seconds": fmt_seconds,
+    "bytes": fmt_bytes,
+    "count": fmt_count,
+    "percent": "{:.1f}%".format,
+}
 
 
-def _value(name: str, fmt: Callable[[float], str], seconds: bool = False) -> Builder:
-    def build(stats: Stats):
-        number = stats.seconds(name) if seconds else stats.number(name)
-        return None if number is None else (fmt(number), None)
+class Metric(NamedTuple):
+    """One row of the profile summary and of the performance comparison."""
 
-    return build
+    section: str
+    name: str
+    unit: str
+    direction: int
+    get: Getter | None  # None: not a number, so left out of the comparison
+    build: Builder | None = None  # the summary's cell, when it is not just the formatted number
+    summary_name: str | None = None  # the summary's row name, when it differs
+
+    def cell(self, stats: Stats) -> tuple[str, float | None] | None:
+        """The value and share the summary shows, or None without data."""
+        if self.build is not None:
+            return self.build(stats)
+        value = self.get(stats) if self.get is not None else None
+        return None if value is None else (FORMATS[self.unit](value), None)
+
+
+def _number(key: str) -> Getter:
+    return lambda s: s.number(key)
+
+
+def _seconds(key: str) -> Getter:
+    return lambda s: s.seconds(key)
+
+
+def _shape(index: int) -> Getter:
+    return lambda s: None if s.shape is None else float(s.shape[index])
+
+
+def _share(hit: str, total: str) -> Getter:
+    def get(stats: Stats) -> float | None:
+        a, b = stats.number(hit), stats.number(total)
+        return None if a is None or not b else a / b * 100
+
+    return get
+
+
+def _hit_ratio(hit: str, miss: str) -> Getter:
+    return lambda s: ratio(s.number(hit), s.number(miss))
 
 
 def _of_total(part: str, total: str, fmt: Callable[[float], str] = fmt_count) -> Builder:
-
-    def build(stats: Stats):
+    def build(stats: Stats) -> tuple[str, float | None] | None:
         a, b = stats.number(part), stats.number(total)
         if a is None or not b:
             return None
@@ -121,8 +164,7 @@ def _of_total(part: str, total: str, fmt: Callable[[float], str] = fmt_count) ->
 
 
 def _hit_miss(hit: str, miss: str) -> Builder:
-
-    def build(stats: Stats):
+    def build(stats: Stats) -> tuple[str, float | None] | None:
         a, b = stats.number(hit), stats.number(miss)
         if a is None or b is None:
             return None
@@ -131,7 +173,7 @@ def _hit_miss(hit: str, miss: str) -> Builder:
     return build
 
 
-def _time_range(stats: Stats):
+def _time_range(stats: Stats) -> tuple[str, None] | None:
     low, high = (
         stats.get("inputdatasetstatistics.extents.scannedmindatetime"),
         stats.get("inputdatasetstatistics.extents.scannedmaxdatetime"),
@@ -139,53 +181,96 @@ def _time_range(stats: Stats):
     return None if low is None or high is None else (f"{low} → {high}", None)
 
 
-def _returned(index: int) -> Builder:
-    def build(stats: Stats):
-        return None if stats.shape is None else (fmt_count(stats.shape[index]), None)
-
-    return build
-
-
 USAGE = "resourceusage."
 INPUT = "inputdatasetstatistics."
 SHARDS = USAGE + "cache.shards."
-_SPEC: list[tuple[str, str, Builder]] = [
-    ("Time", "Wall time (client)", _value("clientelapsedseconds", fmt_seconds)),
-    ("Time", "Execution time (service)", _value("executiontime", fmt_seconds, seconds=True)),
-    ("CPU", "Total", _value(USAGE + "cpu.totalcpu", fmt_seconds, seconds=True)),
-    ("CPU", "User", _value(USAGE + "cpu.user", fmt_seconds, seconds=True)),
-    ("CPU", "Kernel", _value(USAGE + "cpu.kernel", fmt_seconds, seconds=True)),
-    ("Memory", "Peak per node", _value(USAGE + "memory.peakpernode", fmt_bytes)),
-    ("Data scanned", "Rows scanned", _of_total(INPUT + "rows.scanned", INPUT + "rows.total")),
-    (
+_ROWS = (INPUT + "rows.scanned", INPUT + "rows.total")
+_EXTENTS = (INPUT + "extents.scanned", INPUT + "extents.total")
+_MEMORY = (USAGE + "cache.memory.hits", USAGE + "cache.memory.total")
+_DISK = (USAGE + "cache.disk.hits", USAGE + "cache.disk.total")
+_HOT = (SHARDS + "hot.hitbytes", SHARDS + "hot.missbytes")
+_COLD = (SHARDS + "cold.hitbytes", SHARDS + "cold.missbytes")
+METRICS = [
+    Metric("Time", "Wall time (client)", "seconds", LOWER, _number("clientelapsedseconds")),
+    Metric("Time", "Execution time (service)", "seconds", LOWER, _seconds("executiontime")),
+    Metric("CPU", "Total", "seconds", LOWER, _seconds(USAGE + "cpu.totalcpu")),
+    Metric("CPU", "User", "seconds", LOWER, _seconds(USAGE + "cpu.user")),
+    Metric("CPU", "Kernel", "seconds", LOWER, _seconds(USAGE + "cpu.kernel")),
+    Metric("Memory", "Peak per node", "bytes", LOWER, _number(USAGE + "memory.peakpernode")),
+    Metric("Data scanned", "Rows scanned", "count", LOWER, _number(_ROWS[0]), _of_total(*_ROWS)),
+    Metric(
         "Data scanned",
+        "Extents scanned",
+        "count",
+        LOWER,
+        _number(_EXTENTS[0]),
+        _of_total(*_EXTENTS),
         "Extents",
-        _of_total(INPUT + "extents.scanned", INPUT + "extents.total"),
     ),
-    ("Data scanned", "Scanned time range", _time_range),
-    ("Data scanned", "Rowstore rows", _value(INPUT + "rowstores.scannedrows", fmt_count)),
-    ("Data scanned", "Rowstore size", _value(INPUT + "rowstores.scannedvaluessize", fmt_bytes)),
-    (
+    Metric("Data scanned", "Scanned time range", "", NEUTRAL, None, _time_range),
+    Metric(
+        "Data scanned", "Rowstore rows", "count", LOWER, _number(INPUT + "rowstores.scannedrows")
+    ),
+    Metric(
+        "Data scanned",
+        "Rowstore size",
+        "bytes",
+        LOWER,
+        _number(INPUT + "rowstores.scannedvaluessize"),
+    ),
+    Metric(
         "Cache",
+        "Memory cache hit",
+        "percent",
+        HIGHER,
+        _share(*_MEMORY),
+        _of_total(*_MEMORY),
         "Memory cache hits",
-        _of_total(USAGE + "cache.memory.hits", USAGE + "cache.memory.total"),
     ),
-    (
+    Metric(
         "Cache",
+        "Disk cache hit",
+        "percent",
+        HIGHER,
+        _share(*_DISK),
+        _of_total(*_DISK),
         "Disk cache hits",
-        _of_total(USAGE + "cache.disk.hits", USAGE + "cache.disk.total"),
     ),
-    ("Cache", "Hot shard hit/miss", _hit_miss(SHARDS + "hot.hitbytes", SHARDS + "hot.missbytes")),
-    (
+    Metric(
         "Cache",
-        "Cold shard hit/miss",
-        _hit_miss(SHARDS + "cold.hitbytes", SHARDS + "cold.missbytes"),
+        "Hot shard hit",
+        "percent",
+        HIGHER,
+        _hit_ratio(*_HOT),
+        _hit_miss(*_HOT),
+        "Hot shard hit/miss",
     ),
-    ("Cache", "Bypass", _value(SHARDS + "bypassbytes", fmt_bytes)),
-    ("Network", "Inter-cluster", _value(USAGE + "network.interclustertotalbytes", fmt_bytes)),
-    ("Network", "Cross-cluster", _value(USAGE + "network.crossclustertotalbytes", fmt_bytes)),
-    ("Result", "Rows returned", _returned(0)),
-    ("Result", "Columns returned", _returned(1)),
+    Metric(
+        "Cache",
+        "Cold shard hit",
+        "percent",
+        HIGHER,
+        _hit_ratio(*_COLD),
+        _hit_miss(*_COLD),
+        "Cold shard hit/miss",
+    ),
+    Metric("Cache", "Bypass", "bytes", LOWER, _number(SHARDS + "bypassbytes")),
+    Metric(
+        "Network",
+        "Inter-cluster",
+        "bytes",
+        LOWER,
+        _number(USAGE + "network.interclustertotalbytes"),
+    ),
+    Metric(
+        "Network",
+        "Cross-cluster",
+        "bytes",
+        LOWER,
+        _number(USAGE + "network.crossclustertotalbytes"),
+    ),
+    Metric("Result", "Rows returned", "count", NEUTRAL, _shape(0)),
+    Metric("Result", "Columns returned", "count", NEUTRAL, _shape(1)),
 ]
 
 
@@ -204,16 +289,16 @@ def _table_rows(stats: Stats) -> list[Row]:
 def summary_rows(stats: Stats) -> list[Row]:
     """The summary rows with data, in section order; a note if the service sent no statistics."""
     rows = []
-    for section, metric, build in _SPEC:
-        if (built := build(stats)) is not None:
-            rows.append(Row(section, metric, *built))
+    for metric in METRICS:
+        if (cell := metric.cell(stats)) is not None:
+            rows.append(Row(metric.section, metric.summary_name or metric.name, *cell))
     rows += _table_rows(stats)
     if not {r.section for r in rows} - {"Time", "Result"}:
         rows.append(Row("Note", "Statistics", _NO_STATISTICS))
     return rows
 
 
-def _summary_styler(rows: list[Row], caption: str):
+def _summary_styler(rows: list[Row], caption: str) -> Styler:
     index = pd.MultiIndex.from_tuples([(r.section, r.metric) for r in rows])
     frame = pd.DataFrame(
         {"Value": [r.value for r in rows], "Share": [r.share for r in rows]}, index=index
@@ -260,25 +345,21 @@ def _span_label(start: datetime, end: datetime) -> str:
     return f"{start:{fmt}} → {end:{fmt}}"
 
 
-_WINDOW_COLUMNS: dict[str, Callable[[Stats], float | None]] = {
-    "Execution time": lambda s: s.seconds("executiontime"),
-    "CPU total": lambda s: s.seconds(USAGE + "cpu.totalcpu"),
-    "Peak memory": lambda s: s.number(USAGE + "memory.peakpernode"),
-    "Rows scanned": lambda s: s.number(INPUT + "rows.scanned"),
-    "Hot cache hit": lambda s: ratio(
-        s.number(SHARDS + "hot.hitbytes"), s.number(SHARDS + "hot.missbytes")
+# Window table column: how to read it from a window's statistics, and how to format it.
+_WINDOW_COLUMNS: dict[str, tuple[Callable[[Stats], float | None], Callable[[float], str]]] = {
+    "Execution time": (lambda s: s.seconds("executiontime"), fmt_seconds),
+    "CPU total": (lambda s: s.seconds(USAGE + "cpu.totalcpu"), fmt_seconds),
+    "Peak memory": (lambda s: s.number(USAGE + "memory.peakpernode"), fmt_bytes),
+    "Rows scanned": (lambda s: s.number(INPUT + "rows.scanned"), fmt_count),
+    "Hot cache hit": (
+        lambda s: ratio(s.number(SHARDS + "hot.hitbytes"), s.number(SHARDS + "hot.missbytes")),
+        "{:.1f}%".format,
     ),
-}
-_WINDOW_FORMAT: dict[str, Callable[[float], str]] = {
-    "Execution time": fmt_seconds,
-    "CPU total": fmt_seconds,
-    "Peak memory": fmt_bytes,
-    "Rows scanned": fmt_count,
-    "Hot cache hit": "{:.1f}%".format,
 }
 
 
 def ratio(hit: float | None, miss: float | None) -> float | None:
+    """The hit share in percent, or None if either is missing or both are zero."""
     if hit is None or miss is None or hit + miss == 0:
         return None
     return hit / (hit + miss) * 100
@@ -291,7 +372,7 @@ def window_table(windows: list[dict[str, Any]]) -> tuple[pd.DataFrame, str]:
         stats = Stats(w)
         rows.append(
             {"Window": _span_label(w["window_start"], w["window_end"])}
-            | {name: get(stats) for name, get in _WINDOW_COLUMNS.items()}
+            | {name: get(stats) for name, (get, _) in _WINDOW_COLUMNS.items()}
         )
     frame = pd.DataFrame(rows, columns=["Window", *_WINDOW_COLUMNS]).astype(
         dict.fromkeys(_WINDOW_COLUMNS, "float")
@@ -306,10 +387,10 @@ def window_table(windows: list[dict[str, Any]]) -> tuple[pd.DataFrame, str]:
     return frame.reset_index(drop=True), caption
 
 
-def _windows_styler(frame: pd.DataFrame, caption: str):
+def _windows_styler(frame: pd.DataFrame, caption: str) -> Styler:
     return (
         frame.style.hide(axis="index")
-        .format(_WINDOW_FORMAT, na_rep="")
+        .format({c: fmt for c, (_, fmt) in _WINDOW_COLUMNS.items()}, na_rep="")
         .bar(subset=[c for c in _WINDOW_COLUMNS if frame[c].max() > 0], vmin=0, color=BAR_COLOR)
         .set_caption(caption)
     )
@@ -318,7 +399,7 @@ def _windows_styler(frame: pd.DataFrame, caption: str):
 def _windows_text(frame: pd.DataFrame, caption: str) -> str:
     body = [
         [row["Window"]]
-        + ["" if pd.isna(row[c]) else _WINDOW_FORMAT[c](row[c]) for c in _WINDOW_COLUMNS]
+        + ["" if pd.isna(row[c]) else _WINDOW_COLUMNS[c][1](row[c]) for c in _WINDOW_COLUMNS]
         for _, row in frame.iterrows()
     ]
     return f"{caption}\n" + _text_table(["Window", *_WINDOW_COLUMNS], body)
@@ -332,7 +413,7 @@ def window_chart(windows: list[dict[str, Any]]) -> Any:
     stats = [Stats(w) for w in windows]
     frame = pd.DataFrame(
         {"Window start": [w["window_start"] for w in windows]}
-        | {c: pd.Series([_WINDOW_COLUMNS[c](s) for s in stats], dtype="float") for c in columns}
+        | {c: pd.Series([_WINDOW_COLUMNS[c][0](s) for s in stats], dtype="float") for c in columns}
     )
     frame = frame.dropna(subset=["Execution time"]).dropna(axis=1, how="all")
     if len(frame) < 2:
@@ -347,14 +428,6 @@ def window_chart(windows: list[dict[str, Any]]) -> Any:
     except PlotlyMissingError:
         logger.debug("Plotly is not installed; skipping the window chart")
         return None
-
-
-class _Html:
-    def __init__(self, html: str) -> None:
-        self.html = html
-
-    def _repr_html_(self) -> str:
-        return self.html
 
 
 def _emit(items: list[Any], text: list[str]) -> None:
@@ -373,8 +446,10 @@ def show_profile(profile: dict[str, Any], shape: tuple[int, int] | None = None) 
         stats = Stats(profile, shape)
         rows = summary_rows(stats)
         items: list[Any] = [_summary_styler(rows, CAPTION)] if _in_ipython() else []
-        if (details := _unused_html(profile, stats)) and items:
-            items.append(_Html(details))
+        if items and (details := _unused_html(profile, stats)):
+            from IPython.display import HTML
+
+            items.append(HTML(details))
         _emit(items, [_summary_text(rows, CAPTION)])
     except Exception as exc:
         logger.warning("Could not show the query profile: %s", describe_exception(exc))

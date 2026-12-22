@@ -10,6 +10,7 @@ from security_notebook_tools._timerange import (
     DEFAULT_TIMESPAN,
     _as_utc,
     has_time_filter,
+    normalize_timespan,
     resolve_timespan,
     timespan_start,
     validate_timespan,
@@ -219,3 +220,36 @@ def test_warn_retention_never_raises_when_the_policy_fails(retention_client, rec
     retention_client.get_policy.side_effect = RuntimeError("no ARM")
     retention_client.warn_retention("Syslog | take 1", timedelta(days=200))
     assert len(recwarn) == 0
+
+
+def test_normalize_timespan_none_and_timedelta_pass_through():
+    assert normalize_timespan(None) is None
+    span = timedelta(hours=2)
+    assert normalize_timespan(span) is span
+
+
+def test_normalize_timespan_reads_naive_datetimes_as_utc():
+    start, end = datetime(2026, 10, 1), datetime(2026, 10, 2)
+    assert normalize_timespan((start, end)) == (start.replace(tzinfo=UTC), end.replace(tzinfo=UTC))
+
+
+def test_normalize_timespan_keeps_a_timedelta_end():
+    start = datetime(2026, 10, 1)
+    out = normalize_timespan((start, timedelta(hours=1)))
+    assert out == (start.replace(tzinfo=UTC), timedelta(hours=1))
+
+
+def test_normalize_timespan_keeps_aware_datetimes_unchanged():
+    zone = timezone(timedelta(hours=2))
+    start, end = datetime(2026, 10, 1, tzinfo=zone), datetime(2026, 10, 2, tzinfo=UTC)
+    out = normalize_timespan((start, end))
+    assert out == (start, end)
+    assert out[0].utcoffset() == timedelta(hours=2)
+
+
+def test_normalize_timespan_equal_instants_compare_equal():
+    naive = normalize_timespan((datetime(2026, 10, 1), datetime(2026, 10, 2)))
+    aware = normalize_timespan(
+        (datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC))
+    )
+    assert naive == aware

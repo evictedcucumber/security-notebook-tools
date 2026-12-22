@@ -2,27 +2,12 @@ import os
 from datetime import timedelta
 from unittest import mock
 
-import pandas as pd
 import pytest
 
 import security_notebook_tools as snt
 from security_notebook_tools import _query, _sentinel
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._tablepolicy import TablePolicy
-
-
-@pytest.fixture
-def sentinel(monkeypatch):
-    monkeypatch.setenv("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111")
-    monkeypatch.setenv("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222")
-    monkeypatch.setenv("SENTINEL_RESOURCE_GROUP", "rg")
-    monkeypatch.setenv("SENTINEL_WORKSPACE_NAME", "sentinel-ws")
-    with (
-        mock.patch("security_notebook_tools._query.SentinelClient") as cls,
-        mock.patch("security_notebook_tools._query.get_credential"),
-    ):
-        cls.return_value.query_tables.return_value = [pd.DataFrame({"a": [1]}), pd.DataFrame()]
-        yield cls
 
 
 @pytest.mark.parametrize("as_str", [False, True])
@@ -32,7 +17,7 @@ def test_runs_file_text_unchanged(sentinel, tmp_path, as_str):
     file.write_bytes(kql.encode())
     df = snt.exec_query_file(str(file) if as_str else file)
     assert list(df.columns) == ["a"]
-    args = sentinel.return_value.query_tables.call_args.args
+    args = sentinel[0].return_value.query_tables.call_args.args
     assert args[0] == kql
 
 
@@ -40,14 +25,14 @@ def test_strips_utf8_bom(sentinel, tmp_path):
     file = tmp_path / "q.kql"
     file.write_bytes(b"\xef\xbb\xbfT | take 1")
     snt.exec_query_file(file)
-    assert sentinel.return_value.query_tables.call_args.args[0] == "T | take 1"
+    assert sentinel[0].return_value.query_tables.call_args.args[0] == "T | take 1"
 
 
 def test_uppercase_suffix_accepted(sentinel, tmp_path):
     file = tmp_path / "q.KQL"
     file.write_text("T")
     snt.exec_query_file(file)
-    sentinel.return_value.query_tables.assert_called_once()
+    sentinel[0].return_value.query_tables.assert_called_once()
 
 
 def test_forwards_arguments(tmp_path):
@@ -99,14 +84,14 @@ def test_wrong_suffix(sentinel, tmp_path, name):
     file.write_text("T")
     with pytest.raises(ConfigurationError, match=r"\.kql"):
         snt.exec_query_file(file)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 @pytest.mark.parametrize("bad", [1, None, b"q.kql"])
 def test_non_path_type(sentinel, bad):
     with pytest.raises(ConfigurationError, match="str or os.PathLike"):
         snt.exec_query_file(bad)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_missing_file(sentinel, tmp_path):
@@ -114,14 +99,14 @@ def test_missing_file(sentinel, tmp_path):
         snt.exec_query_file(tmp_path / "missing.kql")
     assert isinstance(info.value.__cause__, OSError)
     assert isinstance(info.value, ValueError)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_directory(sentinel, tmp_path):
     (tmp_path / "x.kql").mkdir()
     with pytest.raises(ConfigurationError, match="Could not read.*not a regular file"):
         snt.exec_query_file(tmp_path / "x.kql")
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 @pytest.mark.skipif(
@@ -137,7 +122,7 @@ def test_unreadable_file(sentinel, tmp_path):
     finally:
         file.chmod(0o600)
     assert isinstance(info.value.__cause__, PermissionError)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_file_over_size_cap_is_refused(sentinel, tmp_path):
@@ -145,24 +130,17 @@ def test_file_over_size_cap_is_refused(sentinel, tmp_path):
     file.write_bytes(b"T" * (_query.MAX_FILE_BYTES + 1))
     with pytest.raises(ConfigurationError, match="at most"):
         snt.exec_query_file(file)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_file_at_size_cap_is_read(sentinel, tmp_path):
     file = tmp_path / "q.kql"
     file.write_bytes(b"T" * _query.MAX_FILE_BYTES)
     snt.exec_query_file(file)
-    assert len(sentinel.return_value.query_tables.call_args.args[0]) == _query.MAX_FILE_BYTES
+    assert len(sentinel[0].return_value.query_tables.call_args.args[0]) == _query.MAX_FILE_BYTES
 
 
-def test_cost_guard_applies_to_file_text(monkeypatch, tmp_path):
-    for var, value in (
-        ("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111"),
-        ("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222"),
-        ("SENTINEL_RESOURCE_GROUP", "rg"),
-        ("SENTINEL_WORKSPACE_NAME", "sentinel-ws"),
-    ):
-        monkeypatch.setenv(var, value)
+def test_cost_guard_applies_to_file_text(sentinel_env, tmp_path):
     policy = TablePolicy(
         customer_id="11111111-1111-1111-1111-111111111111",
         tables={"signinlogs": ("SigninLogs", "Analytics"), "basic_cl": ("Basic_CL", "Basic")},
@@ -183,7 +161,7 @@ def test_null_byte_in_path(sentinel):
     with pytest.raises(ConfigurationError, match="Could not read") as info:
         snt.exec_query_file("a\x00b.kql")
     assert isinstance(info.value.__cause__, ValueError)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
@@ -191,7 +169,7 @@ def test_named_pipe_is_refused_without_opening_it(sentinel, tmp_path):
     os.mkfifo(tmp_path / "x.kql")  # opening it for reading would block forever
     with pytest.raises(ConfigurationError, match="not a regular file"):
         snt.exec_query_file(tmp_path / "x.kql")
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_invalid_utf8(sentinel, tmp_path):
@@ -200,7 +178,7 @@ def test_invalid_utf8(sentinel, tmp_path):
     with pytest.raises(ConfigurationError, match="not valid UTF-8") as info:
         snt.exec_query_file(file)
     assert isinstance(info.value.__cause__, UnicodeDecodeError)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 @pytest.mark.parametrize("content", ["", "  \n\t\n", "\ufeff"])
@@ -209,14 +187,14 @@ def test_blank_file(sentinel, tmp_path, content):
     file.write_text(content, encoding="utf-8")
     with pytest.raises(ConfigurationError):
         snt.exec_query_file(file)
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_crlf_normalised_to_lf(sentinel, tmp_path):
     file = tmp_path / "q.kql"
     file.write_bytes(b"T\r\n| take 1\r\n")
     snt.exec_query_file(file)
-    assert sentinel.return_value.query_tables.call_args.args[0] == "T\n| take 1\n"
+    assert sentinel[0].return_value.query_tables.call_args.args[0] == "T\n| take 1\n"
 
 
 def test_file_replace_runs_once_per_value(sentinel, tmp_path):
@@ -224,7 +202,7 @@ def test_file_replace_runs_once_per_value(sentinel, tmp_path):
     file.write_text("T | where a == 'X'\n")
     frames = snt.exec_query_file_replace(file, "X", ["a", "b"])
     assert len(frames) == 2
-    sent = [c.args[0] for c in sentinel.return_value.query_tables.call_args_list]
+    sent = [c.args[0] for c in sentinel[0].return_value.query_tables.call_args_list]
     assert sent == ["T | where a == 'a'\n", "T | where a == 'b'\n"]
 
 
@@ -232,7 +210,7 @@ def test_file_replace_applies_append_and_leaves_file_unchanged(sentinel, tmp_pat
     file = tmp_path / "q.kql"
     file.write_text("T")
     snt.exec_query_file_replace(file, "N", "5", append="| take N")
-    assert sentinel.return_value.query_tables.call_args.args[0] == "T\n| take 5"
+    assert sentinel[0].return_value.query_tables.call_args.args[0] == "T\n| take 5"
     assert file.read_text() == "T"
 
 
@@ -241,7 +219,7 @@ def test_file_replace_file_errors(sentinel, tmp_path, name):
     (tmp_path / "q.txt").write_text("T X")
     with pytest.raises(ConfigurationError):
         snt.exec_query_file_replace(tmp_path / name, "X", "a")
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_file_replace_missing_placeholder(sentinel, tmp_path):
@@ -249,11 +227,45 @@ def test_file_replace_missing_placeholder(sentinel, tmp_path):
     file.write_text("T | take 1")
     with pytest.raises(ConfigurationError):
         snt.exec_query_file_replace(file, "X", "a")
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
 
 
 def test_file_replace_ignore_empty(sentinel, tmp_path):
     file = tmp_path / "q.kql"
     file.write_text("T X")
     assert snt.exec_query_file_replace(file, "X", [], ignore_empty=True) == []
-    sentinel.return_value.query_tables.assert_not_called()
+    sentinel[0].return_value.query_tables.assert_not_called()
+
+
+def test_file_replace_forwards_arguments(tmp_path):
+    file = tmp_path / "q.kql"
+    file.write_text("T | where a == 'X'")
+    span = timedelta(days=3)
+    with mock.patch("security_notebook_tools._query.exec_query_replace") as eqr:
+        result = snt.exec_query_file_replace(
+            file,
+            "X",
+            ["a", "b"],
+            span,
+            append="| take 1",
+            target="adx",
+            timeout=60,
+            cache=False,
+            raise_on_partial=True,
+            ignore_empty=True,
+            debug=True,
+        )
+    assert result is eqr.return_value
+    eqr.assert_called_once_with(
+        "T | where a == 'X'",
+        "X",
+        ["a", "b"],
+        span,
+        append="| take 1",
+        target="adx",
+        timeout=60,
+        cache=False,
+        raise_on_partial=True,
+        ignore_empty=True,
+        debug=True,
+    )

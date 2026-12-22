@@ -32,6 +32,23 @@ def agg_name(func: str | Callable[..., Any]) -> str:
     return func if isinstance(func, str) else getattr(func, "__name__", repr(func))
 
 
+def agg_log_name(func: Any) -> str | None:
+    """The name of ``func`` for log records, or None."""
+    return agg_name(func) if callable(func) or isinstance(func, str) else None
+
+
+def df_shape(df: Any) -> tuple[int | None, int | None]:
+    """The (rows, columns) of ``df`` for log records; Nones if it has no shape."""
+    shape = getattr(df, "shape", None)
+    return (shape[0], shape[1]) if shape else (None, None)
+
+
+def _check_agg_func(agg_func: Any, expected: str) -> None:
+    """Raise ``ConfigurationError`` unless ``agg_func`` is a non-empty name or a callable."""
+    if not callable(agg_func) and not (isinstance(agg_func, str) and agg_func):
+        raise ConfigurationError(f"agg_func must be {expected}, got {agg_func!r}.")
+
+
 def _names(value: str | Sequence[str], label: str) -> list[str]:
     items = [value] if isinstance(value, str) else list(value)
     if not items:
@@ -61,10 +78,7 @@ def _check_agg_args(
     both = [name for name in keys if name in cols]
     if both:
         raise ConfigurationError(f"{both} cannot be in both merge_on and agg_column.")
-    if not callable(agg_func) and not (isinstance(agg_func, str) and agg_func):
-        raise ConfigurationError(
-            f"agg_func must be a function name or a callable, got {agg_func!r}."
-        )
+    _check_agg_func(agg_func, "a function name or a callable")
     return keys, cols
 
 

@@ -47,10 +47,10 @@ def _window_no(timespan) -> int:
 
 @contextmanager
 def _now_is(now):
-    """Make ``datetime.now`` in the batch module return ``now``."""
+    """Make ``datetime.now`` in the batch module return ``now``; yields the patched ``datetime``."""
     with mock.patch.object(_batch, "datetime", wraps=datetime) as fake:
         fake.now.return_value = now
-        yield
+        yield fake
 
 
 def _join_workers():
@@ -59,6 +59,77 @@ def _join_workers():
     for worker in workers:
         worker.join(10)
     assert not [w for w in workers if w.is_alive()]
+
+
+def _days(n):
+    return D0 + timedelta(days=n)
+
+
+HOUR = timedelta(hours=1)
+
+
+def _hourly_rows(timespan):
+    """The hours (since D0) that start inside the window, so any split has the same rows."""
+    start, end = timespan
+    first = -(-(start - D0) // HOUR)  # ceiling
+    last = -(-(end - D0) // HOUR)
+    df = pd.DataFrame({"h": list(range(first, last))})
+    df.attrs["kql_types"] = {"h": "long"}
+    return df
+
+
+def _one_row(timespan):
+    return pd.DataFrame({"a": [1]})
+
+
+def _reset(message="Sentinel query failed: could not reach the service: [Errno 104]"):
+    error = QueryConnectionError(message)
+    error.__cause__ = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    return error
+
+
+def _by_window(handler):
+    """A ``query_tables`` fake that returns ``handler(timespan)`` for each window sent."""
+
+    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+        return handler(timespan)
+
+    return query
+
+
+def _slow_over(limit, seen=None, *, clock=None, cost=0, rows=_hourly_rows):
+    """A query_tables fake: a window longer than ``limit`` times out, the rest returns ``rows``.
+
+    With a ``clock``, every query "runs" ``cost`` seconds on it, before it returns or times out.
+    """
+
+    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+        if seen is not None:
+            seen.append((timespan, kql))
+        if clock is not None:
+            clock.now += cost
+        if timespan[1] - timespan[0] > limit:
+            raise QueryTimeoutError("Sentinel query failed: GatewayTimeout (ADX query timed out)")
+        return [rows(timespan)]
+
+    return query
+
+
+class FakeClock:
+    """A clock the test moves forward by hand: queries "run" for as long as the test says."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock():
+    fake = FakeClock()
+    with mock.patch.object(_batch, "_clock", fake):
+        yield fake
 
 
 def test_windows_interval_beyond_datetime_range_is_one_window():
@@ -83,11 +154,7 @@ def test_aligned_grid_window_count_is_checked_on_the_real_windows(sentinel_cls):
     # 9999.5 intervals long, but off the grid it needs 10,001 aligned windows
     interval = timedelta(hours=1)
     now = datetime(2026, 6, 1, 0, 10, tzinfo=UTC)
-    with (
-        mock.patch.object(_batch, "datetime", wraps=datetime) as clock,
-        pytest.raises(ConfigurationError, match="10001 windows"),
-    ):
-        clock.now.return_value = now
+    with _now_is(now), pytest.raises(ConfigurationError, match="10001 windows"):
         snt.exec_batch_query(
             FILTER, interval * _batch.MAX_WINDOWS - timedelta(minutes=30), interval=interval
         )
@@ -113,7 +180,8 @@ def test_aggregation_failure_keeps_the_merged_frame(sentinel_cls):
 def test_fail_fast_does_not_wait_for_running_windows(sentinel_cls):
     release, two_finished = threading.Event(), threading.Event()
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         if n == 2:
             release.wait(10)  # still running when window 3 fails
@@ -291,7 +359,8 @@ def test_a_throttled_window_lowers_how_many_run_at_once(sentinel_cls, waits):
         reduced.set()
         return False
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         with lock:
             calls[n] = calls.get(n, 0) + 1
@@ -326,35 +395,12 @@ def test_a_throttled_window_lowers_how_many_run_at_once(sentinel_cls, waits):
     assert state["peak_after"] <= 2
 
 
-def _slow_clock():
-    """A clock that moves only when the test says so."""
-    clock = mock.Mock(now=0.0)
-    clock.side_effect = lambda: clock.now
-    return clock
-
-
-def _timing_out_above(clock, longest, cost):
-    """A query that "runs" ``cost`` seconds, and times out on a window longer than ``longest``."""
-
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
-        clock.now += cost
-        if timespan[1] - timespan[0] > longest:
-            raise QueryTimeoutError("GatewayTimeout")
-        return [pd.DataFrame({"a": [1]})]
-
-    return query
-
-
-def test_split_tree_stops_at_the_deadline_with_the_timeout_error(sentinel_cls):
-    clock = _slow_clock()
+def test_split_tree_stops_at_the_deadline_with_the_timeout_error(sentinel_cls, clock):
     # 4 days, 2 days, 1 day: 3 attempts of 400 s reach 4 x 300 s = 1200 s, before 1 hour is tried
-    sentinel_cls.return_value.query_tables.side_effect = _timing_out_above(
-        clock, timedelta(0), cost=400
+    sentinel_cls.return_value.query_tables.side_effect = _slow_over(
+        timedelta(0), clock=clock, cost=400, rows=_one_row
     )
-    with (
-        mock.patch.object(_batch, "_clock", clock),
-        pytest.raises(QueryTimeoutError, match=r"window 1/1\.1\.1 ") as info,
-    ):
+    with pytest.raises(QueryTimeoutError, match=r"window 1/1\.1\.1 ") as info:
         snt.exec_batch_query(
             FILTER,
             D0,
@@ -369,39 +415,35 @@ def test_split_tree_stops_at_the_deadline_with_the_timeout_error(sentinel_cls):
     assert isinstance(info.value.__cause__, _batch._WindowTimeout)
 
 
-def test_split_deadline_only_stops_further_splitting(sentinel_cls):
-    clock = _slow_clock()
+def test_split_deadline_only_stops_further_splitting(sentinel_cls, clock):
     # Only the 4-day window times out; its halves finish after the deadline, which is fine.
-    sentinel_cls.return_value.query_tables.side_effect = _timing_out_above(
-        clock, timedelta(days=2), cost=450
+    sentinel_cls.return_value.query_tables.side_effect = _slow_over(
+        timedelta(days=2), clock=clock, cost=450, rows=_one_row
     )
-    with mock.patch.object(_batch, "_clock", clock):
-        df = snt.exec_batch_query(
-            FILTER,
-            D0,
-            D0 + timedelta(days=4),
-            interval=timedelta(days=4),
-            min_interval=timedelta(hours=1),
-            timeout=300,
-        )
+    df = snt.exec_batch_query(
+        FILTER,
+        D0,
+        D0 + timedelta(days=4),
+        interval=timedelta(days=4),
+        min_interval=timedelta(hours=1),
+        timeout=300,
+    )
     assert len(df) == 2
     assert clock.now > 4 * 300
 
 
-def test_split_deadline_is_per_top_level_window(sentinel_cls):
-    clock = _slow_clock()
-    sentinel_cls.return_value.query_tables.side_effect = _timing_out_above(
-        clock, timedelta(days=2), cost=450
+def test_split_deadline_is_per_top_level_window(sentinel_cls, clock):
+    sentinel_cls.return_value.query_tables.side_effect = _slow_over(
+        timedelta(days=2), clock=clock, cost=450, rows=_one_row
     )
-    with mock.patch.object(_batch, "_clock", clock):
-        df = snt.exec_batch_query(
-            FILTER,
-            D0,
-            D0 + timedelta(days=8),
-            interval=timedelta(days=4),
-            min_interval=timedelta(hours=1),
-            timeout=300,
-        )  # the second window times out after 1200 s, with a deadline of its own
+    df = snt.exec_batch_query(
+        FILTER,
+        D0,
+        D0 + timedelta(days=8),
+        interval=timedelta(days=4),
+        min_interval=timedelta(hours=1),
+        timeout=300,
+    )  # the second window times out after 1200 s, with a deadline of its own
     assert len(df) == 4  # a row per finished window: 2 halves of each
 
 
@@ -432,8 +474,7 @@ def test_batch_windows_and_prefix(sentinel):
 def test_batch_timedelta_start_and_default_end(sentinel):
     cls, _ = sentinel
     fake_now = datetime(2026, 1, 10, 6, tzinfo=UTC)
-    with mock.patch("security_notebook_tools._batch.datetime") as dt:
-        dt.now.return_value = fake_now
+    with _now_is(fake_now):
         snt.exec_batch_query(FILTER, timedelta(hours=5), interval=timedelta(hours=2))
     # Relative to now: cut on the 2-hour grid from the epoch, first and last windows clipped.
     assert _sent_windows(cls) == [
@@ -456,8 +497,7 @@ def test_batch_timedelta_start_with_end_is_not_aligned(sentinel):
 
 def test_batch_relative_rerun_reuses_all_but_the_edge_windows(sentinel):
     cls, _ = sentinel
-    with mock.patch("security_notebook_tools._batch.datetime") as dt:
-        dt.now.return_value = datetime(2026, 1, 10, 6, 15, 30, 123456, tzinfo=UTC)
+    with _now_is(datetime(2026, 1, 10, 6, 15, 30, 123456, tzinfo=UTC)) as dt:
         snt.exec_batch_query(FILTER, timedelta(days=30))
         assert _sdk_calls(cls) == 31  # 29 whole days plus the clipped first and last
         dt.now.return_value = datetime(2026, 1, 10, 6, 47, 2, 654321, tzinfo=UTC)
@@ -473,8 +513,7 @@ def test_batch_relative_rerun_reuses_all_but_the_edge_windows(sentinel):
 
 def test_batch_relative_start_on_the_grid_has_no_sliver_window(sentinel):
     cls, _ = sentinel
-    with mock.patch("security_notebook_tools._batch.datetime") as dt:
-        dt.now.return_value = datetime(2026, 1, 3, tzinfo=UTC)
+    with _now_is(datetime(2026, 1, 3, tzinfo=UTC)):
         snt.exec_batch_query(FILTER, timedelta(days=2))
     assert _sent_windows(cls) == [
         (D0, datetime(2026, 1, 2, tzinfo=UTC)),
@@ -710,10 +749,6 @@ def test_batch_prefix_passes_cost_guard():
 # --- exec_batch_query: parallel windows and throttling retries ----------------------------------
 
 
-def _days(n):
-    return D0 + timedelta(days=n)
-
-
 @pytest.fixture
 def backoff():
     """Patch the retry wait and jitter: no real sleeping, jitter is half the cap."""
@@ -742,7 +777,8 @@ def test_batch_max_workers_is_never_exceeded(sentinel):
     state = {"now": 0, "peak": 0}
     too_many = threading.Event()  # a fourth window started
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if _window_no(timespan) > 1:  # window 1 runs alone, before the pool starts
             with lock:
                 state["now"] += 1
@@ -766,7 +802,8 @@ def test_batch_first_window_runs_alone_on_the_calling_thread(sentinel):
     events = []
     overlap = threading.Event()  # another window started while window 1 was running
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         events.append(("start", n, threading.current_thread()))
         if n == 1:
@@ -787,7 +824,8 @@ def test_batch_results_in_window_order_when_completion_is_reversed(sentinel):
     cls, _ = sentinel
     done = {n: threading.Event() for n in range(1, 5)}
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         if n in (2, 3):  # finish after the window behind them
             assert done[n + 1].wait(10)
@@ -804,7 +842,8 @@ def test_batch_default_is_sequential(sentinel):
     cls, _ = sentinel
     threads = set()
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         threads.add(threading.current_thread())
         return [pd.DataFrame({"a": [1]})]
 
@@ -838,7 +877,8 @@ def test_batch_throttled_window_is_retried(sentinel, backoff, caplog, workers):
     sleeps, caps = backoff
     throttled = []
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         if n == 2 and len(throttled) < 2:
             throttled.append(n)
@@ -938,7 +978,8 @@ def test_batch_fail_fast_stops_running_windows_and_starts_no_more(sentinel):
     called = []
     release = threading.Event()
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         with lock:
             called.append(n)
@@ -1004,7 +1045,8 @@ def test_batch_configuration_error_in_a_window_is_not_wrapped(sentinel):
     cls, _ = sentinel
     bad = ConfigurationError("no")
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if _window_no(timespan) == 3:
             raise bad
         return [pd.DataFrame({"a": [1]})]
@@ -1018,7 +1060,7 @@ def test_batch_configuration_error_in_a_window_is_not_wrapped(sentinel):
 def test_batch_failure_interrupts_a_waiting_retry(sentinel):
     """A window waiting to retry gives up when another window fails; it does not sleep it out."""
     cls, _ = sentinel
-    in_backoff = threading.Event()
+    in_backoff, third_started = threading.Event(), threading.Event()
     interrupted = []
 
     def sleep(delay, stop):
@@ -1026,11 +1068,14 @@ def test_batch_failure_interrupts_a_waiting_retry(sentinel):
         interrupted.append(stop.wait(delay))  # the real wait, so a stop ends it
         return interrupted[-1]
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         n = _window_no(timespan)
         if n == 2:
+            assert third_started.wait(10)  # throttling lowers the limit, so 3 must run first
             raise QueryThrottledError("429")
         if n == 3:
+            third_started.set()
             assert in_backoff.wait(10)
             raise QueryError("w3 failed")
         return [pd.DataFrame({"a": [n]})]
@@ -1288,34 +1333,12 @@ def test_batch_configuration_error_passes_through_unchanged(sentinel, backoff):
 # --- exec_batch_query: timeouts and late connection resets --------------------------------------
 
 
-class FakeClock:
-    """A clock the test moves forward by hand: queries "run" for as long as the test says."""
-
-    def __init__(self):
-        self.now = 0.0
-
-    def __call__(self):
-        return self.now
-
-
-@pytest.fixture
-def clock():
-    fake = FakeClock()
-    with mock.patch.object(_batch, "_clock", fake):
-        yield fake
-
-
-def _reset(message="Sentinel query failed: could not reach the service: [Errno 104]"):
-    error = QueryConnectionError(message)
-    error.__cause__ = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
-    return error
-
-
 def test_batch_late_connection_reset_is_a_timeout_and_not_retried(sentinel, backoff, clock, caplog):
     cls, _ = sentinel
     reset = _reset()
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         clock.now += 270
         raise reset
 
@@ -1344,7 +1367,8 @@ def test_batch_early_connection_reset_is_still_retried(sentinel, backoff, clock)
     ok = [pd.DataFrame({"a": [1]})]
     calls = []
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         calls.append(1)
         clock.now += 5
         if len(calls) == 1:
@@ -1363,7 +1387,8 @@ def test_batch_late_reset_threshold_is_half_of_timeout(sentinel, backoff, clock)
     ok = [pd.DataFrame({"a": [1]})]
     ran = {"for": 149.9}
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         clock.now += ran["for"]
         if cls.return_value.query_tables.call_count == 1:
             raise _reset()
@@ -1382,7 +1407,8 @@ def test_batch_late_reset_threshold_is_half_of_timeout(sentinel, backoff, clock)
 def test_batch_late_reset_threshold_follows_the_timeout_argument(sentinel, backoff, clock):
     cls, _ = sentinel
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         clock.now += 40
         raise _reset()
 
@@ -1401,7 +1427,8 @@ def test_batch_reset_after_an_early_retry_can_still_be_late(sentinel, backoff, c
     cls, _ = sentinel
     durations = iter([2, 280])
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         clock.now += next(durations)
         raise _reset()
 
@@ -1416,7 +1443,8 @@ def test_batch_reset_after_an_early_retry_can_still_be_late(sentinel, backoff, c
 def test_batch_late_reset_in_a_later_window_stops_the_batch(sentinel, backoff, clock, workers):
     cls, _ = sentinel
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if _window_no(timespan) == 3:
             clock.now += 270
             raise _reset()
@@ -1441,31 +1469,6 @@ def test_batch_timeout_error_is_not_retried_and_names_the_window(sentinel, backo
 
 
 # --- exec_batch_query: min_interval splits windows that time out -------------------------------
-
-HOUR = timedelta(hours=1)
-
-
-def _hourly_rows(timespan):
-    """The hours (since D0) that start inside the window, so any split has the same rows."""
-    start, end = timespan
-    first = -(-(start - D0) // HOUR)  # ceiling
-    last = -(-(end - D0) // HOUR)
-    df = pd.DataFrame({"h": list(range(first, last))})
-    df.attrs["kql_types"] = {"h": "long"}
-    return df
-
-
-def _slow_over(limit, seen=None):
-    """A query_tables fake: a window longer than ``limit`` times out, the rest returns rows."""
-
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
-        if seen is not None:
-            seen.append((timespan, kql))
-        if timespan[1] - timespan[0] > limit:
-            raise QueryTimeoutError("Sentinel query failed: GatewayTimeout (ADX query timed out)")
-        return [_hourly_rows(timespan)]
-
-    return query
 
 
 def _unsplit(cls, days, **kwargs):
@@ -1599,7 +1602,8 @@ def test_batch_min_interval_logs_each_split_without_kql(sentinel, caplog):
 def test_batch_min_interval_late_connection_reset_splits_too(sentinel, backoff, clock):
     cls, _ = sentinel
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if timespan[1] - timespan[0] > timedelta(days=1):
             clock.now += 270
             raise _reset()
@@ -1618,7 +1622,8 @@ def test_batch_min_interval_early_reset_is_retried_not_split(sentinel, backoff, 
     seen = []
     ok = [_hourly_rows((D0, _days(1)))]
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         seen.append(timespan)
         if len(seen) == 1:
             clock.now += 3
@@ -1643,7 +1648,8 @@ def test_batch_min_interval_other_errors_are_not_split(sentinel):
 def test_batch_min_interval_error_in_a_half_names_that_half(sentinel):
     cls, _ = sentinel
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if timespan[1] - timespan[0] > timedelta(days=1):
             raise QueryTimeoutError("slow")
         if timespan[0] >= _days(1):
@@ -1662,7 +1668,8 @@ def test_batch_min_interval_a_half_is_retried_when_throttled(sentinel, backoff):
     cls, _ = sentinel
     calls = []
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         calls.append(timespan)
         if timespan[1] - timespan[0] > timedelta(days=1):
             raise QueryTimeoutError("slow")
@@ -1678,11 +1685,26 @@ def test_batch_min_interval_a_half_is_retried_when_throttled(sentinel, backoff):
     assert backoff[0] == [1.0]
 
 
+def _context(stop):
+    """The shared state of a one-hour ``min_interval`` Sentinel batch, stopped by ``stop``."""
+    return _batch._BatchContext(
+        kql=FILTER,
+        target="sentinel",
+        timeout=300,
+        min_interval=HOUR,
+        raise_on_partial=False,
+        profile=False,
+        run=None,
+        limiter=_batch._Concurrency(1),
+        stop=stop,
+    )
+
+
 def test_batch_min_interval_stop_is_honoured_between_halves(sentinel):
     stop = threading.Event()
     seen = []
 
-    def attempt(label, bounds, *args):
+    def attempt(ctx, label, bounds, cache):
         seen.append(label)
         if label == "1/1":
             raise _batch._WindowTimeout("slow", 100.0)
@@ -1693,16 +1715,7 @@ def test_batch_min_interval_stop_is_honoured_between_halves(sentinel):
         mock.patch.object(_batch, "_attempt_window", side_effect=attempt),
         pytest.raises(_batch._Stopped),
     ):
-        _batch._run_or_split(
-            "1/1",
-            (D0, _days(2)),
-            FILTER,
-            "sentinel",
-            300,
-            True,
-            stop,
-            min_interval=timedelta(hours=1),
-        )
+        _batch._run_or_split(_context(stop), "1/1", (D0, _days(2)), True)
     assert seen == ["1/1", "1/1.1"]  # the second half never started
 
 
@@ -1713,15 +1726,14 @@ def test_batch_min_interval_stop_set_before_the_first_half(sentinel):
         mock.patch.object(_batch, "_attempt_window", side_effect=_batch._WindowTimeout("x", 1.0)),
         pytest.raises(_batch._Stopped),
     ):
-        _batch._run_or_split(
-            "1/1", (D0, _days(2)), FILTER, "sentinel", 300, True, stop, timedelta(hours=1)
-        )
+        _batch._run_or_split(_context(stop), "1/1", (D0, _days(2)), True)
 
 
 def test_batch_min_interval_parallel_failure_of_one_window_stops_the_others(sentinel):
     cls, _ = sentinel
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if timespan[0] == D0 and timespan[1] - timespan[0] > timedelta(days=1):
             return [_hourly_rows(timespan)]
         if timespan[1] - timespan[0] > timedelta(days=1):
@@ -1871,7 +1883,8 @@ def test_batch_straggler_after_clear_cache_stores_and_remembers_nothing(sentinel
     cls, _ = sentinel
     started, release = threading.Event(), threading.Event()
 
-    def query(kql, timespan, server_timeout=None, raise_on_partial=False):
+    @_by_window
+    def query(timespan):
         if timespan[0] == _days(1):
             started.wait(5)
             raise QueryError("boom")
@@ -2600,3 +2613,35 @@ def test_batch_append_is_part_of_the_cache_key(sentinel):
     assert cls.return_value.query_tables.call_count == 2
     snt.exec_batch_query(FILTER, D0, end, append="| take 1")
     assert cls.return_value.query_tables.call_count == 2
+
+
+def test_retry_after_negative_number_is_zero():
+    assert _batch._wait_seconds("-5") == 0.0
+    assert _batch._wait_seconds("-0.5") == 0.0
+
+
+def test_span_shows_seconds_when_either_end_has_them():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    assert _batch._span(start, start + timedelta(days=1, seconds=7)) == (
+        "2026-01-01 00:00:00 to 2026-01-02 00:00:07 UTC"
+    )
+    assert _batch._span(start + timedelta(seconds=3), start + timedelta(days=1)) == (
+        "2026-01-01 00:00:03 to 2026-01-02 00:00:00 UTC"
+    )
+
+
+def test_span_drops_the_end_date_when_shared():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    assert _batch._span(start, start + timedelta(hours=5)) == "2026-01-01 00:00 to 05:00 UTC"
+    assert _batch._span(start, start + timedelta(hours=5, seconds=7)) == (
+        "2026-01-01 00:00:00 to 05:00:07 UTC"
+    )
+
+
+def test_reason_without_an_errno_is_the_first_message_line():
+    assert (
+        _batch._reason(QueryConnectionError("Sentinel failed: x\nsecond")) == "Sentinel failed: x"
+    )
+    boom = QueryConnectionError("m: oops")
+    boom.__cause__ = ValueError("boom")  # no OSError, so describe_network_error has no [Errno
+    assert _batch._reason(boom) == "m: oops"

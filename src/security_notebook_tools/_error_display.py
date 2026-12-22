@@ -1,8 +1,7 @@
 """Show an exception that escapes a public function as an HTML card in the notebook cell.
 
-The exception is raised unchanged: ``attach_cell_display`` only gives it a
-``_render_traceback_`` method, and outside a notebook, or if the card fails, the standard
-traceback is used. Nothing here raises.
+The exception is raised unchanged: it only gets a ``_render_traceback_`` method, and outside a
+notebook, or if the card fails, the standard traceback is used. Nothing here raises.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from ._exceptions import (
     SecurityNotebookToolsError,
 )
 from ._log import escape_controls, redact
-from ._profile import _in_ipython
+from ._util import _in_ipython
 
 logger = logging.getLogger("security_notebook_tools.error_display")
 
@@ -141,6 +140,6 @@ def attach_cell_display(exc: BaseException) -> None:
                 try:
                     return _standard_lines(exc)
                 except Exception:
-                    return [f"{type(exc).__name__}"]
+                    return [type(exc).__name__]
 
         exc._render_traceback_ = render_traceback  # type: ignore[attr-defined]

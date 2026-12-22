@@ -7,13 +7,13 @@ import logging
 
 import pandas as pd
 
+from ._agg import df_shape
 from ._batch import PARTIAL_ATTR, PARTIAL_WINDOWS_ATTR
 from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._format import DEFAULT_MAX_ROWS, KQL_TYPES_ATTR
 from ._log import dependency_call
-from ._query import _check_bool
-from ._util import warn_user
+from ._util import _check_bool, warn_user
 
 logger = logging.getLogger("security_notebook_tools.transpose")
 
@@ -23,39 +23,11 @@ _NAMES_COLUMN = "Column"
 def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFrame:
     """Rotate a table: every column becomes a row and every row becomes a column.
 
-    The first column, ``"Column"``, holds the old column names; each further column is one old
-    row, named by its index label. To name the new columns by a column's values, make it the
-    index first with ``df.set_index(name)``. ``df`` is not modified.
-
-    Args:
-        df: The DataFrame to rotate, usually the result of ``exec_query``.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Returns:
-        A new DataFrame as described above. If ``df`` has no rows, only the ``"Column"`` column.
-        Only the first 1000 rows (``DEFAULT_MAX_ROWS``) are used, with a warning.
-        ``attrs["partial"]`` is copied from ``df`` when it has it.
-
-    Raises:
-        ConfigurationError: ``df`` is not a DataFrame, ``debug`` is not a bool, or two index
-            labels give the same column name or one gives ``"Column"``. It is also a
-            ``ValueError``.
-
-    Example:
-        >>> from security_notebook_tools import display_dataframe, exec_query, transpose_dataframe
-        >>> df = exec_query("SigninLogs | take 2")
-        >>> display_dataframe(transpose_dataframe(df))  # one row per field
-        >>> counts = exec_query("SigninLogs | summarize n = count() by UserPrincipalName")
-        >>> transpose_dataframe(counts.set_index("UserPrincipalName"))  # one column per user
+    See docs/api.md for the arguments, return value and errors.
     """
-    shape = getattr(df, "shape", None)
+    rows, columns = df_shape(df)
     with public_call(
-        logger,
-        "transpose_dataframe",
-        debug=debug,
-        rows=shape[0] if shape else None,
-        columns=shape[1] if shape else None,
+        logger, "transpose_dataframe", debug=debug, rows=rows, columns=columns
     ) as call:
         if not isinstance(df, pd.DataFrame):
             raise ConfigurationError(f"df must be a pandas DataFrame, got {type(df).__name__}.")
@@ -87,7 +59,7 @@ def transpose_dataframe(df: pd.DataFrame, *, debug: bool = False) -> pd.DataFram
 
 
 def _transposed_types(df: pd.DataFrame, headers: pd.Index) -> dict[str, str]:
-    """The KQL types of the result: the cells have one only if all columns of ``df`` share it."""
+    """Return the result's KQL types; the cells have one only if all columns share it."""
     recorded = df.attrs.get(KQL_TYPES_ATTR) or {}
     types = {_NAMES_COLUMN: "string"}
     shared = {recorded.get(name) for name in df.columns}

@@ -9,6 +9,7 @@ from security_notebook_tools import compare_performance
 from security_notebook_tools._compare import BETTER_COLOR, WORSE_COLOR
 from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import _TABLE_STYLES
+from security_notebook_tools._profile_render import ratio
 
 EXEC = ("Time", "Execution time (service)")
 CPU = ("CPU", "Total")
@@ -695,3 +696,28 @@ def test_ignore_empty_validates_the_remaining_query_below_two(pair):
     bare = pd.DataFrame({"a": [1]})
     with pytest.raises(ConfigurationError, match="Argument 2.*profile=True"):
         compare_performance([], bare, ignore_empty=True)
+
+
+@pytest.mark.parametrize(
+    ("hit", "miss", "expected"),
+    [
+        (1, 3, 25.0),
+        (3, 1, 75.0),
+        (5, 0, 100.0),
+        (0, 5, 0.0),
+        (1.5, 1.5, 50.0),
+        (0, 0, None),
+        (None, 5, None),
+        (5, None, None),
+        (None, None, None),
+        (-1, 1, None),
+    ],
+)
+def test_ratio(hit, miss, expected):
+    assert ratio(hit, miss) == expected
+
+
+def test_ratio_with_nan_is_nan():
+    # NaN is not None and never sums to zero, so it flows through the division.
+    assert math.isnan(ratio(math.nan, 5))
+    assert math.isnan(ratio(5, math.nan))

@@ -1,19 +1,10 @@
-"""Query Microsoft Sentinel and Azure Data Explorer into pandas DataFrames.
-
-Run ``az login`` first, set the connection environment variables (``SENTINEL_WORKSPACE_ID``,
-``SENTINEL_SUBSCRIPTION_ID``, ``SENTINEL_RESOURCE_GROUP`` and ``SENTINEL_WORKSPACE_NAME``, or
-``ADX_CLUSTER_URI`` and ``ADX_DATABASE``; optionally ``AZURE_TENANT_ID``), then:
+"""Query Microsoft Sentinel and Azure Data Explorer from notebooks and get pandas DataFrames.
 
     >>> from security_notebook_tools import exec_query
     >>> df = exec_query("SigninLogs | take 100")
 
-Sentinel queries may only read Analytics-plan tables (see ``docs/cost-guard.md``). Logs go to
-``notebooks.log`` in the project root (see ``docs/logging.md``).
-
-In a notebook, importing the package makes every displayed DataFrame show its row count above
-the table.
-
-See ``docs/`` and ``help(function)`` for details. Submodules are private and may change.
+See ``docs/api.md`` for the function reference and ``docs/notebook-setup.md`` for setup.
+Importing the package makes every displayed DataFrame show its row count. Submodules are private.
 """
 
 from ._batch import exec_batch_query

@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 from azure.monitor.query import LogsQueryPartialResult, LogsTable
 from conftest import (
+    RID,
     _big_frame,
     _partial_sentinel,
     _retention_warnings,
@@ -16,7 +17,7 @@ from conftest import (
 )
 
 import security_notebook_tools as snt
-from security_notebook_tools import _auth, _query, _sentinel
+from security_notebook_tools import _auth, _profile_render, _query, _sentinel, _util
 from security_notebook_tools._auth import account_key
 from security_notebook_tools._exceptions import (
     ConfigurationError,
@@ -52,23 +53,6 @@ PUBLIC = {
 def test_public_surface():
     assert set(snt.__all__) == PUBLIC
     assert set(dir(snt)) == PUBLIC | {"__version__"}
-
-
-@pytest.fixture
-def sentinel_env(monkeypatch):
-    for name, value in (
-        ("SENTINEL_WORKSPACE_ID", "11111111-1111-1111-1111-111111111111"),
-        ("SENTINEL_SUBSCRIPTION_ID", "22222222-2222-2222-2222-222222222222"),
-        ("SENTINEL_RESOURCE_GROUP", "rg"),
-        ("SENTINEL_WORKSPACE_NAME", "sentinel-ws"),
-    ):
-        monkeypatch.setenv(name, value)
-
-
-RID = (
-    "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/rg"
-    "/providers/Microsoft.OperationalInsights/workspaces/sentinel-ws"
-)
 
 
 def test_defaults_to_sentinel(sentinel, monkeypatch):
@@ -149,7 +133,7 @@ def test_adx_query_asks_for_untruncated_results_but_a_command_does_not(adx):
 
 def test_adx_workspace_url_gets_the_same_options(adx, monkeypatch):
     cls, _ = adx
-    monkeypatch.setenv("ADX_CLUSTER_URI", WORKSPACE_URL)
+    monkeypatch.setenv("ADX_CLUSTER_URI", ADX_WORKSPACE_URL)
     monkeypatch.delenv("ADX_DATABASE")
     monkeypatch.setattr(_query, "_cleared_at", None)
     snt.exec_query("T", target="adx")
@@ -546,7 +530,7 @@ def test_detach_containers_with_a_non_range_index_and_kql_types():
 
 # --- ADX on a workspace URL: the cost guard covers the whole public path --------------------------
 
-WORKSPACE_URL = (
+ADX_WORKSPACE_URL = (
     "https://adx.monitor.azure.com/subscriptions/22222222-2222-2222-2222-222222222222"
     "/resourcegroups/rg/providers/microsoft.operationalinsights/workspaces/sentinel-ws"
 )
@@ -561,7 +545,7 @@ ANOMALY_KQL = (
 @pytest.fixture
 def workspace(monkeypatch):
     """A real ADXClient on a workspace URL; only the SDK and the ARM policy read are mocked."""
-    monkeypatch.setenv("ADX_CLUSTER_URI", WORKSPACE_URL)
+    monkeypatch.setenv("ADX_CLUSTER_URI", ADX_WORKSPACE_URL)
     monkeypatch.delenv("ADX_DATABASE", raising=False)
     monkeypatch.delenv("AZURE_TENANT_ID", raising=False)
     policy = TablePolicy(
@@ -594,7 +578,7 @@ def test_workspace_url_runs_anomaly_query_on_the_workspace(workspace):
     database, text, props = client.execute_query.call_args.args
     assert (database, text) == ("sentinel-ws", ANOMALY_KQL)
     assert props.get_option("request_readonly", None) is True
-    resource_id = WORKSPACE_URL.removeprefix("https://adx.monitor.azure.com")
+    resource_id = ADX_WORKSPACE_URL.removeprefix("https://adx.monitor.azure.com")
     get_policy.assert_called_once_with(resource_id, None, mock.ANY, None)
 
 
@@ -710,7 +694,7 @@ def test_profile_false_shows_nothing(sentinel, monkeypatch):
 
 
 def test_profile_adx_without_statistics_still_shows(adx, capsys, monkeypatch):
-    monkeypatch.setattr("security_notebook_tools._profile._in_ipython", lambda: False)
+    monkeypatch.setattr(_profile_render, "_in_ipython", lambda: False)
     snt.exec_query("T | take 1", target="adx", profile=True)
     err = capsys.readouterr().err
     assert "Query profile" in err
@@ -880,7 +864,7 @@ def test_result_store_drops_the_oldest_past_the_byte_budget(sentinel, monkeypatc
 
 @pytest.mark.parametrize("target", ["sentinel", "adx"])
 @pytest.mark.parametrize(
-    "timeout", [10**15, 10**5000, _query.MAX_TIMEOUT + 1], ids=["1e15", "huge", "max-plus-1"]
+    "timeout", [10**15, 10**5000, _util.MAX_TIMEOUT + 1], ids=["1e15", "huge", "max-plus-1"]
 )
 def test_timeout_too_large_for_a_timedelta_is_a_configuration_error(sentinel, adx, target, timeout):
     with pytest.raises(ConfigurationError, match="timeout must be at most"):
@@ -889,9 +873,9 @@ def test_timeout_too_large_for_a_timedelta_is_a_configuration_error(sentinel, ad
 
 def test_largest_timeout_that_fits_still_works(adx):
     cls, _ = adx
-    snt.exec_query("T", target="adx", timeout=_query.MAX_TIMEOUT)
+    snt.exec_query("T", target="adx", timeout=_util.MAX_TIMEOUT)
     props = cls.return_value.query_tables.call_args.kwargs["properties"]
-    assert props["servertimeout"] == timedelta(seconds=_query.MAX_TIMEOUT)
+    assert props["servertimeout"] == timedelta(seconds=_util.MAX_TIMEOUT)
 
 
 def test_clear_cache_closes_the_cached_clients(adx):
@@ -967,8 +951,8 @@ def test_a_result_fetched_across_clear_cache_is_not_stored(sentinel):
 
 
 def test_largest_allowed_timeout_plus_the_sentinel_margin_fits_a_thread_wait():
-    assert _query.MAX_TIMEOUT + _query._CLIENT_SERVER_DELTA <= threading.TIMEOUT_MAX
-    assert timedelta(seconds=_query.MAX_TIMEOUT) <= timedelta.max
+    assert _util.MAX_TIMEOUT + _util._CLIENT_SERVER_DELTA <= threading.TIMEOUT_MAX
+    assert timedelta(seconds=_util.MAX_TIMEOUT) <= timedelta.max
 
 
 # --- the signed-in account is part of every cache key -----------------------------------------
@@ -1471,21 +1455,39 @@ def test_a_call_keys_its_client_by_the_account_read_when_it_started(sentinel, mo
     assert not _query._results  # the account changed mid-call, so the result is not cached
 
 
+def _kql_file(directory, kql):
+    file = directory / "q.kql"
+    file.write_text(kql)
+    return file
+
+
 @pytest.mark.parametrize(
     "call",
     [
-        lambda: snt.exec_query("SigninLogs", append="| union Basic_CL"),
-        lambda: snt.exec_query("Basic_CL"),
-        lambda: snt.exec_query_runs("Basic_CL", 1, warmup=0),
-        lambda: snt.exec_query_replace("Basic_CL | where a == 'X'", "X", "y"),
-        lambda: snt.exec_batch_query(
+        lambda tmp: snt.exec_query("SigninLogs", append="| union Basic_CL"),
+        lambda tmp: snt.exec_query("Basic_CL"),
+        lambda tmp: snt.exec_query_runs("Basic_CL", 1, warmup=0),
+        lambda tmp: snt.exec_query_replace("Basic_CL | where a == 'X'", "X", "y"),
+        lambda tmp: snt.exec_query_file(_kql_file(tmp, "Basic_CL")),
+        lambda tmp: snt.exec_query_file_replace(
+            _kql_file(tmp, "Basic_CL | where a == 'X'"), "X", "y"
+        ),
+        lambda tmp: snt.exec_batch_query(
             "Basic_CL | where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd",
             datetime(2026, 1, 1, tzinfo=UTC),
         ),
     ],
-    ids=["exec_query", "exec_query_basic", "exec_query_runs", "exec_query_replace", "batch"],
+    ids=[
+        "exec_query",
+        "exec_query_basic",
+        "exec_query_runs",
+        "exec_query_replace",
+        "exec_query_file",
+        "exec_query_file_replace",
+        "batch",
+    ],
 )
-def test_every_entry_point_is_checked_by_the_cost_guard(sentinel_env, call):
+def test_every_entry_point_is_checked_by_the_cost_guard(sentinel_env, call, tmp_path):
     policy = TablePolicy(
         customer_id="11111111-1111-1111-1111-111111111111",
         tables={"signinlogs": ("SigninLogs", "Analytics"), "basic_cl": ("Basic_CL", "Basic")},
@@ -1496,5 +1498,5 @@ def test_every_entry_point_is_checked_by_the_cost_guard(sentinel_env, call):
         mock.patch.object(_sentinel, "get_policy", return_value=policy),
         pytest.raises(ConfigurationError, match="Basic_CL"),
     ):
-        call()
+        call(tmp_path)
     sdk.return_value.query_workspace.assert_not_called()

@@ -4,12 +4,8 @@ from unittest import mock
 
 import pytest
 
-from security_notebook_tools._profile import (
-    _parse_timespan,
-    adx_statistics,
-    profile_dict,
-    total_profile,
-)
+from security_notebook_tools._profile import adx_statistics, profile_dict, total_profile
+from security_notebook_tools._util import _parse_timespan
 
 STATS = {
     "query": {

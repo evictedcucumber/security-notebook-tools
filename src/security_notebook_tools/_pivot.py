@@ -11,12 +11,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._agg import _DEFAULT_AGG, _agg_type, _names, agg_name
+from ._agg import _DEFAULT_AGG, _agg_type, _check_agg_func, _names, agg_log_name, agg_name, df_shape
 from ._errors import public_call
 from ._exceptions import ConfigurationError
 from ._format import KQL_TYPES_ATTR, PIVOT_TOTALS_ATTR
 from ._log import dependency_call
-from ._query import _check_bool
+from ._util import _check_bool
 
 logger = logging.getLogger("security_notebook_tools.pivot")
 
@@ -41,69 +41,20 @@ def pivot_dataframe(
 ) -> pd.DataFrame:
     """Pivot a query result: one row per ``index`` key, one column per ``columns`` key.
 
-    Without ``values`` the cells count the rows of each combination (missing combinations are 0,
-    typed ``long``). With ``values`` the cells aggregate those columns with ``agg_func`` (default
-    ``"sum"``); missing combinations are null unless ``fill_value`` is given. Null keys are kept
-    as their own group and rows and columns are sorted by key.
-
-    The result is a flat DataFrame with a new ``RangeIndex``: the ``index`` columns, then one
-    string-named column per distinct ``columns`` key (``"(null)"`` for a null key, several
-    ``columns`` joined with ``"_"``, prefixed ``"<value>_"`` when several ``values`` are given).
-    Integer cells stay integers (``Int64``, null where a combination is missing).
-    ``kql_types`` keeps the ``index`` types and types the cells by ``agg_func`` as
-    ``merge_dataframe`` does (unknown for a callable). With ``totals``, ``display_dataframe``
-    marks the totals. ``df`` is not modified.
-
-    Args:
-        df: The DataFrame to pivot, usually the result of ``exec_query``.
-        index: Column name(s) whose distinct values become the rows.
-        columns: Column name(s) whose distinct values become the new columns.
-        values: Column name(s) to aggregate into the cells. ``None`` counts rows.
-        agg_func: A pandas aggregation name (``"sum"``, ``"mean"``, ``"max"``, ``"nunique"``, ...)
-            or a callable, applied to ``values``. Not allowed without ``values``.
-        fill_value: Cell value for combinations with no rows. Not allowed without ``values``
-            (which fills with 0).
-        totals: Add a ``"Total"`` column (per row) and a ``"Total"`` row (per column, shown in the
-            first ``index`` column), aggregated with the same function over the underlying rows.
-            With several ``values`` the total columns are named ``"<value>_Total"``.
-        max_columns: Raise instead of building more than this many value columns (totals not
-            counted), as a guard against a high-cardinality ``columns`` key. ``None`` disables.
-        debug: If true, also print this call's DEBUG log records to the cell output, unredacted
-            (they are never written to the log file). Default false. See docs/logging.md.
-
-    Returns:
-        A new DataFrame as described above. If ``df`` has no rows, only the ``index`` columns (and
-        the ``"Total"`` column if requested). ``attrs["partial"]`` and ``attrs["partial_windows"]``
-        are copied from ``df`` when it has them, so a pivot of a partial result stays marked.
-
-    Raises:
-        ConfigurationError: An argument is invalid: a name is empty, repeated, used in more than
-            one of ``index``, ``columns`` and ``values``, missing from ``df`` or repeated in it;
-            ``agg_func`` or ``fill_value`` is given without ``values``; ``max_columns`` is not a
-            positive integer or ``None``; ``totals`` or ``debug`` is not a bool;
-            there are more columns than ``max_columns``; a generated header equals an ``index``
-            column or another header; or pandas cannot aggregate.
-
-    Example:
-        >>> from security_notebook_tools import display_dataframe, exec_query, pivot_dataframe
-        >>> df = exec_query("SigninLogs | project UserPrincipalName, ResultType, Duration")
-        >>> display_dataframe(pivot_dataframe(df, "UserPrincipalName", "ResultType"))
-        >>> by_user = pivot_dataframe(
-        ...     df, "UserPrincipalName", "ResultType", "Duration", agg_func="mean", totals=True
-        ... )
-        >>> display_dataframe(by_user)
+    Without ``values`` the cells count rows; with ``values`` they aggregate with ``agg_func``.
+    See docs/api.md for the arguments, return value and errors.
     """
-    shape = getattr(df, "shape", None)
+    rows, n_columns = df_shape(df)
     with public_call(
         logger,
         "pivot_dataframe",
         debug=debug,
-        rows=shape[0] if shape else None,
-        columns=shape[1] if shape else None,
+        rows=rows,
+        columns=n_columns,
         index=index,
         pivot_columns=columns,
         values=values,
-        agg_func=agg_name(agg_func) if callable(agg_func) or isinstance(agg_func, str) else None,
+        agg_func=agg_log_name(agg_func),
         totals=totals,
         max_columns=max_columns,
     ) as call:
@@ -116,36 +67,17 @@ def pivot_dataframe(
             raise ConfigurationError(
                 "agg_func and fill_value need values; without values the rows are counted."
             )
-        if not callable(agg_func) and not (isinstance(agg_func, str) and agg_func):
-            raise ConfigurationError(
-                f"agg_func must be a non-empty string or a callable, got {agg_func!r}."
-            )
+        _check_agg_func(agg_func, "a non-empty string or a callable")
         if max_columns is not None and (
             isinstance(max_columns, bool) or not isinstance(max_columns, int) or max_columns < 1
         ):
             raise ConfigurationError(
                 f"max_columns must be a positive integer or None, got {max_columns!r}."
             )
-        if not isinstance(totals, bool):
-            raise ConfigurationError(f"totals must be a bool, got {totals!r}.")
+        _check_bool("totals", totals)
         _check_bool("debug", debug)
         named = idx + cols + (vals or [])
-        if len(set(named)) != len(named):
-            shared = sorted({n for n in named if named.count(n) > 1})
-            raise ConfigurationError(
-                f"Column(s) {shared} are used more than once across index, columns and values."
-            )
-        repeated = [n for n in named if (df.columns == n).sum() > 1]
-        if repeated:
-            raise ConfigurationError(
-                f"Column(s) {repeated} appear more than once in the DataFrame; rename them first."
-            )
-        missing = [n for n in named if n not in df.columns]
-        if missing:
-            raise ConfigurationError(
-                f"Column(s) {missing} are not in the DataFrame; "
-                f"available columns: {list(df.columns)}."
-            )
+        _check_named_columns(df, named)
 
         old = df.attrs.get(KQL_TYPES_ATTR) or {}
         cell_names = vals or [None]
@@ -267,6 +199,25 @@ def pivot_dataframe(
         return result
 
 
+def _check_named_columns(df: pd.DataFrame, named: list[str]) -> None:
+    """Raise unless ``named`` are distinct and each is exactly once in ``df``."""
+    if len(set(named)) != len(named):
+        shared = sorted({n for n in named if named.count(n) > 1})
+        raise ConfigurationError(
+            f"Column(s) {shared} are used more than once across index, columns and values."
+        )
+    repeated = [n for n in named if (df.columns == n).sum() > 1]
+    if repeated:
+        raise ConfigurationError(
+            f"Column(s) {repeated} appear more than once in the DataFrame; rename them first."
+        )
+    missing = [n for n in named if n not in df.columns]
+    if missing:
+        raise ConfigurationError(
+            f"Column(s) {missing} are not in the DataFrame; available columns: {list(df.columns)}."
+        )
+
+
 def _listable(value: Any, label: str) -> Any:
     """Return ``value`` if it is a string or a non-dict iterable, else raise."""
     if isinstance(value, str) or (hasattr(value, "__iter__") and not isinstance(value, dict)):
@@ -275,9 +226,9 @@ def _listable(value: Any, label: str) -> Any:
 
 
 def _nullable_ints(cells: pd.Series, fill_value: Any) -> pd.Series:
-    """``cells`` as ``Int64`` if they are integers, so missing cells do not turn them to float.
+    """Return ``cells`` as ``Int64`` if integers, so missing cells do not turn them to float.
 
-    A ``fill_value`` that is not an integer would not fit, so the cells are left as they are.
+    A non-integer ``fill_value`` would not fit, so the cells are left as they are.
     """
     integral_fill = fill_value is None or (
         isinstance(fill_value, Integral) and not isinstance(fill_value, bool)
@@ -288,7 +239,7 @@ def _nullable_ints(cells: pd.Series, fill_value: Any) -> pd.Series:
 
 
 def _with_nulls(dtype: Any) -> Any:
-    """``dtype``, or its nullable form if it is a NumPy integer or bool that cannot hold a null."""
+    """Return the nullable form of a NumPy integer or bool dtype, else ``dtype``."""
     if isinstance(dtype, np.dtype) and dtype.kind in "iu":
         return f"{'UInt' if dtype.kind == 'u' else 'Int'}{dtype.itemsize * 8}"
     if isinstance(dtype, np.dtype) and dtype.kind == "b":
@@ -307,8 +258,7 @@ def _finish(
 ) -> pd.DataFrame:
     """Reset ``out.attrs`` to the pivot's own: types, totals and ``source``'s partial flags.
 
-    ``pairs`` maps each cell column to its source value. If ``total_columns`` is non-empty, the
-    last row of ``out`` (if it has rows) is the total row.
+    The last row of ``out`` is the total row if ``total_columns`` is non-empty.
     """
     out.attrs = {}  # nothing of ``df``'s (render spec, profile, ...) describes the pivot
     types = {n: old[n] for n in idx if n in old}
