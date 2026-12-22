@@ -111,7 +111,7 @@ BLOCKED_PLUGINS = frozenset(
 # Plugins that can run code or fetch external artifacts; blocked only as the plugin of an
 # ``evaluate`` (``r`` and ``python`` are also ordinary column names).
 BLOCKED_EVALUATE_PLUGINS = frozenset({"python", "r"})
-_EXTERNALDATA = "externaldata"
+EXTERNALDATA = "externaldata"
 
 # Ordinary ``evaluate`` plugins that read only their input. Any other plugin is refused by the
 # Sentinel guard. (Case-sensitive, like the service.)
@@ -332,6 +332,11 @@ def tokenize(kql: str) -> list[Token]:
             f" at offset {refused.start()}, so it cannot be analysed safely. The query was not "
             "sent."
         )
+    return _escaped_names(_lex(kql))
+
+
+def _lex(kql: str) -> list[Token]:
+    """Scan ``kql`` into tokens, leaving each ``['x']`` as ``[``, strings and ``]`` tokens."""
     raw: list[Token] = []
     previous = ""
     gap = False
@@ -346,20 +351,11 @@ def tokenize(kql: str) -> list[Token]:
             gap = True
             continue
         if kind == "lit":
-            head, _, body = text[:-1].partition("(")
-            name = head.rstrip(" \t")
-            raw += [
-                Token("id", name, spaced=gap),
-                Token("p", "(", spaced=len(name) != len(head)),
-                Token("str", body, raw=f'"{body}"'),
-                Token("p", ")"),
-            ]
+            raw += _literal_call(text, gap)
         elif kind == "ml":
             raw.append(Token("str", text[3:-3], raw=text, spaced=gap))
         elif kind == "str":
-            body = text[1:] if text[0] in "hH" else text  # without the obfuscation prefix
-            literal = body[2:-1] if body[0] == "@" else body[1:-1]
-            raw.append(Token("str", literal, raw=text, spaced=gap))
+            raw.append(_string_token(text, gap))
         elif kind == "ident":
             raw.append(Token("id", text, spaced=gap))
         elif kind == "num":
@@ -367,6 +363,29 @@ def tokenize(kql: str) -> list[Token]:
         else:
             raw.append(Token("p", text, spaced=gap))
         gap = False
+    return raw
+
+
+def _literal_call(text: str, spaced: bool) -> list[Token]:
+    """The tokens of an unquoted ``datetime(...)`` / ``guid(...)``: the same as the quoted form."""
+    head, _, body = text[:-1].partition("(")
+    name = head.rstrip(" \t")
+    return [
+        Token("id", name, spaced=spaced),
+        Token("p", "(", spaced=len(name) != len(head)),
+        Token("str", body, raw=f'"{body}"'),
+        Token("p", ")"),
+    ]
+
+
+def _string_token(text: str, spaced: bool) -> Token:
+    body = text[1:] if text[0] in "hH" else text  # without the obfuscation prefix
+    literal = body[2:-1] if body[0] == "@" else body[1:-1]
+    return Token("str", literal, raw=text, spaced=spaced)
+
+
+def _escaped_names(raw: list[Token]) -> list[Token]:
+    """Turn each ``['name']`` that stands where a name can into one quoted identifier token."""
     tokens: list[Token] = []
     in_dynamic: list[bool] = []  # one flag per open bracket: inside a dynamic(...) literal?
     i = 0
@@ -379,18 +398,7 @@ def tokenize(kql: str) -> list[Token]:
             and raw[i + 1 + strings].is_p("]")
             and not _indexes(tokens, bool(in_dynamic and in_dynamic[-1]))
         ):
-            if strings > 1:  # KQL joins adjacent strings: ['B' ''] is ['B']
-                raise ConfigurationError(
-                    "An escaped name written as several adjacent strings cannot be analysed "
-                    "safely, so the query was not sent. Write it as one string."
-                )
-            name = raw[i + 1].text
-            if not name or any(c in name for c in "\\\"'`~\n"):
-                raise ConfigurationError(
-                    f"The escaped name [{name!r}] cannot be analysed safely, so the query "
-                    "was not sent."
-                )
-            tokens.append(Token("id", name, quoted=True, spaced=tok.spaced))
+            tokens.append(_escaped_name(raw[i + 1 : i + 1 + strings], tok.spaced))
             i += 3
         else:
             if tok.is_p("(", "[", "{"):
@@ -403,6 +411,21 @@ def tokenize(kql: str) -> list[Token]:
             tokens.append(tok)
             i += 1
     return tokens
+
+
+def _escaped_name(strings: list[Token], spaced: bool) -> Token:
+    """The identifier written as ``['name']`` from the string tokens between the brackets."""
+    if len(strings) > 1:  # KQL joins adjacent strings: ['B' ''] is ['B']
+        raise ConfigurationError(
+            "An escaped name written as several adjacent strings cannot be analysed "
+            "safely, so the query was not sent. Write it as one string."
+        )
+    name = strings[0].text
+    if not name or any(c in name for c in "\\\"'`~\n"):
+        raise ConfigurationError(
+            f"The escaped name [{name!r}] cannot be analysed safely, so the query was not sent."
+        )
+    return Token("id", name, quoted=True, spaced=spaced)
 
 
 def _string_run(tokens: list[Token], start: int) -> int:
@@ -549,7 +572,7 @@ def forbidden_construct(tokens: list[Token], *, adx: bool) -> str | None:
                     "one of the Azure Resource Graph tables " + ", ".join(ARG_TABLE_NAMES) + ")"
                 )
             return f"`{low}()`"
-        if low == _EXTERNALDATA or low in BLOCKED_PLUGINS:
+        if low == EXTERNALDATA or low in BLOCKED_PLUGINS:
             return f"`{low}`"
         if not adx and low in SENTINEL_OPERATORS:
             return f"`{low}`"
@@ -558,7 +581,7 @@ def forbidden_construct(tokens: list[Token], *, adx: bool) -> str | None:
             if (
                 j < len(tokens)
                 and tokens[j].kind == "id"
-                and (tokens[j].low in BLOCKED_EVALUATE_PLUGINS)
+                and tokens[j].low in BLOCKED_EVALUATE_PLUGINS
             ):
                 return f"`evaluate {tokens[j].low}()`"
     return None

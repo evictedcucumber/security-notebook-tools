@@ -636,7 +636,6 @@ ALLOWED = [
     "SigninLogs | where A between (datetime(2026-01-01) .. datetime(2026-01-02 12:30:00.123Z))",
     "SigninLogs | where OperationId == guid(74be27de-1e4e-49d9-b579-fe0b331d3642)",
     "let from = datetime (2026-01-01T00:00:00.123+01:00); SigninLogs | where TimeGenerated > from",
-    # unquoted datetime and guid literals
     "SigninLogs | where TimeGenerated > datetime(2024-01-01T00:00:00Z)",
     "SigninLogs | where TimeGenerated > datetime(2024-01-01)",
     "SigninLogs | where TimeGenerated between (datetime(2024-01-01 10:30:00.1234567) .. now())",
@@ -1921,6 +1920,10 @@ def test_unknown_fetch_errors_are_logged_with_traceback_and_still_fail_closed(
     assert ei.value.__cause__ is exc
     assert ("please report it" in str(ei.value)) is traceback_logged
     assert any(r.exc_info for r in caplog.records) is traceback_logged
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == traceback_logged
+    assert all(r.exc_info for r in errors)
+    assert failure_logged(ei.value) is traceback_logged
     assert not tp._cache
 
 
@@ -1981,20 +1984,6 @@ def test_known_fetch_failure_is_a_warning_not_an_error(caplog):
     assert levels == [logging.WARNING]
 
 
-def test_unexpected_fetch_failure_is_one_error_with_traceback(caplog):
-    caplog.set_level(logging.INFO, logger="security_notebook_tools")
-    with (
-        mock.patch.object(tp, "_get_json", side_effect=RuntimeError("boom")),
-        mock.patch.object(tp, "_arm_client"),
-        pytest.raises(QueryError) as info,
-    ):
-        tp.get_policy(RID, WS, mock.Mock())
-    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert len(errors) == 1
-    assert errors[0].exc_info is not None
-    assert failure_logged(info.value)
-
-
 def test_cost_guard_pass_logs_the_table_count_and_names_only_at_debug(policy, caplog):
     caplog.set_level(logging.DEBUG, logger="security_notebook_tools")
     check_sentinel_query(
@@ -2046,6 +2035,9 @@ def test_bad_or_missing_retention_is_ignored_not_raised(extra, expected):
     assert _retention_of(extra) == {"syslog": expected}
 
 
+NOW = datetime(2026, 10, 23, 12, tzinfo=UTC)
+
+
 def test_a_retention_too_large_for_timedelta_does_not_break_the_notice():
     retention = _retention_of({"retentionInDays": 90, "totalRetentionInDays": 10**12})
     policy = TablePolicy(WS, tables={"syslog": ("Syslog", "Analytics")}, retention=retention)
@@ -2058,9 +2050,6 @@ def test_retention_does_not_touch_the_cost_guard(policy):
     assert policy.retention["signinlogs"] == (None, None)
     with pytest.raises(ConfigurationError):
         check_sentinel_query("Basic_CL", policy)
-
-
-NOW = datetime(2026, 10, 23, 12, tzinfo=UTC)
 
 
 def _ret_policy():
@@ -2120,10 +2109,6 @@ def _window(kql, day=1):
     return _prefix((start, start + timedelta(days=1))) + kql
 
 
-def _head():
-    return BATCH_PREFIX_RE
-
-
 BATCH_KQL = "T | where TimeGenerated >= BatchStart and TimeGenerated < BatchEnd"
 IDS = (RID, WS, None)
 
@@ -2139,7 +2124,7 @@ def test_batch_checked_is_false_outside_a_batch():
 
 
 def test_batch_check_skips_later_windows_only_after_a_pass():
-    with tp.batch_check(BATCH_KQL, _head()):
+    with tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE):
         assert not tp.batch_checked(_window(BATCH_KQL, 1), *IDS)
         tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, _bare())
         assert tp.batch_checked(_window(BATCH_KQL, 2), *IDS)
@@ -2156,7 +2141,7 @@ def test_batch_check_skips_later_windows_only_after_a_pass():
     ],
 )
 def test_batch_check_holds_only_for_the_workspace_it_passed(ids):
-    with tp.batch_check(BATCH_KQL, _head()):
+    with tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE):
         tp.note_batch_checked(_window(BATCH_KQL), *IDS, _bare())
         assert not tp.batch_checked(_window(BATCH_KQL, 2), *ids)
 
@@ -2179,7 +2164,7 @@ def test_batch_check_holds_only_for_the_workspace_it_passed(ids):
     ],
 )
 def test_batch_check_does_not_cover_other_text(kql):
-    with tp.batch_check(BATCH_KQL, _head()):
+    with tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE):
         tp.note_batch_checked(_window(BATCH_KQL), *IDS, _bare())
         tp.note_batch_checked(kql, *IDS, _bare())  # not a window: nothing recorded for it either
         assert not tp.batch_checked(kql, *IDS)
@@ -2189,7 +2174,7 @@ def test_batch_pass_lapses_after_the_policy_ttl():
     clock = [1000.0]
     with (
         _clock(clock),
-        tp.batch_check(BATCH_KQL, _head()),
+        tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE),
     ):
         tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, _bare())
         clock[0] += tp.CACHE_TTL_SECONDS - 1
@@ -2197,9 +2182,8 @@ def test_batch_pass_lapses_after_the_policy_ttl():
         clock[0] += 1  # the pass is now CACHE_TTL_SECONDS old: the full guard runs again
         assert not tp.batch_checked(_window(BATCH_KQL, 3), *IDS)
         assert not tp.batch_checked(_window(BATCH_KQL, 4), *IDS)  # and stays unchecked ...
-        tp.note_batch_checked(
-            _window(BATCH_KQL, 3), *IDS, _bare()
-        )  # ... until a new pass is recorded
+        # ... until a new pass is recorded
+        tp.note_batch_checked(_window(BATCH_KQL, 3), *IDS, _bare())
         assert tp.batch_checked(_window(BATCH_KQL, 4), *IDS)
         clock[0] += tp.CACHE_TTL_SECONDS
         assert not tp.batch_checked(_window(BATCH_KQL, 5), *IDS)
@@ -2209,7 +2193,7 @@ def test_batch_pass_is_dated_from_the_policy_fetch(arm):
     clock = [1000.0]
     with (
         _clock(clock),
-        tp.batch_check(BATCH_KQL, _head()),
+        tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE),
     ):
         policy = tp.get_policy(RID, WS, mock.Mock())  # fetched at t=1000
         clock[0] += 200  # the guard passes on the cached policy, 200 s old
@@ -2225,7 +2209,7 @@ def test_batch_pass_is_dated_from_the_checked_policy_not_the_shared_cache(arm):
     clock = [1000.0]
     with (
         _clock(clock),
-        tp.batch_check(BATCH_KQL, _head()),
+        tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE),
     ):
         old = tp.get_policy(RID, WS, mock.Mock())  # the policy the guard ran against, t=1000
         clock[0] += tp.CACHE_TTL_SECONDS - 10
@@ -2241,7 +2225,7 @@ def test_batch_pass_follows_a_table_moved_to_a_billed_plan(arm):
     kql = BATCH_KQL.replace("T |", "SigninLogs |", 1)
     with (
         _clock(clock),
-        tp.batch_check(kql, _head()),
+        tp.batch_check(kql, BATCH_PREFIX_RE),
     ):
         policy = tp.get_policy(RID, WS, mock.Mock())
         check_sentinel_query(_window(kql, 1), policy)
@@ -2263,7 +2247,7 @@ def test_batch_pass_follows_a_table_moved_to_a_billed_plan(arm):
     ],
 )
 def test_generated_prefix_matches_the_batch_head(bounds):
-    assert _head().fullmatch(_prefix(bounds))
+    assert BATCH_PREFIX_RE.fullmatch(_prefix(bounds))
 
 
 HYPHENATED = sorted(
@@ -2474,7 +2458,7 @@ def test_a_policy_fetched_across_an_account_switch_carries_no_account(arm, azure
 
 
 def test_a_batch_pass_is_recorded_for_the_account_read_before_the_check(arm, azure_profile):
-    with tp.batch_check(BATCH_KQL, _head()):
+    with tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE):
         policy = tp.get_policy(RID, WS, mock.Mock())  # read as alice
         azure_profile("bob@example.com")  # the sign-in changes after the check
         tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, policy)
@@ -2484,6 +2468,34 @@ def test_a_batch_pass_is_recorded_for_the_account_read_before_the_check(arm, azu
 
 
 def test_no_batch_pass_is_recorded_without_an_account(arm):
-    with tp.batch_check(BATCH_KQL, _head()):
+    with tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE):
         tp.note_batch_checked(_window(BATCH_KQL, 1), *IDS, TablePolicy(WS))
         assert not tp.batch_checked(_window(BATCH_KQL, 2), *IDS)
+
+
+def test_logged_table_names_are_truncated_past_the_limit(caplog):
+    count = tp._LOGGED_TABLES + 3
+    names = [f"T{i:02d}_CL" for i in range(count)]
+    big = TablePolicy(
+        customer_id="11111111-1111-1111-1111-111111111111",
+        tables={n.lower(): (n, "Analytics") for n in names},
+    )
+    caplog.set_level("DEBUG", logger="security_notebook_tools")
+    check_sentinel_query("union " + ", ".join(names), big)
+    messages = [r.getMessage() for r in caplog.records]
+    assert f"Cost guard passed: the query reads {count} Analytics table(s)" in messages
+    shown = ", ".join(names[: tp._LOGGED_TABLES]) + " and 3 more"
+    assert f"Cost guard passed: tables read [{shown}]" in messages
+    assert names[tp._LOGGED_TABLES] not in caplog.text
+
+
+def test_logged_table_names_are_not_truncated_at_the_limit(caplog):
+    names = [f"T{i:02d}_CL" for i in range(tp._LOGGED_TABLES)]
+    big = TablePolicy(
+        customer_id="11111111-1111-1111-1111-111111111111",
+        tables={n.lower(): (n, "Analytics") for n in names},
+    )
+    caplog.set_level("DEBUG", logger="security_notebook_tools")
+    check_sentinel_query("union " + ", ".join(names), big)
+    assert f"tables read [{', '.join(names)}]" in caplog.text
+    assert " more" not in caplog.text

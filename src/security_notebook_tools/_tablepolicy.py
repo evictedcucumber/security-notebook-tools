@@ -43,6 +43,7 @@ from ._kql import (
     ALLOWED_PLUGINS,
     BLOCKED_PLUGINS,
     BUILTIN_CALLS,
+    EXTERNALDATA,
     Token,
     arg_source_end,
     forbidden_construct,
@@ -136,8 +137,6 @@ _JOIN_KINDS = frozenset(
     leftantisemi rightantisemi outer
     """.split()  # noqa: SIM905
 )
-# Functions whose parenthesised argument may be a table: its first identifier is checked.
-_TABULAR_ARG_CALLS = frozenset({"materialize", "toscalar", "view"})
 # Words after which "(" opens a scalar expression (``where (a)``, ``by (a)``), never a sub-query.
 _SCALAR_WORDS = frozenset(
     {
@@ -174,6 +173,7 @@ _TESTER_LET = "_tester_body"
 # The only URLs a tester body may read with `externaldata` (the final slash ends the host).
 _TESTER_URLS = ("https://raw.githubusercontent.com/", "https://www.iana.org/")
 _CLOSERS = {"(": ")", "[": "]", "{": "}"}
+_OPENERS = {closer: opener for opener, closer in _CLOSERS.items()}
 
 
 @dataclass(frozen=True)
@@ -298,7 +298,7 @@ def _without_published_externaldata(tokens: list[Token]) -> list[Token]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok.kind != "id" or tok.quoted or tok.low != "externaldata":
+        if tok.kind != "id" or tok.quoted or tok.low != EXTERNALDATA:
             out.append(tok)
             i += 1
             continue
@@ -415,13 +415,10 @@ def _arm_client(credential: AzureCliCredential) -> PipelineClient:
 
 
 def _get_json(client: PipelineClient, url: str, deadline: float | None = None) -> dict[str, Any]:
-    """GET ``url`` and return the JSON object, with timeouts. Raises on any non-200 answer.
+    """GET ``url`` and return the JSON object; raise on any non-200 answer.
 
-    ``deadline`` is a ``time.monotonic()`` instant after which no request is started; the time
-    left also caps the read timeout and the retries of this request (``timeout``), so a request
-    ends at most one read timeout and one pause after the deadline.
-
-    Only the method, host and path are logged, never the query string.
+    ``deadline`` is a ``time.monotonic()`` instant after which no request starts; the time left
+    also caps this request's read timeout and retries. Only method, host and path are logged.
     """
     remaining = _CONNECT_TIMEOUT + _READ_TIMEOUT
     if deadline is not None:
@@ -476,10 +473,7 @@ def _get_all(
     stats: dict[str, int] | None = None,
     deadline: float | None = None,
 ) -> list[Any]:
-    """Return the ``value`` items of every page of a list call, following ``nextLink``.
-
-    If ``stats`` is given, its ``"pages"`` count is increased by one for every page read.
-    """
+    """Return the ``value`` items of every page, following ``nextLink``; pages in ``stats``."""
     items: list[Any] = []
     for _ in range(_MAX_PAGES):
         page = _get_json(client, url, deadline)
@@ -499,7 +493,7 @@ def _get_all(
 
 
 def _props(item: Any, what: str) -> dict[str, Any]:
-    """Return ``item["properties"]`` or raise if ``item`` is not shaped like an ARM resource."""
+    """Return ``item["properties"]``; raise if ``item`` is not an ARM resource."""
     if not isinstance(item, dict):
         raise QueryError(f"unexpected {what} entry from Azure Resource Manager")
     props = item.get("properties", {})
@@ -513,8 +507,8 @@ def _fetch_policy(
 ) -> TablePolicy:
     """Read the workspace, its tables and its saved functions from ARM into a policy.
 
-    ``stats`` receives the number of list pages read (see :func:`_get_all`). No request starts
-    after :data:`FETCH_DEADLINE_SECONDS`; the fetch then fails with ``QueryError``.
+    ``stats`` receives the list pages read. After :data:`FETCH_DEADLINE_SECONDS` no request
+    starts and the fetch fails with ``QueryError``.
     """
     deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     base = f"{ARM_BASE_URL}{resource_id}"
@@ -645,8 +639,8 @@ def get_policy(
     """Return the verified table policy for a workspace, cached for :data:`CACHE_TTL_SECONDS`.
 
     Nothing is cached if the signed-in account is unknown. A failed fetch is remembered for
-    :data:`FAILURE_TTL_SECONDS` so queued callers fail fast, except a credential or sign-in
-    failure. The workspace's ``customerId`` is compared with ``workspace_id`` on every call.
+    :data:`FAILURE_TTL_SECONDS` so queued callers fail fast, except a sign-in failure. The
+    ``customerId`` is compared with ``workspace_id`` on every call.
 
     Raises:
         ConfigurationError: The workspace behind ``resource_id`` is not ``workspace_id``.
@@ -763,7 +757,7 @@ def _tables_read(tokens: list[Token], policy: TablePolicy) -> set[str]:
 
 @dataclass
 class _BatchCheck:
-    """The query of a running batch and the workspaces it has passed the cost guard for."""
+    """The running batch's query and the workspaces it has passed the guard for."""
 
     kql: str
     head: re.Pattern[str]
@@ -907,6 +901,10 @@ def _reject(message: str) -> ConfigurationError:
     return ConfigurationError(f"Cost guard: {message} {_NOT_SENT}")
 
 
+def _unbalanced() -> ConfigurationError:
+    return _reject("unbalanced brackets; the query cannot be analysed safely.")
+
+
 class _Analyzer:
     """One pass over the tokens that rejects any query reading a non-Analytics table."""
 
@@ -970,7 +968,7 @@ class _Analyzer:
         try:
             return self.close_of[i]
         except KeyError:
-            raise _reject("unbalanced brackets; the query cannot be analysed safely.") from None
+            raise _unbalanced() from None
 
     def check_name(self, t: Token) -> None:
         """Reject restricted tables and functions, unknown names; accept bound/Analytics."""
@@ -997,12 +995,12 @@ class _Analyzer:
                 return
             raise _reject(
                 f"{t.text!r} does not match the case of the Analytics table {entry[0]!r}. "
-                f"Table names are case-sensitive, so a different spelling might not be that "
+                "Table names are case-sensitive, so a different spelling might not be that "
                 f"table; use {entry[0]!r}."
             )
         raise _reject(
             f"{t.text!r} is not a let-bound name or a known Analytics-plan table of this "
-            f"workspace. Unknown names are rejected because they might resolve to data that "
+            "workspace. Unknown names are rejected because they might resolve to data that "
             f"bills per GB scanned ({_REASON})."
         )
 
@@ -1012,8 +1010,8 @@ class _Analyzer:
         reason = self.policy.tester_errors.get(alias) if alias else None
         if reason is not None:
             raise _reject(
-                f"{alias!r} is a saved function that reads data the cost guard cannot verify: "
-                f"{reason}"
+                f"{alias!r} is a saved function that reads data the cost guard cannot "
+                f"verify: {reason}"
             )
 
     def has_marker(self, name: str, marker: str) -> bool:
@@ -1141,17 +1139,8 @@ class _Analyzer:
         close = self.match(open_i)
         if close == open_i + 1:
             return []
-        out, start, depth = [], open_i + 1, 0
-        for k in range(open_i + 1, close + 1):
-            tk = self.t[k]
-            if tk.is_p("(", "[", "{"):
-                depth += 1
-            elif tk.is_p(")", "]", "}"):
-                depth -= 1
-            if (depth == 0 and tk.is_p(",")) or k == close:
-                out.append((start, k))
-                start = k + 1
-        return out
+        ends = [m for m in self.depth0(open_i + 1, close) if self.t[m].is_p(",")]
+        return list(zip([open_i + 1, *(m + 1 for m in ends)], [*ends, close], strict=True))
 
     def piped(self, a: int, b: int) -> bool:
         return any(self.t[m].is_p("|") for m in self.depth0(a, b))
@@ -1239,7 +1228,7 @@ class _Analyzer:
                 if not (self.stack and self.stack[-1][1] == "nostmt"):
                     self.statement_start(i + 1, top=not self.stack)
         if self.stack:
-            raise _reject("unbalanced brackets; the query cannot be analysed safely.")
+            raise _unbalanced()
         self.commit_lets()
         if not self.has_body:
             raise _reject(
@@ -1265,7 +1254,7 @@ class _Analyzer:
         if t.text == "(" and prev is not None and prev.kind == "id" and (i - 1) not in self.noncall:
             if prev.is_kw("declare") or (prev.is_kw("with") and self.clause_operator(i) == "scan"):
                 kind = "nostmt"  # `scan ... with (step a: ...; step b: ...)`
-            elif self.is_bound(prev.text) or not prev.is_kw(*_TABULAR_ARG_CALLS, *_PAREN_KEYWORDS):
+            elif self.is_bound(prev.text) or not prev.is_kw(*_PAREN_KEYWORDS):
                 kind = "call"
                 self.call_opens.add(i)
         # every group has its own scope, so a `let` inside it is not visible after the closer
@@ -1392,23 +1381,18 @@ class _Analyzer:
         try:
             return self.open_of[close]
         except KeyError:
-            raise _reject("unbalanced brackets; the query cannot be analysed safely.") from None
+            raise _unbalanced() from None
 
     def bind_params(self, open_i: int, close_i: int) -> None:
-        depth = 0
-        for j in range(open_i, close_i + 1):
-            if self.t[j].is_p("(", "[", "{"):
-                depth += 1
-            elif self.t[j].is_p(")", "]", "}"):
-                depth -= 1
-            elif depth == 1 and self.t[j].kind == "id" and self.p(j + 1, ":"):
+        for j in self.depth0(open_i + 1, close_i):
+            if self.t[j].kind == "id" and self.p(j + 1, ":"):
                 self.reserved(self.t[j])
                 self.scopes[-1].add(self.t[j].text)
 
     def close_bracket(self, t: Token) -> None:
-        wanted = {")": "(", "]": "[", "}": "{"}[t.text]
+        wanted = _OPENERS[t.text]
         if not self.stack or self.stack[-1][0] != wanted:
-            raise _reject("unbalanced brackets; the query cannot be analysed safely.")
+            raise _unbalanced()
         self.stack.pop()
         depth = len(self.stack)
         self.as_names = [x for x in self.as_names if x[0] <= depth]
@@ -1502,11 +1486,8 @@ class _Analyzer:
                 source = self.check_operand(j + 1)
                 if self.p(source + 1, "*"):  # `(Sec*)`; an `a * b` after a pipe is not reached
                     raise _reject(self._wildcard(self.t[source].text))
-                depth = 0
-                for k in range(j, close):
-                    depth += self.t[k].is_p("(", "[", "{") - self.t[k].is_p(")", "]", "}")
-                    if depth == 1 and self.t[k].is_p(","):
-                        raise _reject("a `union` operand with several expressions is ambiguous.")
+                if any(self.t[m].is_p(",") for m in self.depth0(j + 1, close)):
+                    raise _reject("a `union` operand with several expressions is ambiguous.")
                 j = close + 1
             elif t.kind == "id":
                 if self.p(j + 1, "*"):
@@ -1679,6 +1660,10 @@ class _Analyzer:
         return len(self.t)
 
     def depth0(self, start: int, end: int) -> list[int]:
+        """Indices in ``[start, end)`` outside any nested bracket.
+
+        The range must be the inside of a matched bracket pair, or depth would go wrong.
+        """
         depth, out = 0, []
         for m in range(start, end):
             tk = self.t[m]
