@@ -17,7 +17,8 @@ Run KQL on Sentinel (default) or Azure Data Explorer (ADX) and get a DataFrame.
 
 ```python
 exec_query(kql, timespan=None, *, append=None, target="sentinel", timeout=300,
-           cache=True, raise_on_partial=False, debug=False, profile=False) -> DataFrame
+           cache=True, raise_on_partial=False, debug=False, profile=False,
+           parse_dynamic=False) -> DataFrame
 ```
 
 Sign in with `az login` first; connection details come from
@@ -33,6 +34,7 @@ Sign in with `az login` first; connection details come from
 | `cache` | If true (default), identical queries are answered from memory. False always runs the query and neither reads nor stores a cached result. See [Caching](#caching). |
 | `raise_on_partial` | If true, a partial result raises `PartialResultError` instead of returning with a warning. Default false. See [Errors](#errors). |
 | `profile` | If true, also show the query's performance statistics (CPU, memory, cache, data scanned, execution time ...) as a table in the cell output. The query always runs fresh, as with `cache=False`, and on Sentinel bypasses the Log Analytics response cache. The returned DataFrame is unchanged. Default false. |
+| `parse_dynamic` | If true, `dynamic` cells that hold JSON text (as Sentinel returns them) are replaced with the parsed value (`dict`, `list`, number ...) using `json.loads`; text that is not JSON is kept. Default false. |
 
 **Cost guard.** On Sentinel, and on ADX with a workspace URL, a query may only read Analytics-plan
 tables, because other plans bill per GB scanned. A query that fails the check, or whose table
@@ -80,7 +82,8 @@ Run the KQL in a `.kql` file with `exec_query`.
 
 ```python
 exec_query_file(path, timespan=None, *, append=None, target="sentinel", timeout=300,
-                cache=True, raise_on_partial=False, debug=False, profile=False) -> DataFrame
+                cache=True, raise_on_partial=False, debug=False, profile=False,
+                parse_dynamic=False) -> DataFrame
 ```
 
 `path` is a `str` or `os.PathLike` ending in `.kql` (any case); a relative path is resolved
@@ -105,7 +108,7 @@ Run a query once per set of text replacements and get one DataFrame per run.
 ```python
 exec_query_replace(kql, replace, values, timespan=None, *, append=None, target="sentinel",
                    timeout=300, cache=True, raise_on_partial=False, ignore_empty=False,
-                   debug=False) -> list[DataFrame]
+                   debug=False, parse_dynamic=False) -> list[DataFrame]
 ```
 
 Each string in `replace` is a placeholder in the KQL, and the matching entry of `values` lists what
@@ -144,7 +147,7 @@ Run the KQL in a `.kql` file with `exec_query_replace`.
 ```python
 exec_query_file_replace(path, replace, values, timespan=None, *, append=None, target="sentinel",
                         timeout=300, cache=True, raise_on_partial=False, ignore_empty=False,
-                        debug=False) -> list[DataFrame]
+                        debug=False, parse_dynamic=False) -> list[DataFrame]
 ```
 
 The file is read once per call as for [`exec_query_file`](#exec_query_file), and its text must
@@ -178,8 +181,8 @@ show no profile table. Pass the result to [`compare_performance`](#compare_perfo
 | `timeout` | Per run, in seconds (default 300). |
 | `raise_on_partial` | Default **true** here: a partial run would skew the timings, and Log Analytics counts it as a failure, so repeating it can get the query blocked for several minutes. |
 
-The other arguments are those of [`exec_query`](#exec_query). There are no `cache` or `profile`
-arguments.
+The other arguments are those of [`exec_query`](#exec_query). There are no `cache`,
+`profile` or `parse_dynamic` arguments.
 
 Returns `runs` independent DataFrames in run order. Each has the attributes of
 `exec_query(..., profile=True)` plus `df.attrs["run"]`, the 1-based run number. If any run,
@@ -201,7 +204,8 @@ when a query is too big for one run.
 exec_batch_query(kql, start, end=None, *, append=None, interval=timedelta(days=1),
                  min_interval=None, target="sentinel", timeout=300, max_workers=1,
                  merge_on=None, agg_column=None, agg_func="sum", cache=True,
-                 raise_on_partial=False, debug=False, profile=False) -> DataFrame
+                 raise_on_partial=False, debug=False, profile=False,
+                 parse_dynamic=False) -> DataFrame
 ```
 
 **Writing the query.** `BatchStart` and `BatchEnd` are `datetime` values defined in front of your
@@ -236,6 +240,7 @@ waiting at most `timeout` seconds in total per window. Each window is cached sep
 | `agg_func` | How to aggregate every `agg_column` (default `"sum"`): a pandas `GroupBy.agg` function name (`"sum"`, `"min"`, `"max"`, `"mean"`, `"count"`, `"first"`, `"last"` ...) or a callable. An error without `agg_column`. |
 | `cache` | If true (default), each window may be served from and kept in the result cache. False runs every window and keeps none. |
 | `profile` | If true, every window runs fresh (as with `cache=False`) and statistics are collected as for `exec_query`: `df.attrs["profile"]` is a list with one dict per window, sorted by start, and a total table is shown in the cell output. Default false. |
+| `parse_dynamic` | As for `exec_query`; done on the merged (and re-aggregated) result. Default false. |
 | `raise_on_partial` | If true, a partial window (on ADX, a truncated one) fails the batch with `PartialResultError`. Default false: the partial data is kept and marked. |
 
 `kql`, `append`, `target` and `timeout` are as for [`exec_query`](#exec_query). `append` applies
