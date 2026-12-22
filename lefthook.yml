@@ -1,0 +1,18 @@
+pre-commit:
+  commands:
+    ruff-check:
+      glob: "*.py"
+      run: uv run --no-sync ruff check {staged_files}
+    ruff-format:
+      glob: "*.{py,md}"
+      run: uv run --no-sync ruff format --check {staged_files}
+    just-format:
+      glob: "justfile"
+      run: just --fmt --check --unstable
+
+pre-push:
+  commands:
+    test:
+      run: just test
+    build:
+      run: just build
