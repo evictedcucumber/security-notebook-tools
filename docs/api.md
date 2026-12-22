@@ -774,5 +774,5 @@ Without `raise_on_partial`, a partial result is returned with a warning and
 ```python
 import security_notebook_tools
 
-security_notebook_tools.__version__  # "17.1.0"
+security_notebook_tools.__version__  # "17.1.1"
 ```
