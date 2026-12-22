@@ -18,7 +18,7 @@ import pandas as pd
 
 from ._errors import public_call
 from ._exceptions import ConfigurationError
-from ._format import _NUMERIC_TYPES, KQL_TYPES_ATTR, _display, frames_and_per_table
+from ._format import _NUMERIC_TYPES, KQL_TYPES_ATTR, _display, _is_null, frames_and_per_table
 from ._log import dependency_call
 from ._util import warn_user
 
@@ -257,11 +257,6 @@ def _need(df: pd.DataFrame, names: Iterable[str], label: str) -> None:
         )
 
 
-def _is_null_scalar(value: Any) -> bool:
-    """Whether a cell is a null scalar (``None``, NaN, ``NA``, ``NaT``); containers are not."""
-    return pd.api.types.is_scalar(value) and bool(pd.isna(value))
-
-
 def _labels(series: pd.Series, kind: str) -> list[Any]:
     """Axis or legend values: numbers (coerced), UTC ISO datetime strings, else escaped text."""
     if kind == "datetime":
@@ -269,7 +264,7 @@ def _labels(series: pd.Series, kind: str) -> list[Any]:
         return [None if pd.isna(v) else v.isoformat() for v in values]
     if kind == "numeric":
         return [None if pd.isna(v) else v for v in pd.to_numeric(series, errors="coerce")]
-    return ["(null)" if _is_null_scalar(v) else _esc(v) for v in series]
+    return ["(null)" if _is_null(v) else _esc(v) for v in series]
 
 
 def _numbers(series: pd.Series) -> pd.Series:
@@ -302,9 +297,7 @@ def _array_columns(df: pd.DataFrame) -> dict[Any, pd.Series]:
         if (
             cells
             and any(c is not None for c in cells)
-            and all(
-                c is not None or _is_null_scalar(v) for c, v in zip(cells, df[name], strict=True)
-            )
+            and all(c is not None or _is_null(v) for c, v in zip(cells, df[name], strict=True))
         ):
             arrays[name] = pd.Series(cells, index=df.index, dtype=object)
     return arrays
@@ -559,7 +552,7 @@ def _card(go: Any, df: pd.DataFrame) -> Any:
     if _kind_of(df, 0) == "numeric" and not pd.isna(number):
         return go.Figure(go.Indicator(mode="number", value=float(number), title={"text": title}))
     fig = go.Figure()
-    text = "(null)" if _is_null_scalar(value) else _esc(value)
+    text = "(null)" if _is_null(value) else _esc(value)
     fig.add_annotation(text=title, showarrow=False, font={"size": 14}, x=0.5, y=0.65)
     fig.add_annotation(text=text, showarrow=False, font={"size": 28}, x=0.5, y=0.45)
     fig.update_xaxes(visible=False)

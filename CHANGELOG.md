@@ -17,6 +17,8 @@
 
 - `merge_dataframe` and `exec_batch_query` raise `ConfigurationError` instead of `TypeError` when
   `merge_on` or `agg_column` is not a name or a list of names, such as a number.
+- Tables show every kind of null as an empty cell, including `Decimal("NaN")`, 32-bit NaN and
+  NumPy's `NaT`, and `display_dataframe_by` groups them under `(null)`.
 
 ### Docs
 

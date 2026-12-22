@@ -3,7 +3,9 @@ import math
 import re
 import sys
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -54,6 +56,14 @@ def test_outside_ipython_raises_configuration_error(monkeypatch, caplog, call):
     with pytest.raises(ConfigurationError, match="IPython kernel"):
         call(pd.DataFrame({"a": [1], "k": ["x"]}))
     assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]
+
+
+@pytest.mark.parametrize("null", [np.float32("nan"), np.datetime64("NaT", "ns"), Decimal("NaN")])
+def test_every_kind_of_null_is_an_empty_cell_and_one_null_group(null):
+    df = pd.DataFrame({"k": pd.Series([null, None, "a"], dtype=object), "x": [1, 2, 3]})
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", _styler(df)._repr_html_())
+    assert cells == ["", "1", "", "2", "a", "3"]
+    assert _split(df, "k")._repr_html_().count("<h3>(null)</h3>") == 1
 
 
 def test_title_is_an_escaped_heading_above_the_table(displayed):

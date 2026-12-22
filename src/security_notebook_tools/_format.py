@@ -65,10 +65,8 @@ _TOTAL_ROW_CSS = "font-weight: 600; border-top: 2px solid; background: rgba(127,
 
 
 def _is_null(value: Any) -> bool:
-    """True for ``None``, ``NA``, ``NaT`` and NaN (how missing values reach a DataFrame)."""
-    if value is None or value is pd.NA or value is pd.NaT:
-        return True
-    return isinstance(value, float) and math.isnan(value)
+    """Whether a cell is a null scalar (``None``, NaN, ``NA``, ``NaT``); containers are not."""
+    return pd.api.types.is_scalar(value) and bool(pd.isna(value))
 
 
 def _fraction(ticks: int) -> str:

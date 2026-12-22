@@ -1247,10 +1247,10 @@ def test_timespan_ycolumn_is_plotted_in_seconds():
 def test_null_check_accepts_array_cells():
     import numpy as np
 
-    assert not _render._is_null_scalar(np.array([1, 2]))
-    assert not _render._is_null_scalar([None])
-    assert _render._is_null_scalar(None)
-    assert _render._is_null_scalar(float("nan"))
+    assert not _render._is_null(np.array([1, 2]))
+    assert not _render._is_null([None])
+    assert _render._is_null(None)
+    assert _render._is_null(float("nan"))
 
 
 def test_unsupported_chart_message_lists_every_supported_type():
