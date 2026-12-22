@@ -30,20 +30,22 @@ Version 17.0.0. MIT licence.
 
 ## Commands
 
-uv is not on PATH outside the Nix dev shell, so prefix with `nix develop -c`:
+The tools come from the Nix dev shell, so prefix with `nix develop -c`. Recipes are in the
+`justfile` (`just --list`); lefthook runs lint on pre-commit and tests and build on pre-push.
 
 ```sh
-nix develop -c uv sync --locked
-nix develop -c uv run pytest
-nix develop -c uv run ruff check . && nix develop -c uv run ruff format --check .
-nix develop -c uv build
+nix develop -c just sync
+nix develop -c just test
+nix develop -c just lint
+nix develop -c just build
 ```
 
 Flakes only see git-tracked files; `git add` new files before relying on `nix develop`.
 
 ## Conventions
 
-- Google-style docstrings, enforced by ruff `D` rules (tests exempt). Line length 100.
+- Google-style docstrings of a line or two, enforced by ruff `D` rules (tests exempt). Line
+  length 100.
   Ruff rules: E, F, I, UP, B, SIM, C4, D.
 - No `print`. Log through child loggers of `security_notebook_tools` (for example
   `logging.getLogger("security_notebook_tools.sentinel")`). Everything at INFO and above goes to
@@ -64,9 +66,10 @@ Flakes only see git-tracked files; `git add` new files before relying on `nix de
 
 ## Keeping docs in sync
 
-Each fact lives in one place: function details in its docstring (`help()`), and `docs/` only for
-what docstrings can't cover. When the public API changes, update in the same change the affected
-docstrings and `CHANGELOG.md`, and any README or `docs/` line it makes wrong. Do not commit
+Each fact lives in one place: the details of a public function (arguments, return value, errors,
+examples) in its `docs/api.md` section, and a short summary in its docstring (`help()`). When the
+public API changes, update in the same change its `docs/api.md` section, the docstring and
+`CHANGELOG.md`, and any README or `docs/` line it makes wrong. Do not commit
 unless asked; the release
 commit before a merge into `main` is part of a merge you were asked for (see Versioning).
 

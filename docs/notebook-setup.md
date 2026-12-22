@@ -1,7 +1,7 @@
 # Notebook setup (Jupyter and VS Code)
 
-How to use `security-notebook-tools` from notebooks in your own (consumer) project. For
-developing this repository itself, see the README and `.vscode/` in the repo.
+How to use `security-notebook-tools` from notebooks in your own project. To develop this
+repository, see the README.
 
 ## 1. Create a project and install the package
 
@@ -11,7 +11,29 @@ cd my-sec-notebooks
 uv add --dev ipykernel
 ```
 
-Install the package as described in the [README](../README.md#install), pinned to a commit SHA.
+### Install variants
+
+Pick one:
+
+```sh
+# A full commit SHA (recommended): the strictest pin
+uv add git+https://github.com/evictedcucumber/security-notebook-tools@<full-commit-sha>
+
+# A release: tags can be moved, so less strict
+uv add git+https://github.com/evictedcucumber/security-notebook-tools@v17.0.0
+
+# Latest main: whatever main is at install time
+uv add git+https://github.com/evictedcucumber/security-notebook-tools
+
+# Local checkout, editable: source changes apply without reinstalling
+uv add --editable ../security-notebook-tools
+
+# pip (append @<full-commit-sha> to pin)
+pip install git+https://github.com/evictedcucumber/security-notebook-tools
+```
+
+For an editable install, run `%load_ext autoreload` and `%autoreload 2` once at the top of the
+notebook to pick up edits without restarting the kernel.
 
 ## 2. Pick a kernel
 
@@ -69,14 +91,7 @@ az account set --subscription <name-or-id>
 
 ## 4. Run a query
 
-```python
-from security_notebook_tools import exec_query
-
-df = exec_query("SigninLogs | take 100")
-df.head()
-```
-
-See [cost-guard.md](cost-guard.md) for which queries are refused, and
+See the README quick start. See [cost-guard.md](cost-guard.md) for which queries are refused, and
 [logging.md](logging.md) for the log and for stripping notebook outputs before sharing.
 
 ## VS Code workspace settings
@@ -92,7 +107,3 @@ See [cost-guard.md](cost-guard.md) for which queries are refused, and
 ```
 
 On Windows use `.venv/Scripts/python.exe` for the interpreter.
-
-If you installed the package with `--editable` and are changing its source, run
-`%load_ext autoreload` and `%autoreload 2` once at the top of the notebook to pick up edits
-without restarting the kernel.
