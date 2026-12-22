@@ -359,8 +359,8 @@ _WINDOW_COLUMNS: dict[str, tuple[Callable[[Stats], float | None], Callable[[floa
 
 
 def ratio(hit: float | None, miss: float | None) -> float | None:
-    """The hit share in percent, or None if either is missing or both are zero."""
-    if hit is None or miss is None or hit + miss == 0:
+    """The hit share in percent, or None if either is missing (None, NaN) or both are zero."""
+    if hit is None or miss is None or math.isnan(hit + miss) or hit + miss == 0:
         return None
     return hit / (hit + miss) * 100
 

@@ -711,13 +711,9 @@ def test_ignore_empty_validates_the_remaining_query_below_two(pair):
         (5, None, None),
         (None, None, None),
         (-1, 1, None),
+        (math.nan, 5, None),
+        (5, math.nan, None),
     ],
 )
 def test_ratio(hit, miss, expected):
     assert ratio(hit, miss) == expected
-
-
-def test_ratio_with_nan_is_nan():
-    # NaN is not None and never sums to zero, so it flows through the division.
-    assert math.isnan(ratio(math.nan, 5))
-    assert math.isnan(ratio(5, math.nan))
