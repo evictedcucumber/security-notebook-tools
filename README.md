@@ -17,11 +17,11 @@ Requires Python 3.14 or newer and the [Azure CLI](https://learn.microsoft.com/cl
 with `az login`. The package is not on PyPI; install a release from GitHub:
 
 ```sh
-uv add git+https://github.com/evictedcucumber/security-notebook-tools@v17.0.0
+uv add git+https://github.com/evictedcucumber/security-notebook-tools@v17.1.0
 ```
 
 Extras: `notebook` (`ipykernel`) and `charts` (Plotly, for `render_dataframe`), for example
-`"security-notebook-tools[charts] @ git+https://github.com/evictedcucumber/security-notebook-tools@v17.0.0"`.
+`"security-notebook-tools[charts] @ git+https://github.com/evictedcucumber/security-notebook-tools@v17.1.0"`.
 
 Pip, a commit SHA (the strictest pin), `main` and an editable checkout are covered in
 [docs/notebook-setup.md](docs/notebook-setup.md#install-variants).

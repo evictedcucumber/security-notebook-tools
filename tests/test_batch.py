@@ -2647,3 +2647,12 @@ def test_reason_without_an_errno_is_the_first_message_line():
     boom = QueryConnectionError("m: oops")
     boom.__cause__ = ValueError("boom")  # no OSError, so describe_network_error has no [Errno
     assert _batch._reason(boom) == "m: oops"
+
+
+def test_batch_parse_dynamic(sentinel):
+    cls, _ = sentinel
+    frame = pd.DataFrame({"P": ['{"a": 1}']})
+    frame.attrs["kql_types"] = {"P": "dynamic"}
+    cls.return_value.query_tables.return_value = [frame]
+    df = snt.exec_batch_query(FILTER, D0, D0 + timedelta(days=2), parse_dynamic=True)
+    assert df["P"].tolist() == [{"a": 1}, {"a": 1}]

@@ -53,6 +53,7 @@ from ._query import (
     _query_adx,
     _query_sentinel,
     _warn_retention,
+    parse_dynamic_columns,
     remember_timed_out,
     timed_out_before,
     window_key,
@@ -900,6 +901,7 @@ def exec_batch_query(
     raise_on_partial: bool = False,
     debug: bool = False,
     profile: bool = False,
+    parse_dynamic: bool = False,
 ) -> pd.DataFrame:
     """Run the same KQL once per consecutive time window and merge the results.
 
@@ -932,6 +934,7 @@ def exec_batch_query(
         _check_timeout(timeout)
         _check_bool("cache", cache)
         _check_bool("raise_on_partial", raise_on_partial)
+        _check_bool("parse_dynamic", parse_dynamic)
         _check_bool("debug", debug)
         _check_bool("profile", profile)
         _check_max_workers(max_workers)
@@ -999,6 +1002,8 @@ def exec_batch_query(
             merged.attrs[PROFILE_ATTR] = window_profiles or []
             total_stats = total_profile(merged.attrs[PROFILE_ATTR], elapsed)
             show_batch_profile(merged.attrs[PROFILE_ATTR], total_stats, merged.shape)
+        if parse_dynamic:
+            parse_dynamic_columns(merged)
         call.update(
             windows=total,
             partial_windows=len(partial_windows),

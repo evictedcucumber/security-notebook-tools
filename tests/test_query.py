@@ -1500,3 +1500,44 @@ def test_every_entry_point_is_checked_by_the_cost_guard(sentinel_env, call, tmp_
     ):
         call(tmp_path)
     sdk.return_value.query_workspace.assert_not_called()
+
+
+def _dynamic_frame():
+    frame = pd.DataFrame({"P": ['{"a": [1, 2]}', "plain", None, {"b": 1}], "S": ['{"a": 1}'] * 4})
+    frame.attrs["kql_types"] = {"P": "dynamic", "S": "string"}
+    return frame
+
+
+def test_parse_dynamic_loads_json_text_in_dynamic_columns_only(sentinel):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_dynamic_frame()]
+    df = snt.exec_query("T", parse_dynamic=True)
+    assert df["P"].tolist() == [{"a": [1, 2]}, "plain", None, {"b": 1}]
+    assert df["S"].tolist() == ['{"a": 1}'] * 4
+
+
+def test_parse_dynamic_is_off_by_default_and_leaves_the_cache_as_text(sentinel):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_dynamic_frame()]
+    snt.exec_query("T", parse_dynamic=True)
+    df = snt.exec_query("T")
+    assert _sdk_calls(cls) == 1
+    assert df.loc[0, "P"] == '{"a": [1, 2]}'
+
+
+def test_parse_dynamic_must_be_a_bool(sentinel):
+    with pytest.raises(ConfigurationError, match="parse_dynamic must be a bool"):
+        snt.exec_query("T", parse_dynamic=1)
+
+
+def test_parse_dynamic_reaches_file_and_replace_runs(sentinel, tmp_path):
+    cls, _ = sentinel
+    cls.return_value.query_tables.return_value = [_dynamic_frame()]
+    path = tmp_path / "q.kql"
+    path.write_text("T | where x == 'X'")
+    frames = [
+        snt.exec_query_file(path, parse_dynamic=True),
+        *snt.exec_query_replace("T | where x == 'X'", "X", ["1"], parse_dynamic=True),
+        *snt.exec_query_file_replace(path, "X", ["2"], parse_dynamic=True),
+    ]
+    assert [df.loc[0, "P"] for df in frames] == [{"a": [1, 2]}] * 3

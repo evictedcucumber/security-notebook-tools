@@ -50,6 +50,7 @@ def test_forwards_arguments(tmp_path):
             raise_on_partial=True,
             debug=True,
             profile=True,
+            parse_dynamic=True,
         )
     assert result is eq.return_value
     eq.assert_called_once_with(
@@ -62,6 +63,7 @@ def test_forwards_arguments(tmp_path):
         raise_on_partial=True,
         debug=True,
         profile=True,
+        parse_dynamic=True,
     )
     with mock.patch("security_notebook_tools._query.exec_query") as eq:
         snt.exec_query_file(file)
@@ -75,6 +77,7 @@ def test_forwards_arguments(tmp_path):
         raise_on_partial=False,
         debug=False,
         profile=False,
+        parse_dynamic=False,
     )
 
 
@@ -254,6 +257,7 @@ def test_file_replace_forwards_arguments(tmp_path):
             raise_on_partial=True,
             ignore_empty=True,
             debug=True,
+            parse_dynamic=True,
         )
     assert result is eqr.return_value
     eqr.assert_called_once_with(
@@ -268,4 +272,5 @@ def test_file_replace_forwards_arguments(tmp_path):
         raise_on_partial=True,
         ignore_empty=True,
         debug=True,
+        parse_dynamic=True,
     )
