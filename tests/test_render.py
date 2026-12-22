@@ -625,11 +625,14 @@ def test_no_numeric_column_and_duplicate_columns():
 def test_missing_plotly(monkeypatch):
     monkeypatch.setitem(sys.modules, "plotly", None)
     monkeypatch.setitem(sys.modules, "plotly.graph_objects", None)
-    with pytest.raises(
-        _render.PlotlyMissingError, match=r"security-notebook-tools\[charts\]"
-    ) as ei:
+    with pytest.raises(_render.PlotlyMissingError) as ei:
         render_dataframe(_frame(_spec("timechart")))
     assert isinstance(ei.value, ConfigurationError)
+    # Not on PyPI: a bare package name could install someone else's package.
+    assert (
+        'pip install "security-notebook-tools[charts] @ '
+        f'git+https://github.com/evictedcucumber/security-notebook-tools@v{snt.__version__}"'
+    ) in str(ei.value)
 
 
 # --- escaping -----------------------------------------------------------------------------------

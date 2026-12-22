@@ -25,7 +25,7 @@ from ._util import warn_user
 logger = logging.getLogger("security_notebook_tools.render")
 
 VISUALIZATION_ATTR = "visualization"
-INSTALL_HINT = 'pip install "security-notebook-tools[charts]"'
+_REPO_URL = "https://github.com/evictedcucumber/security-notebook-tools"
 
 LINE_CHARTS = frozenset({"timechart", "linechart"})
 CHART_TYPES = frozenset(
@@ -200,8 +200,13 @@ def _load_plotly() -> Any:
     try:
         import plotly.graph_objects as go
     except ImportError as exc:
+        from . import __version__
+
+        # The package is not on PyPI, so a bare name could install someone else's package.
+        package = f"security-notebook-tools[charts] @ git+{_REPO_URL}@v{__version__}"
         raise PlotlyMissingError(
-            f"Plotly is not installed, so the chart cannot be drawn. Install: {INSTALL_HINT}."
+            "Plotly is not installed, so the chart cannot be drawn. "
+            f'Install: pip install "{package}"'
         ) from exc
     return go
 

@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- The error for a missing Plotly gives an install command that works: the package is not on PyPI,
+  so the old one failed and could have installed someone else's package.
 - `merge_dataframe` and `exec_batch_query` raise `ConfigurationError` instead of `TypeError` when
   `merge_on` or `agg_column` is not a name or a list of names, such as a number.
 - Tables show every kind of null as an empty cell, including `Decimal("NaN")`, 32-bit NaN and
