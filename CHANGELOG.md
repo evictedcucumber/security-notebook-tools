@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Integration tests run the public functions through the real Azure SDKs with only HTTP and
+  sign-in faked, and more unit tests cover the cost guard, batch filter and error paths.
+
 ## 17.1.1 - 2026-12-22
 
 ### Changed
