@@ -20,7 +20,7 @@ Pick one:
 uv add git+https://github.com/evictedcucumber/security-notebook-tools@<full-commit-sha>
 
 # A release: tags can be moved, so less strict
-uv add git+https://github.com/evictedcucumber/security-notebook-tools@v17.1.1
+uv add git+https://github.com/evictedcucumber/security-notebook-tools@v17.1.2
 
 # Latest main: whatever main is at install time
 uv add git+https://github.com/evictedcucumber/security-notebook-tools

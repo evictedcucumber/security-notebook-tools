@@ -1151,7 +1151,7 @@ wheels = [
 
 [[package]]
 name = "security-notebook-tools"
-version = "17.1.1"
+version = "17.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "azure-core" },

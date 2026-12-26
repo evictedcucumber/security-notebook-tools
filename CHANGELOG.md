@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 17.1.2 - 2026-12-26
 
 ### Changed
 
