@@ -570,6 +570,7 @@ _ACCEPTED = [
     "union (A | where x >= BatchStart and x < BatchEnd), (B | where y == 1 or y == 2)",
     "let base = T | where x >= BatchStart and x < BatchEnd; base | where a == 1 or b == 2",
     "A | join (B | where x >= BatchStart and x < BatchEnd) on k",
+    "T | extend y = bag.BatchStart | where x >= BatchStart and x < BatchEnd",
 ]
 
 
@@ -618,6 +619,8 @@ _REJECTED = [
     ("T | where not(x >= BatchStart and x < BatchEnd)", "counts only as a condition"),
     ("T | where iff(y, x >= BatchStart and x < BatchEnd, true)", "counts only as a condition"),
     ("T | where x >= BatchStart | extend b = x < BatchEnd", "BatchEnd.*counts only"),
+    ("T | where x >= bag.BatchStart and x < BatchEnd", "BatchStart"),
+    ("let a = x >= BatchStart; T | where x < BatchEnd", "BatchStart.*counts only"),
 ]
 
 
@@ -1914,6 +1917,15 @@ def test_remember_timed_out_ignores_an_older_generation():
     snt.clear_cache()
     _query.remember_timed_out(key, 42.0, generation)
     assert _query.timed_out_before(key) is None
+
+
+def test_remembered_timeouts_are_bounded_and_never_kept_for_an_unknown_account(monkeypatch):
+    monkeypatch.setattr(_query, "TIMED_OUT_SIZE", 2)
+    keys = [("account", n) for n in range(3)]
+    for key in [*keys, (None, 0)]:
+        _query.remember_timed_out(key, 42.0, _query._generation)
+    assert [_query.timed_out_before(key) for key in keys] == [None, 42.0, 42.0]
+    assert _query.timed_out_before((None, 0)) is None
 
 
 def test_batch_remembered_timeout_at_the_minimum_fails_without_a_request(sentinel):
