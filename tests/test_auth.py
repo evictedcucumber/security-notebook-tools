@@ -314,3 +314,15 @@ def test_clear_account_cache_forces_a_new_read(azure_profile):
     with mock.patch.object(auth.json, "loads", wraps=auth.json.loads) as loads:
         auth.account_key()
     assert loads.call_count == 1
+
+
+def test_account_key_is_none_when_reading_the_profile_fails(azure_profile):
+    azure_profile()
+    file = mock.MagicMock()
+    file.__enter__.return_value.read.side_effect = OSError("I/O error")
+    fdopen = os.fdopen  # the log file is opened with it too, for appending
+    with mock.patch.object(
+        os, "fdopen", lambda fd, mode, **kw: file if mode == "rb" else fdopen(fd, mode, **kw)
+    ):
+        assert auth.account_key() is None
+    file.__enter__.return_value.read.assert_called_once()

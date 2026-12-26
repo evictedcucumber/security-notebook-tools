@@ -392,3 +392,9 @@ def test_totals_keep_uint_and_bool_index_dtypes():
     assert out["u"].tolist()[:2] == [1, 2]
     assert pd.isna(out["u"].iloc[-1])
     assert pd.isna(out["f"].iloc[-1])
+
+
+def test_column_keys_that_cannot_be_sorted_are_a_configuration_error():
+    df = pd.DataFrame({"a": [1, 2], "k": [1, "x"], "v": [1, 2]})
+    with pytest.raises(ConfigurationError, match="Cannot pivot on"):
+        pivot_dataframe(df, "a", "k", "v")

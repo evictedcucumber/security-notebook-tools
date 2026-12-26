@@ -717,3 +717,8 @@ def test_ignore_empty_validates_the_remaining_query_below_two(pair):
 )
 def test_ratio(hit, miss, expected):
     assert ratio(hit, miss) == expected
+
+
+def test_html_is_left_to_pandas_when_notebook_html_is_off(pair):
+    with pd.option_context("styler.render.repr", "latex"):
+        assert compare_performance(*pair)._repr_html_() is None

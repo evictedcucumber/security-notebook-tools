@@ -393,3 +393,12 @@ def test_none_kql_types_attr_is_tolerated(df):
 def test_missing_column_is_reported_for_a_frame_without_columns():
     with pytest.raises(ConfigurationError, match=r"\['K', 'V'\].*available columns: \[\]"):
         merge_dataframe(pd.DataFrame(), "K", "V")
+
+
+def test_partial_windows_are_kept_as_a_copy():
+    df = pd.DataFrame({"k": ["a", "a"], "n": [1, 2]})
+    df.attrs.update(partial=True, partial_windows=["w1"])
+    out = merge_dataframe(df, "k", "n")
+    out.attrs["partial_windows"].append("w2")
+    assert out.attrs["partial"] is True
+    assert df.attrs["partial_windows"] == ["w1"]

@@ -1399,3 +1399,12 @@ def test_hidden_warning_counts_the_legend_instead_of_listing_it(caplog):
         render_dataframe(fig_df, hidden="nope")
     assert "secret" not in str(caught[0].message)
     assert "secret" not in caplog.text
+
+
+@needs_plotly
+def test_numeric_x_axis_takes_the_requested_scale_and_range():
+    data = {"X": [1, 10, 100], "Y": [1, 2, 3]}
+    axis = render_dataframe(_frame(_spec("linechart", xaxis="log"), data)).layout.xaxis
+    assert axis.type == "log"
+    axis = render_dataframe(_frame(_spec("linechart", xmin=5, xmax=50), data)).layout.xaxis
+    assert tuple(axis.range) == (5, 50)

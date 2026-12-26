@@ -14,6 +14,7 @@ from security_notebook_tools._exceptions import ConfigurationError
 from security_notebook_tools._format import (
     KQL_TYPES_ATTR,
     PIVOT_TOTALS_ATTR,
+    _html_with_row_count,
     display_dataframe,
     display_dataframe_by,
     display_dataframes,
@@ -940,3 +941,10 @@ def test_duplicate_index_labels_with_a_totals_row():
     )
     df.index = [0, 0, 0][: len(df)]
     assert "Total" in _styler(df).to_html()
+
+
+def test_row_count_html_is_none_when_pandas_notebook_html_is_off():
+    df = pd.DataFrame({"a": [1]})
+    assert "<table" in _html_with_row_count(df)
+    with pd.option_context("display.notebook_repr_html", False):
+        assert _html_with_row_count(df) is None
