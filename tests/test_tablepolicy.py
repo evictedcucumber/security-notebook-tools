@@ -365,6 +365,14 @@ def test_page_without_value_list_fails_closed(page):
         tp._get_all(mock.Mock(), TABLES_URL)
 
 
+def test_next_link_that_is_not_text_fails_closed():
+    with (
+        mock.patch.object(tp, "_get_json", return_value={"value": [], "nextLink": 5}),
+        pytest.raises(QueryError, match="'nextLink'"),
+    ):
+        tp._get_all(mock.Mock(), TABLES_URL)
+
+
 def test_paging_is_bounded():
     page = {"value": [], "nextLink": TABLES_URL}
     with (
@@ -1372,6 +1380,33 @@ REJECTED = [
     # `with (` of facet holds a statement list; only scan steps and declare are exempt
     ("SigninLogs | facet by a with (take 1; Unknown)", "Unknown"),
     ("SigninLogs | facet by a with (take 1; Aux_CL | count)", "Aux_CL"),
+    # malformed text must be rejected with a clear message, never crash or pass
+    ("let", "a `let` statement could not be parsed"),
+    ("let x", "a `let` statement could not be parsed"),
+    ("let = 1", "a `let` statement could not be parsed"),
+    ("let 1 = 2; SigninLogs", "a `let` statement could not be parsed"),
+    ("let x =", "a `let` statement has no value"),
+    ("SigninLogs | union", "`union` has no operands"),
+    ("union 5", "cannot tell what `union` operand"),
+    ("union SigninLogs, 'a'", "cannot tell what `union` operand"),
+    ("union SigninLogs.x", "a dotted `union` operand is ambiguous"),
+    ("union SigninLogs AuditLogs", "cannot parse the `union` operands"),
+    ("SigninLogs | join kind=inner", "`join` has no operand"),
+    ("SigninLogs | lookup", "`lookup` has no operand"),
+    ("SigninLogs | join 'x' on a", "cannot tell what `join` operand"),
+    ("SigninLogs | evaluate", "`evaluate` is not followed by a plugin name"),
+    ("SigninLogs | evaluate 5", "`evaluate` is not followed by a plugin name"),
+    ("SigninLogs | partition by c ()", "the sub-query is empty"),
+    ("SigninLogs | make-graph a --> b with", "cannot parse `make-graph`"),
+    ("SigninLogs | make-graph a --> b with AuditLogs on x,", "cannot parse `make-graph`"),
+    ("['f'](SigninLogs)", "a call through the escaped name"),
+    ("SigninLogs )", "unbalanced brackets"),
+    ("SigninLogs | join (AuditLogs", "unbalanced brackets"),
+    # a signed hint value must not hide the operand after it
+    ("SigninLogs | join hint.strategy=-1 (Basic_CL) on a", "Basic_CL"),
+    ("SigninLogs | partition hint.x=+1 by c (Basic_CL)", "Basic_CL"),
+    ("let f=(){SigninLogs}; union f(), Basic_CL", "Basic_CL"),
+    ("SigninLogs | make-graph a --> b with AuditLogs on x, Basic_CL on y", "Basic_CL"),
 ]
 
 
@@ -2116,6 +2151,21 @@ IDS = (RID, WS, None)
 def _bare():
     """A policy with no fetch time (the pass dates from now), read as the signed-in account."""
     return TablePolicy(WS, account=account_key())
+
+
+def test_batch_checked_is_false_once_the_account_is_unknown(azure_profile):
+    path = azure_profile()
+    with tp.batch_check(BATCH_KQL, BATCH_PREFIX_RE):
+        tp.note_batch_checked(_window(BATCH_KQL), *IDS, _bare())
+        assert tp.batch_checked(_window(BATCH_KQL), *IDS)
+        path.unlink()
+        assert not tp.batch_checked(_window(BATCH_KQL), *IDS)
+
+
+@pytest.mark.parametrize("item", ["SigninLogs", {"name": "SigninLogs", "properties": []}])
+def test_malformed_table_entry_fails_closed(item):
+    with pytest.raises(QueryError, match="unexpected table"):
+        tp._props(item, "table")
 
 
 def test_batch_checked_is_false_outside_a_batch():
